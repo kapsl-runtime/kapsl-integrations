@@ -538,7 +538,7 @@ class PackArchiveTests(unittest.TestCase):
             self.assertEqual(manifest["accelerator_profile"], "cpu")
             self.assertEqual(manifest["execution_mode"], "native")
             self.assertEqual(manifest["entrypoint"], package_cpu.ENTRYPOINT)
-            self.assertEqual(manifest["pack_version"], "0.2.1")
+            self.assertEqual(manifest["pack_version"], "0.2.2")
             self.assertEqual(manifest["formats"], ["onnx"])
             self.assertIn("generate", manifest["tasks"])
             self.assertFalse(manifest["capabilities"]["governed_device_allocator"])
@@ -783,7 +783,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 repository_root=PACKAGING_ROOT.parents[2],
                 event_name="push",
                 ref_type="tag",
-                ref_name="kapsl-ort-packs-v0.2.1-kapsl-v0.2.4",
+                ref_name="kapsl-ort-packs-v0.2.2-kapsl-v0.2.4",
                 requested_kapsl_version="",
                 requested_profile="all",
                 requested_publish="false",
@@ -1356,6 +1356,29 @@ class PackagingEntrypointTests(unittest.TestCase):
         self.assertIn("/lib/x86_64-linux-gnu/libz.so.1", collector)
         self.assertIn("/usr/share/doc/zlib1g/copyright", collector)
         self.assertIn('--zlib-license "$zlib_license"', builder)
+
+
+class SourceManifestContractTests(unittest.TestCase):
+    """The packaging constants must match the real manifest (CI's pack build checks this)."""
+
+    def test_the_real_manifest_satisfies_the_packaging_constants(self) -> None:
+        manifest = (Path(__file__).resolve().parents[2] / "Cargo.toml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(package_cpu.missing_manifest_literals(manifest), [])
+
+    def test_a_stale_pin_is_reported(self) -> None:
+        manifest = (Path(__file__).resolve().parents[2] / "Cargo.toml").read_text(
+            encoding="utf-8"
+        )
+        stale = manifest.replace(
+            'kapsl-llm = { version = "=0.3.10"', 'kapsl-llm = { version = "=0.3.9"'
+        )
+        self.assertNotEqual(stale, manifest)
+        self.assertEqual(
+            package_cpu.missing_manifest_literals(stale),
+            ['kapsl-llm = { version = "=0.3.10"'],
+        )
 
 
 if __name__ == "__main__":

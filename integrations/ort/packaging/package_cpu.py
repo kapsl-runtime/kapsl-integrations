@@ -37,7 +37,7 @@ from fetch_ort_runtime import (
 SCHEMA_VERSION = 1
 RUNTIME_ABI = 1
 ADAPTER_ABI = "kapsl-backend-v1"
-ADAPTER_VERSION = "0.2.1"
+ADAPTER_VERSION = "0.2.2"
 ORT_BINDING_VERSION = "2.0.0-rc.11"
 RUST_TOOLCHAIN = "1.92.0"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -374,20 +374,25 @@ def validate_source_contract(
     manifest = read_bounded(
         repository_root / "integrations/ort/Cargo.toml", "ORT Cargo manifest"
     ).decode("utf-8")
+    missing = missing_manifest_literals(manifest)
+    if missing:
+        raise PackageError(
+            "ORT source manifest does not match packaging constants: "
+            + ", ".join(missing)
+        )
+
+
+def missing_manifest_literals(manifest: str) -> list[str]:
+    """Pins the packaging constants require in integrations/ort/Cargo.toml."""
     required_literals = (
         f'version = "{ADAPTER_VERSION}"',
         f'ort = {{ version = "={ORT_BINDING_VERSION}"',
         'kapsl-backend-abi = "=0.2.0"',
         'kapsl-core = "=0.3.0"',
         'kapsl-engine-api = "=0.3.0"',
-        'kapsl-llm = { version = "=0.3.9"',
+        'kapsl-llm = { version = "=0.3.10"',
     )
-    missing = [literal for literal in required_literals if literal not in manifest]
-    if missing:
-        raise PackageError(
-            "ORT source manifest does not match packaging constants: "
-            + ", ".join(missing)
-        )
+    return [literal for literal in required_literals if literal not in manifest]
 
 
 def json_bytes(value: Mapping[str, Any]) -> bytes:
