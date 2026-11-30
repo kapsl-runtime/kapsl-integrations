@@ -1358,5 +1358,28 @@ class PackagingEntrypointTests(unittest.TestCase):
         self.assertIn('--zlib-license "$zlib_license"', builder)
 
 
+class SourceManifestContractTests(unittest.TestCase):
+    """The packaging constants must match the real manifest (CI's pack build checks this)."""
+
+    def test_the_real_manifest_satisfies_the_packaging_constants(self) -> None:
+        manifest = (Path(__file__).resolve().parents[2] / "Cargo.toml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(package_cpu.missing_manifest_literals(manifest), [])
+
+    def test_a_stale_pin_is_reported(self) -> None:
+        manifest = (Path(__file__).resolve().parents[2] / "Cargo.toml").read_text(
+            encoding="utf-8"
+        )
+        stale = manifest.replace(
+            'kapsl-llm = { version = "=0.3.10"', 'kapsl-llm = { version = "=0.3.9"'
+        )
+        self.assertNotEqual(stale, manifest)
+        self.assertEqual(
+            package_cpu.missing_manifest_literals(stale),
+            ['kapsl-llm = { version = "=0.3.10"'],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
