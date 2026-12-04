@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 from kapsl_vllm_connector import LIVE_RESIZE_ASYNC_SCHEDULING
 from kapsl_vllm_connector import connector as connector_module
+from kapsl_vllm_connector.client import KapslKvControlError
 from kapsl_vllm_connector.connector import (
     KapslConnectorMetadata,
     KapslWorkerStepMetadata,
@@ -333,14 +334,12 @@ class IdleShrinkBeforeAllocationTests(unittest.TestCase):
 
         self.assertEqual(events[-1], ("ack", "retire_scheduler", 3))
 
-    def test_new_requests_wait_while_a_finished_request_still_holds_the_tail(
-        self,
-    ) -> None:
+    def test_new_requests_are_admitted_while_the_tail_drains(self) -> None:
         events: list[Any] = []
         connector = _scheduler(events, overlapping=True)
         # vLLM keeps a finished request's blocks until its last batch has
-        # returned, so the tail is still referenced for a step or two.
-        connector._elastic_block_pool = FakeElastic(events, busy=3)
+        # returned, so part of the tail is still referenced for a step or two.
+        connector._elastic_block_pool = FakeElastic(events, busy=2)
         connector._client.polls = [([_operation(3, "retire_scheduler", 4)], [], True)]
         first, second = _request("request-1"), _request("request-2")
         clock, patched = self._clock()
@@ -348,36 +347,30 @@ class IdleShrinkBeforeAllocationTests(unittest.TestCase):
         with patched, self.assertLogs(_LOGGER, "INFO"):
             connector.on_new_request(first)
             connector.on_new_request(second)
+            # The free part of the tail left vLLM's free queue before either
+            # request was allocated. The rest leaves as vLLM frees it, so no
+            # request can land in the tail and nobody has to wait.
             self.assertEqual(
-                events, ["reserve", ("poll", "scheduler"), "reserve"]
+                events, ["reserve", ("poll", "scheduler"), ("drain", 4), "reserve"]
             )
-
-            # Both hold a lease and neither may be given blocks yet. One
-            # attempt per scheduler step, however many requests wait.
-            self.assertEqual(
-                connector.get_num_new_matched_tokens(first, 0), (None, False)
-            )
-            self.assertEqual(
-                connector.get_num_new_matched_tokens(second, 0), (None, False)
-            )
-            self.assertEqual(connector._elastic_block_pool.busy, 1)
-
-            # The scheduling step ends with the tail still referenced.
-            connector.build_connector_meta(_step())
-            self.assertEqual(connector._elastic_block_pool.busy, 0)
-
-            # The finished request's last batch returned: the tail is free,
-            # leaves the queue, and the requests are admitted behind it.
             self.assertEqual(
                 connector.get_num_new_matched_tokens(first, 0), (0, False)
             )
             self.assertEqual(
                 connector.get_num_new_matched_tokens(second, 0), (0, False)
             )
+            self.assertEqual(connector._elastic_block_pool.busy, 1)
 
-        self.assertEqual(
-            events, ["reserve", ("poll", "scheduler"), "reserve", ("apply", 4)]
-        )
+            connector.build_connector_meta(_step())
+            self.assertEqual(connector._elastic_block_pool.busy, 0)
+            # The finished request's last batch returned and the tail is out.
+            # The acknowledgement still waits for the step being built.
+            metadata = connector.build_connector_meta(_step())
+            self.assertEqual(events[-1], ("apply", 4))
+            connector.update_connector_output(_returned(metadata.step - 1))
+            connector.update_connector_output(_returned(metadata.step))
+
+        self.assertEqual(events[-1], ("ack", "retire_scheduler", 3))
 
     def test_running_request_is_no_reason_to_hold_new_ones(self) -> None:
         events: list[Any] = []
@@ -385,7 +378,7 @@ class IdleShrinkBeforeAllocationTests(unittest.TestCase):
         connector._elastic_block_pool = FakeElastic(events, busy=10)
         connector._pending_scheduler_operations = [_operation(3, "retire_scheduler", 4)]
         running, late = _request("request-1"), _request("request-2")
-        with self.assertLogs(_LOGGER, "WARNING"):
+        with self.assertLogs(_LOGGER, "INFO"):
             connector.on_new_request(running)
         connector.update_state_after_alloc(running, None, 0)
         connector.on_new_request(late)
@@ -410,7 +403,9 @@ class IdleShrinkBeforeAllocationTests(unittest.TestCase):
     def test_hold_ends_after_its_limit(self) -> None:
         events: list[Any] = []
         connector = _scheduler(events, overlapping=True)
-        connector._elastic_block_pool = FakeElastic(events, busy=1000)
+        # Worker notes stopped coming, so the shrink can never start draining:
+        # it could not be fenced. New requests wait only so long for it.
+        connector._step_notes_failed = True
         connector._pending_scheduler_operations = [_operation(3, "retire_scheduler", 4)]
         request = _request("request-1")
         clock, patched = self._clock()
@@ -427,8 +422,6 @@ class IdleShrinkBeforeAllocationTests(unittest.TestCase):
             )
             clock[0] += 0.2
             connector.build_connector_meta(_step())
-            # Something other than a finished request holds the tail. The
-            # request runs; the shrink is left to Kapsl's deadline as before.
             self.assertEqual(
                 connector.get_num_new_matched_tokens(request, 0), (0, False)
             )
@@ -436,6 +429,7 @@ class IdleShrinkBeforeAllocationTests(unittest.TestCase):
                 connector.get_num_new_matched_tokens(request, 0), (0, False)
             )
 
+        self.assertEqual(events, ["reserve", ("poll", "scheduler")])
         self.assertEqual(
             len([line for line in logs.output if "new requests proceed" in line]), 1
         )
@@ -447,7 +441,7 @@ class IdleShrinkBeforeAllocationTests(unittest.TestCase):
         connector._pending_scheduler_operations = [_operation(3, "retire_scheduler", 4)]
         request = _request("request-1")
 
-        with self.assertLogs(_LOGGER, "WARNING"):
+        with self.assertLogs(_LOGGER, "INFO"):
             connector.on_new_request(request)
 
         self.assertEqual(connector.get_num_new_matched_tokens(request, 0), (0, False))
@@ -656,7 +650,7 @@ class _BlockPool:
             block.ref_cnt += 1
         return blocks
 
-    def free(self, blocks: list[_Block]) -> None:
+    def free_blocks(self, blocks: list[_Block]) -> None:
         released = []
         for block in blocks:
             block.ref_cnt -= 1
@@ -667,10 +661,24 @@ class _BlockPool:
 
 
 class _Coordinator:
-    """Kapsl's resize stages, and the control client both roles talk to."""
+    """Kapsl's resize stages, and the control client both roles talk to.
 
-    def __init__(self, blocks: int) -> None:
+    ``drain_limit`` is Kapsl with a connector that drains its tail: a shrink
+    is admitted while leases are held, and cancelled while its tail drains
+    if it takes more than that many engine steps or a growth needs it gone.
+    Kapsl then also counts what each lease may grow to, as it does for real:
+    leases never add up to more than the pool, or than a shrink's target
+    while it is pending, so a running request always finds its next block.
+    """
+
+    def __init__(self, blocks: int, *, drain_limit: int | None = None) -> None:
         self.blocks = blocks
+        self.drain_limit = drain_limit
+        self.busy_shrinks = 0
+        self.cancelled = 0
+        # Most blocks each request may hold, and what each lease holds.
+        self.needs: dict[str, int] = {}
+        self.leased: dict[str, int] = {}
         self.leases: set[str] = set()
         self.resize: dict[str, Any] | None = None
         self.generation = 0
@@ -687,8 +695,13 @@ class _Coordinator:
             return False
         shrinking = target < self.blocks
         if shrinking and self.leases:
-            # Kapsl admits a shrink only while the replica holds no lease.
-            return False
+            if self.drain_limit is None:
+                # Without draining, Kapsl admits a shrink only while the
+                # replica holds no lease.
+                return False
+            if sum(self.leased.values()) > self._usable(target):
+                return False
+            self.busy_shrinks += 1
         self.generation += 1
         self.resize = {
             "generation": self.generation,
@@ -699,10 +712,47 @@ class _Coordinator:
         }
         return True
 
+    def cancel_draining_shrink(self) -> bool:
+        """Kapsl cancels a shrink only before its scheduler acknowledged it."""
+
+        resize = self.resize
+        if resize is None or resize["stage"] != "retire_scheduler":
+            return False
+        self.resize = None
+        self.cancelled += 1
+        return True
+
+    def tick(self) -> None:
+        self.clock += 1
+        resize = self.resize
+        if (
+            self.drain_limit is not None
+            and resize is not None
+            and resize["stage"] == "retire_scheduler"
+            and self.clock - resize["since"] > self.drain_limit
+        ):
+            self.cancel_draining_shrink()
+
     # Control client ---------------------------------------------------------
 
+    @staticmethod
+    def _usable(blocks: int) -> int:
+        # vLLM keeps block 0 as its null block.
+        return blocks - 1
+
     def reserve(self, request: dict[str, Any]) -> dict[str, Any]:
-        lease_id = f"lease-{request['sequence']['request_id']}"
+        request_id = request["sequence"]["request_id"]
+        lease_id = f"lease-{request_id}"
+        if self.drain_limit is not None:
+            capacity = self.blocks
+            if self.resize is not None:
+                capacity = min(capacity, self.resize["target"])
+            need = self.needs[request_id]
+            if sum(self.leased.values()) + need > self._usable(capacity):
+                raise KapslKvControlError(
+                    "shared pool is full", kind="capacity_exhausted"
+                )
+            self.leased[lease_id] = need
         self.leases.add(lease_id)
         return {"lease_id": lease_id}
 
@@ -711,6 +761,7 @@ class _Coordinator:
 
     def release(self, lease_id: str) -> None:
         self.leases.discard(lease_id)
+        self.leased.pop(lease_id, None)
 
     def poll_resize_state_with_handles(self, request: dict[str, Any]):
         resize = self.resize
@@ -739,6 +790,12 @@ class _Coordinator:
             or request["resize_generation"] != resize["generation"]
             or request["stage"] != resize["stage"]
         ):
+            if self.drain_limit is not None and request["stage"] == "retire_scheduler":
+                # The shrink was cancelled before this acknowledgement landed.
+                raise KapslKvControlError(
+                    "participant has no pending live KV resize generation",
+                    kind="invalid_request",
+                )
             raise AssertionError(f"unexpected acknowledgement {request}")
         following = {
             "retire_scheduler": "unmap_workers",
@@ -800,6 +857,7 @@ class _Engine:
         defer_block_free: bool,
         worker: str,
         workers_always_poll: bool,
+        drain_limit: int | None = None,
     ) -> None:
         self.rng = random.Random(seed)
         self.defer_block_free = defer_block_free
@@ -811,7 +869,7 @@ class _Engine:
             initial, self._MAXIMUM, minimum_blocks=self._MINIMUM
         )
         self.elastic.bind(self.pool)
-        self.coordinator = _Coordinator(initial)
+        self.coordinator = _Coordinator(initial, drain_limit=drain_limit)
         self.memory = _WorkerMemory(initial)
         self.scheduler = _scheduler([], overlapping=fenced)
         self.scheduler._client = self.coordinator
@@ -835,6 +893,9 @@ class _Engine:
     def add_request(self, length: int) -> None:
         self.arrivals += 1
         request = _SimRequest(f"request-{self.arrivals}", length)
+        # Two blocks at admission and one per three steps it is scheduled,
+        # for as many as one step past its end.
+        self.coordinator.needs[request.request_id] = 2 + -(-(length + 1) // 3)
         self.scheduler.on_new_request(request)
         self.waiting.append(request)
 
@@ -856,9 +917,12 @@ class _Engine:
         still_waiting: list[_SimRequest] = []
         for request in self.waiting:
             matched, _ = self.scheduler.get_num_new_matched_tokens(request, 0)
-            # The coordinator here never runs out of capacity, so a request
-            # is only ever kept waiting for a tail retirement.
-            self.held_admissions += matched is None
+            # Counts requests kept waiting for a tail retirement, not for a
+            # lease the pool cannot fit yet.
+            self.held_admissions += (
+                matched is None
+                and request.request_id not in self.scheduler._waiting_reservations
+            )
             blocks = None if matched is None else self.pool.allocate(2)
             if blocks is None:
                 still_waiting.append(request)
@@ -887,7 +951,7 @@ class _Engine:
         ready = [entry for entry in self.deferred if entry[0] <= self.processed]
         self.deferred = [entry for entry in self.deferred if entry[0] > self.processed]
         for _, blocks in ready:
-            self.pool.free(blocks)
+            self.pool.free_blocks(blocks)
         for request in step.requests:
             if request.finished:
                 # The request ended on an earlier step's output. This step
@@ -905,7 +969,7 @@ class _Engine:
             if self.defer_block_free and request.last_step > self.processed:
                 self.deferred.append((self.step_index, blocks))
             else:
-                self.pool.free(blocks)
+                self.pool.free_blocks(blocks)
         if step.note is not None:
             self.scheduler.update_connector_output(
                 SimpleNamespace(kv_connector_worker_meta=step.note)
@@ -945,7 +1009,7 @@ class _Engine:
     # Engine loop ---------------------------------------------------------------
 
     def step(self) -> None:
-        self.coordinator.clock += 1
+        self.coordinator.tick()
         if self.worker_mode == "random":
             # The worker gets ahead by as much as it happens to.
             self._worker_runs(limit=self.rng.randint(0, 2))
@@ -985,11 +1049,28 @@ def _drive(engine: _Engine, ticks: int) -> None:
 
     rng = engine.rng
 
+    def grow_for_unmet_demand() -> None:
+        # Kapsl grows a pool that turned a reservation away.
+        coordinator = engine.coordinator
+        if (
+            coordinator.resize is None
+            and engine.scheduler._waiting_reservations
+            and coordinator.blocks < engine._MAXIMUM
+        ):
+            coordinator.request_resize(min(engine._MAXIMUM, coordinator.blocks + 8))
+
     def arrive() -> None:
         if rng.random() < 0.25 and len(engine.waiting) < 3:
             engine.add_request(rng.randint(1, 9))
 
     def supervise() -> None:
+        if engine.coordinator.resize is not None:
+            if engine.coordinator.drain_limit is not None and rng.random() < 0.05:
+                # Demand arrived while a shrink drains: Kapsl cancels it so
+                # that it can grow.
+                engine.coordinator.cancel_draining_shrink()
+            return
+        grow_for_unmet_demand()
         if engine.coordinator.resize is not None:
             return
         current = engine.coordinator.blocks
@@ -1020,6 +1101,7 @@ def _drive(engine: _Engine, ticks: int) -> None:
     for _ in range(400):
         if engine.settled():
             break
+        grow_for_unmet_demand()
         engine.scheduler._poll_scheduler_resizes()
         engine.step()
     engine.flush()
@@ -1049,14 +1131,35 @@ class OverlappingBatchSimulationTests(unittest.TestCase):
         return engine
 
     # Engine steps a resize may stay open. Kapsl's deadline is 30 seconds; in
-    # this model a resize that only waits for batches in flight and for the
-    # control poll takes well under twenty steps.
+    # this model a resize that only waits for batches in flight, for the
+    # control poll and for the short requests that hold a draining tail takes
+    # well under twenty steps.
     _LONGEST_RESIZE = 40
 
-    def _assert_safe_and_live(self, *, expect_held: bool = False, **options: Any) -> None:
-        shrinks = grows = completed = held = 0
+    def _assert_pool_consistent(self, engine: _Engine, seed: int) -> None:
+        """Every active block is free or owned; no inactive block is either."""
+
+        queued = {block.block_id for block in engine.pool.free_block_queue.values}
+        self.assertEqual(
+            len(queued), len(engine.pool.free_block_queue.values), f"seed {seed}"
+        )
+        active = engine.elastic.current_blocks
+        for block in engine.pool.blocks[1:]:
+            if block.block_id < active:
+                self.assertEqual(block.ref_cnt, 0, f"seed {seed}")
+                self.assertIn(block.block_id, queued, f"seed {seed}")
+            else:
+                self.assertEqual(block.ref_cnt, 0, f"seed {seed}")
+                self.assertNotIn(block.block_id, queued, f"seed {seed}")
+        self.assertEqual(engine.pool.num_gpu_blocks, active, f"seed {seed}")
+        self.assertFalse(engine.elastic.retiring, f"seed {seed}")
+
+    def _assert_safe_and_live(
+        self, *, drain_limit: int | None = None, **options: Any
+    ) -> _Engine:
+        shrinks = grows = completed = held = busy_shrinks = cancelled = 0
         for seed in self._SEEDS:
-            engine = self._run(seed, fenced=True, **options)
+            engine = self._run(seed, fenced=True, drain_limit=drain_limit, **options)
             self.assertEqual(engine.violations, [], f"seed {seed}")
             # Nothing is left waiting on a resize that cannot finish: no
             # request, and no retirement that would run into Kapsl's deadline.
@@ -1064,12 +1167,14 @@ class OverlappingBatchSimulationTests(unittest.TestCase):
             self.assertEqual(engine.scheduler._retire_fences, {}, f"seed {seed}")
             self.assertEqual(engine.scheduler._steps_outstanding, set(), f"seed {seed}")
             self.assertFalse(engine.scheduler._step_notes_failed, f"seed {seed}")
+            self.assertIsNone(engine.scheduler._draining_generation, f"seed {seed}")
             self.assertEqual(
                 engine.memory.mapped_blocks, engine.coordinator.blocks, f"seed {seed}"
             )
             self.assertEqual(
                 engine.elastic.current_blocks, engine.coordinator.blocks, f"seed {seed}"
             )
+            self._assert_pool_consistent(engine, seed)
             self.assertEqual(engine.completed_requests, engine.arrivals, f"seed {seed}")
             # No shrink is left behind a request that was given tail blocks.
             self.assertLessEqual(
@@ -1079,16 +1184,28 @@ class OverlappingBatchSimulationTests(unittest.TestCase):
             grows += sum(1 for kind, _ in engine.coordinator.finished if kind == "grow")
             completed += engine.completed_requests
             held += engine.held_admissions
+            busy_shrinks += engine.coordinator.busy_shrinks
+            cancelled += engine.coordinator.cancelled
         # The properties above are vacuous unless the model really resized
         # under load.
         self.assertGreater(shrinks, 200)
         self.assertGreater(grows, 200)
         self.assertGreater(completed, 1000)
-        if expect_held:
-            # Some request did arrive while a finished one still held the tail.
-            self.assertGreater(held, 0)
-        else:
+        if drain_limit is None:
+            # A shrink starts draining the moment it is applied, so no
+            # request ever waits for one.
             self.assertEqual(held, 0)
+            self.assertEqual(busy_shrinks + cancelled, 0)
+        else:
+            # Shrinks really were admitted while requests ran, and some were
+            # cancelled while their tail drained.
+            self.assertGreater(busy_shrinks, 500)
+            self.assertGreater(cancelled, 50)
+            # A request waits only when the next shrink queues behind one that
+            # Kapsl cancelled after it drained: that one learns of it at its
+            # acknowledgement, one fenced step later.
+            self.assertLess(held, 20)
+        return engine
 
     def test_worker_in_its_own_process_that_starts_each_step_as_late_as_it_can(
         self,
@@ -1116,20 +1233,29 @@ class OverlappingBatchSimulationTests(unittest.TestCase):
 
     def test_vllm_that_defers_freeing_blocks_of_batches_in_flight(self) -> None:
         # Pinned vLLM does this for a connector with a consumer role. The
-        # tail then stays referenced until the batch returns, and requests
-        # that arrive meanwhile wait instead of landing in it.
+        # tail then stays referenced until the batch returns, and drains then.
         self._assert_safe_and_live(
-            expect_held=True,
-            defer_block_free=True,
-            worker="lazy",
-            workers_always_poll=True,
+            defer_block_free=True, worker="lazy", workers_always_poll=True
         )
         self._assert_safe_and_live(
-            expect_held=True,
-            defer_block_free=True,
-            worker="random",
-            workers_always_poll=False,
+            defer_block_free=True, worker="random", workers_always_poll=False
         )
+
+    def test_shrinks_drain_while_requests_run(self) -> None:
+        for worker, always_poll, defer in (
+            ("lazy", False, False),
+            ("lazy", True, True),
+            ("random", True, False),
+            ("random", False, True),
+            ("inline", True, False),
+        ):
+            with self.subTest(worker=worker, always_poll=always_poll, defer=defer):
+                self._assert_safe_and_live(
+                    drain_limit=12,
+                    defer_block_free=defer,
+                    worker=worker,
+                    workers_always_poll=always_poll,
+                )
 
     def test_the_model_catches_an_unfenced_retirement(self) -> None:
         # The same runs with the connector acknowledging at once, as it does

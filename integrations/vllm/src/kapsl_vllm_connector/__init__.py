@@ -11,6 +11,7 @@ from .connector import (
     ADAPTER_VERSION,
     ELASTIC_ADAPTER_PROFILE_ID,
     LIVE_RESIZE_ASYNC_SCHEDULING,
+    LIVE_RESIZE_DRAINS_TAIL,
     KapslConnectorV1,
 )
 from .contract import (
@@ -48,6 +49,7 @@ __all__ = [
     "KapslKvControlClient",
     "KapslKvControlError",
     "LIVE_RESIZE_ASYNC_SCHEDULING",
+    "LIVE_RESIZE_DRAINS_TAIL",
     "PLANNER_SCHEMA_VERSION",
     "CacheGroupGeometry",
     "ElementType",
