@@ -36,6 +36,10 @@ pub(crate) struct OrtTuning {
     pub(crate) bucket_dim_granularity: Option<usize>,
     pub(crate) bucket_max_dims: Option<usize>,
     pub(crate) peak_concurrency_hint: Option<u32>,
+    /// Intra-op threads of each session. The adapter opens up to
+    /// `peak_concurrency_hint` sessions, each with a thread pool of its own;
+    /// without a count every one of them takes a thread per physical core.
+    pub(crate) intra_op_threads: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -853,6 +857,11 @@ fn session_builder(tuning: &OrtTuning) -> FfiResult<ort::session::builder::Sessi
         builder = builder
             .with_config_entry("session.disable_cpu_mem_arena", "1")
             .map_err(|error| backend_error(format!("disable ORT CPU arena: {error}")))?;
+    }
+    if let Some(threads) = tuning.intra_op_threads {
+        builder = builder
+            .with_intra_threads(threads)
+            .map_err(|error| backend_error(format!("configure ORT intra-op threads: {error}")))?;
     }
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     {
