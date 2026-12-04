@@ -130,6 +130,13 @@ configuration. Tensor bytes cross as direct borrowed views and outputs are
 copied once into the engine's existing tensor packet, matching the embedded
 path's ownership model.
 
+`onnx_tuning.intra_op_threads` sets the intra-op thread count of every session
+the adapter opens for a stateless model. The adapter opens up to
+`peak_concurrency_hint` sessions and each has a thread pool of its own, so the
+count applies to each session, not to the model as a whole. The host sends the
+key only when the operator set a count (`--onnx-intra-op-threads`). Without it
+each session keeps ONNX Runtime's default of one thread per physical core.
+
 ## Manifest task contract
 
 The adapter resolves `format`, `model_type`, and `task` through the published
