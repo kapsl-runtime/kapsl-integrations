@@ -5,6 +5,7 @@ import logging
 import threading
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 from kapsl_vllm_connector import shared_pool
@@ -12,7 +13,6 @@ from kapsl_vllm_connector.shared_pool import (
     CudaIpcBuffer,
     CudaVmmBuffer,
     SharedPoolImportError,
-    SharedPoolTailBusyError,
     VllmElasticBlockPool,
     VllmSharedPoolHook,
     _ManagedVmmImport,
@@ -141,51 +141,136 @@ class SharedPoolTests(unittest.TestCase):
         with self.assertRaisesRegex(SharedPoolImportError, "no cuda_ipc"):
             select_cuda_binding({"shared_pools": [binding]}, _config(), None)
 
-    def test_elastic_block_pool_only_retires_free_tail_blocks(self) -> None:
+    def _vllm_pool(self, size: int = 8) -> tuple[SimpleNamespace, list[Any]]:
+        """vLLM's BlockPool, as far as the elastic adapter touches it."""
+
         class Queue:
-            def __init__(self, blocks: list[SimpleNamespace]) -> None:
+            def __init__(self, blocks: list[Any]) -> None:
                 self.values = list(blocks)
 
-            def remove(self, block: SimpleNamespace) -> None:
+            def remove(self, block: Any) -> None:
                 self.values.remove(block)
 
-            def append_n(self, blocks: list[SimpleNamespace]) -> None:
+            def append_n(self, blocks: list[Any]) -> None:
                 self.values.extend(blocks)
 
         blocks = [
-            SimpleNamespace(block_id=index, ref_cnt=0, is_null=index == 0)
-            for index in range(8)
+            SimpleNamespace(block_id=index, ref_cnt=0, is_null=index == 0, block_hash=None)
+            for index in range(size)
         ]
+        evicted: list[int] = []
+
+        def evict(block: Any) -> bool:
+            evicted.append(block.block_id)
+            block.block_hash = None
+            return True
+
+        def allocate(block_id: int) -> Any:
+            block = blocks[block_id]
+            pool.free_block_queue.remove(block)
+            block.ref_cnt += 1
+            return block
+
+        def free_blocks(ordered_blocks: Any) -> None:
+            for block in ordered_blocks:
+                block.ref_cnt -= 1
+                if block.ref_cnt == 0:
+                    pool.free_block_queue.values.insert(0, block)
+
         pool = SimpleNamespace(
             blocks=blocks,
-            num_gpu_blocks=8,
+            num_gpu_blocks=size,
             free_block_queue=Queue(blocks[1:]),
-            _maybe_evict_cached_block=lambda block: None,
+            _maybe_evict_cached_block=evict,
+            free_blocks=free_blocks,
+            allocate=allocate,
         )
+        return pool, evicted
+
+    @staticmethod
+    def _queued(pool: SimpleNamespace) -> list[int]:
+        return sorted(block.block_id for block in pool.free_block_queue.values)
+
+    def test_elastic_block_pool_drains_a_busy_tail(self) -> None:
+        pool, evicted = self._vllm_pool()
+        blocks = pool.blocks
         elastic = VllmElasticBlockPool(4, 8)
         elastic.bind(pool)
-        self.assertEqual([block.block_id for block in pool.free_block_queue.values], [1, 2, 3])
+        self.assertEqual(self._queued(pool), [1, 2, 3])
         elastic.apply(6)
         self.assertEqual(pool.num_gpu_blocks, 6)
-        self.assertEqual(
-            [block.block_id for block in pool.free_block_queue.values],
-            [1, 2, 3, 4, 5],
-        )
-        blocks[5].ref_cnt = 1
-        with self.assertRaisesRegex(SharedPoolTailBusyError, "1 of 2 tail blocks"):
-            elastic.apply(4)
-        # A busy tail is reported before anything changes, so the caller can
-        # simply try again once the running request has released its blocks.
+        self.assertEqual(self._queued(pool), [1, 2, 3, 4, 5])
+        pool.allocate(5).block_hash = "prefix-5"
+        pool.allocate(2)
+
+        # The free tail block leaves at once; the busy one stays with its
+        # request but leaves the prefix cache, so nobody else can share it.
+        self.assertFalse(elastic.retire(4))
+        self.assertTrue(elastic.retiring)
+        self.assertEqual(elastic.draining_blocks, 1)
+        self.assertEqual(self._queued(pool), [1, 3])
+        self.assertEqual(evicted, [4, 5])
         self.assertEqual(pool.num_gpu_blocks, 6)
         self.assertEqual(elastic.current_blocks, 6)
-        self.assertEqual(
-            [block.block_id for block in pool.free_block_queue.values],
-            [1, 2, 3, 4, 5],
-        )
-        blocks[5].ref_cnt = 0
-        elastic.apply(4)
+        with self.assertRaisesRegex(SharedPoolImportError, "under way"):
+            elastic.apply(8)
+        with self.assertRaisesRegex(SharedPoolImportError, "different"):
+            elastic.retire(2)
+
+        # The request filled the block, and vLLM cached it again.
+        blocks[5].block_hash = "prefix-5b"
+        self.assertFalse(elastic.retire(4))
+        self.assertEqual(evicted, [4, 5, 5])
+
+        # Freeing a block outside the tail changes nothing; freeing the tail
+        # block takes it straight back out of the free queue.
+        pool.free_blocks([blocks[2]])
+        self.assertEqual(elastic.draining_blocks, 1)
+        pool.free_blocks(iter([blocks[5]]))
+        self.assertEqual(elastic.draining_blocks, 0)
+        self.assertEqual(self._queued(pool), [1, 2, 3])
+
+        self.assertTrue(elastic.retire(4))
+        self.assertFalse(elastic.retiring)
         self.assertEqual(pool.num_gpu_blocks, 4)
-        self.assertEqual([block.block_id for block in pool.free_block_queue.values], [1, 2, 3])
+        self.assertEqual(elastic.current_blocks, 4)
+        # Repeating a finished retirement is harmless.
+        self.assertTrue(elastic.retire(4))
+        self.assertTrue(elastic.retire(6))
+
+        elastic.apply(6)
+        self.assertEqual(self._queued(pool), [1, 2, 3, 4, 5])
+
+    def test_elastic_block_pool_gives_a_cancelled_tail_back(self) -> None:
+        pool, _ = self._vllm_pool()
+        blocks = pool.blocks
+        elastic = VllmElasticBlockPool(4, 8)
+        elastic.bind(pool)
+        elastic.apply(8)
+        pool.allocate(6)
+        pool.allocate(7)
+        self.assertFalse(elastic.retire(4))
+        pool.free_blocks([blocks[7]])
+        self.assertEqual(self._queued(pool), [1, 2, 3])
+
+        elastic.cancel_retire()
+
+        # What drained is free again, what is still held goes back the
+        # ordinary way when its request frees it.
+        self.assertFalse(elastic.retiring)
+        self.assertEqual(self._queued(pool), [1, 2, 3, 4, 5, 7])
+        pool.free_blocks([blocks[6]])
+        self.assertEqual(self._queued(pool), [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(pool.num_gpu_blocks, 8)
+        self.assertEqual(elastic.current_blocks, 8)
+        elastic.cancel_retire()
+        self.assertEqual(self._queued(pool), [1, 2, 3, 4, 5, 6, 7])
+
+    def test_elastic_block_pool_requires_the_free_blocks_seam(self) -> None:
+        pool, _ = self._vllm_pool()
+        del pool.free_blocks
+        with self.assertRaisesRegex(SharedPoolImportError, "resizable BlockPool"):
+            VllmElasticBlockPool(4, 8).bind(pool)
 
     def test_elastic_block_pool_tracks_the_certified_minimum(self) -> None:
         # Without a certified minimum the startup capacity is the floor.
@@ -197,85 +282,47 @@ class SharedPoolTests(unittest.TestCase):
             VllmElasticBlockPool(4, 8, minimum_blocks=0)
 
     def test_elastic_block_pool_rolls_back_partial_tail_removal(self) -> None:
-        class Queue:
-            def __init__(self, blocks: list[SimpleNamespace]) -> None:
-                self.values = list(blocks)
-                self.fail_block_id: int | None = None
-
-            def remove(self, block: SimpleNamespace) -> None:
-                if block.block_id == self.fail_block_id:
-                    raise RuntimeError("injected queue failure")
-                self.values.remove(block)
-
-            def append_n(self, blocks: list[SimpleNamespace]) -> None:
-                self.values.extend(blocks)
-
-        blocks = [
-            SimpleNamespace(block_id=index, ref_cnt=0, is_null=index == 0)
-            for index in range(8)
-        ]
-        queue = Queue(blocks[1:])
-        pool = SimpleNamespace(
-            blocks=blocks,
-            num_gpu_blocks=8,
-            free_block_queue=queue,
-            _maybe_evict_cached_block=lambda block: None,
-        )
+        pool, _ = self._vllm_pool()
+        queue = pool.free_block_queue
         elastic = VllmElasticBlockPool(4, 8)
         elastic.bind(pool)
         elastic.apply(8)
-        queue.fail_block_id = 6
+        remove = queue.remove
+
+        def failing_remove(block: Any) -> None:
+            if block.block_id == 6:
+                raise RuntimeError("injected queue failure")
+            remove(block)
+
+        queue.remove = failing_remove
 
         with self.assertRaisesRegex(SharedPoolImportError, "rolled back"):
-            elastic.apply(4)
+            elastic.retire(4)
 
+        self.assertFalse(elastic.retiring)
         self.assertEqual(pool.num_gpu_blocks, 8)
         self.assertEqual(elastic.current_blocks, 8)
-        self.assertEqual(
-            {block.block_id for block in queue.values},
-            set(range(1, 8)),
-        )
+        self.assertEqual(self._queued(pool), list(range(1, 8)))
 
     def test_elastic_block_pool_rolls_back_after_cache_eviction_failure(self) -> None:
-        class Queue:
-            def __init__(self, blocks: list[SimpleNamespace]) -> None:
-                self.values = list(blocks)
+        pool, _ = self._vllm_pool()
+        elastic = VllmElasticBlockPool(4, 8)
+        elastic.bind(pool)
+        elastic.apply(8)
 
-            def remove(self, block: SimpleNamespace) -> None:
-                self.values.remove(block)
-
-            def append_n(self, blocks: list[SimpleNamespace]) -> None:
-                self.values.extend(blocks)
-
-        blocks = [
-            SimpleNamespace(block_id=index, ref_cnt=0, is_null=index == 0)
-            for index in range(8)
-        ]
-        queue = Queue(blocks[1:])
-
-        def evict(block: SimpleNamespace) -> None:
+        def evict(block: Any) -> None:
             if block.block_id == 6:
                 raise RuntimeError("injected eviction failure")
 
-        pool = SimpleNamespace(
-            blocks=blocks,
-            num_gpu_blocks=8,
-            free_block_queue=queue,
-            _maybe_evict_cached_block=evict,
-        )
-        elastic = VllmElasticBlockPool(4, 8)
-        elastic.bind(pool)
-        elastic.apply(8)
+        pool._maybe_evict_cached_block = evict
 
         with self.assertRaisesRegex(SharedPoolImportError, "rolled back"):
-            elastic.apply(4)
+            elastic.retire(4)
 
+        self.assertFalse(elastic.retiring)
         self.assertEqual(pool.num_gpu_blocks, 8)
         self.assertEqual(elastic.current_blocks, 8)
-        self.assertEqual(
-            {block.block_id for block in queue.values},
-            set(range(1, 8)),
-        )
+        self.assertEqual(self._queued(pool), list(range(1, 8)))
 
     def test_worker_resize_exact_replay_is_idempotent(self) -> None:
         calls: list[tuple[str, int]] = []

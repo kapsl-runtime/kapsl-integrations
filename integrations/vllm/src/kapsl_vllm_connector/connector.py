@@ -29,7 +29,6 @@ from .planning import (
 )
 from .shared_pool import (
     SharedPoolImportError,
-    SharedPoolTailBusyError,
     VllmElasticBlockPool,
     VllmSharedPoolHook,
     select_cuda_binding,
@@ -87,13 +86,18 @@ else:
 # process root logger. Keep connector records below that namespace so worker
 # evidence and lifecycle diagnostics reach the managed child log.
 logger = logging.getLogger(f"vllm.{__name__}")
-ADAPTER_VERSION = "0.7.2"
+ADAPTER_VERSION = "0.7.3"
 ADAPTER_PROFILE_ID = "vllm-v1-packed-cuda-ipc/flash-attn"
 ELASTIC_ADAPTER_PROFILE_ID = "vllm-v1-packed-cuda-vmm/flash-attn-blnhc"
 # Kapsl reads this before it launches vLLM. True means live resize stays safe
 # while vLLM overlaps two model batches (async scheduling), so Kapsl may leave
 # async scheduling on. A connector without the name gets --no-async-scheduling.
 LIVE_RESIZE_ASYNC_SCHEDULING = True
+# Kapsl reads this before it launches vLLM too. True means a shrink may be
+# requested while requests run: the scheduler drains the tail as requests free
+# it, and gives it back if Kapsl cancels the shrink. A connector without the
+# name is shrunk only while it holds no lease.
+LIVE_RESIZE_DRAINS_TAIL = True
 
 # vLLM steps an idle engine about once per millisecond while a connector
 # reports pending push work. An elastic scheduler reports it for as long as
@@ -347,6 +351,10 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
         # Every tensor-parallel rank maps the pool and must return each step.
         self._worker_count = tensor_parallel_size
         self._retire_fences: dict[int, int] = {}
+        # The shrink whose tail is still draining, and shrinks Kapsl has been
+        # seen to cancel while they drained.
+        self._draining_generation: int | None = None
+        self._cancelled_retirements: set[int] = set()
         self._retire_hold: tuple[int, float, int] | None = None
         self._retire_hold_expired_generation = 0
         # Requests that hold a lease and own blocks.
@@ -625,7 +633,10 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
             )
 
     def _unapplied_retirement(self) -> int | None:
-        """Generation of a queued shrink whose tail is still in the free queue."""
+        """Generation of a queued shrink that has not started draining yet.
+
+        Until then its free tail blocks are still in vLLM's free queue.
+        """
 
         with self._resize_lock:
             for operation in self._pending_scheduler_operations:
@@ -633,6 +644,8 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
                 if (
                     str(operation["stage"]) == "retire_scheduler"
                     and generation not in self._retire_fences
+                    and generation != self._draining_generation
+                    and generation not in self._cancelled_retirements
                 ):
                     return generation
         return None
@@ -640,14 +653,12 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
     def _tail_retirement_holds_admission(self) -> bool:
         """Whether waiting requests must stay unallocated for a queued shrink.
 
-        Kapsl admits a shrink while this replica holds no lease, and expects
-        the tail to be free then. With overlapping batches it may not be yet:
-        vLLM keeps the blocks of a request that just finished until the last
-        step that could write them has returned. If the next request were
-        allocated now it could be given tail blocks, and the shrink would wait
-        for that request to end, possibly past Kapsl's acknowledgement
-        deadline. So while nothing that owns blocks is running, new requests
-        wait the step or two until the tail is out of the free queue.
+        A shrink takes the free part of its tail out of vLLM's free queue the
+        first time it is applied, and drains the rest as requests free it. A
+        request allocated before that first application could be given tail
+        blocks, and the shrink would then wait for that request to end. So
+        while nothing that owns blocks is running, new requests wait until
+        the shrink has been applied, which is normally this same step.
         """
 
         if not self._overlapping_batches:
@@ -676,9 +687,9 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
         if self._retire_hold_expired_generation != generation:
             self._retire_hold_expired_generation = generation
             logger.warning(
-                "Kapsl KV shrink generation %d still finds its tail referenced "
-                "%.1f s after the replica went idle; new requests proceed and "
-                "the shrink waits for them",
+                "Kapsl KV shrink generation %d has not started draining its "
+                "tail %.1f s after the replica went idle; new requests proceed "
+                "and the shrink drains whatever they are given",
                 generation,
                 _RETIRE_HOLD_LIMIT_SECONDS,
             )
@@ -996,19 +1007,13 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
     def _settle_resizes_before_allocation(self) -> None:
         """Apply a pending tail retirement before the first request owns blocks.
 
-        Kapsl admits a shrink only while this participant holds no lease, and
-        vLLM hands out block IDs from a rotating free queue, so a request that
-        is already running can own blocks anywhere in the pool. The first
-        request after an idle moment has reserved its lease but owns no blocks
-        yet: this is the last point at which a shrink admitted during that
-        idle moment still finds its tail unreferenced. Fetch and apply it here
-        instead of waiting for the background poll to deliver it after
-        allocation.
-
-        With overlapping batches the tail can still be referenced here: vLLM
-        keeps a finished request's blocks until its last step has returned.
-        The retirement then stays queued, and _tail_retirement_holds_admission
-        keeps the request unallocated until it has been applied.
+        vLLM hands out block IDs from a rotating free queue, so a request can
+        be given blocks anywhere in the pool. The first request after an idle
+        moment has reserved its lease but owns no blocks yet. Fetching and
+        applying a shrink here takes the free tail out of the free queue
+        before that request is allocated, instead of after the background poll
+        delivers it, so the request does not land in the tail and make the
+        shrink wait for it.
         """
 
         try:
@@ -1016,8 +1021,8 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
         except KapslKvControlError as error:
             if error.kind != "transport":
                 raise
-            # The background poll delivers it later. A retirement that then
-            # finds a referenced tail is deferred, not applied.
+            # The background poll delivers it later. The shrink then drains
+            # whatever this request is given.
             self._warn_control_stall("resize poll", error)
             return
         self._apply_scheduler_resizes()
@@ -1025,6 +1030,8 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
     def _poll_scheduler_resizes(self) -> None:
         if self._participant_epoch is None:
             raise SharedPoolImportError("elastic scheduler has no participant epoch")
+        with self._resize_lock:
+            draining_before = self._draining_generation
         operations, handles, pending = self._control_client().poll_resize_state_with_handles(
             make_resize_poll_request(
                 participant_epoch=self._participant_epoch,
@@ -1038,6 +1045,22 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
                     "scheduler resize phase received CUDA allocation handles"
                 )
             with self._resize_lock:
+                if (
+                    draining_before is not None
+                    and self._draining_generation == draining_before
+                    and (
+                        not pending
+                        or any(
+                            int(operation["resize_generation"]) > draining_before
+                            for operation in operations
+                        )
+                    )
+                ):
+                    # The shrink drained from before this poll was sent until
+                    # after it was answered, so it was never acknowledged. Yet
+                    # Kapsl had no resize, or a newer one: it cancelled this
+                    # shrink. The scheduler thread gives the tail back.
+                    self._cancelled_retirements.add(draining_before)
                 known = {
                     int(operation["resize_generation"])
                     for operation in self._pending_scheduler_operations
@@ -1048,6 +1071,8 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
                     if int(operation["resize_generation"])
                     > self._resize_applied_generation
                     and int(operation["resize_generation"]) not in known
+                    and int(operation["resize_generation"])
+                    not in self._cancelled_retirements
                 )
                 self._resize_pending = pending
         finally:
@@ -1068,24 +1093,33 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
         # offers it only after every worker mapped the new blocks, and only
         # steps scheduled after this point can be given them.
         #
-        # A tail retirement is different when vLLM overlaps model batches
-        # (async scheduling). The acknowledgement is what lets Kapsl tell the
-        # workers to unmap the tail, and a batch scheduled earlier may not
-        # have run yet. Such a batch can still write blocks whose reference
-        # count is already zero: a request can end, and vLLM free its blocks,
-        # before the last batch it was scheduled in has returned. (The pinned
-        # vLLM defers that free for a connector with a consumer role. The
-        # fence does not depend on it.) So the retirement is split in two:
+        # A shrink may arrive while requests run, so part of its tail may be
+        # in use. The first application takes the free tail blocks out of
+        # vLLM's free queue and prefix cache; the rest leave as requests free
+        # them (VllmElasticBlockPool.retire). The operation stays queued while
+        # the tail drains, which also keeps the scheduler stepping. Kapsl may
+        # cancel a shrink that drains for too long or that a growth needs to
+        # replace; the tail then goes back to vLLM.
         #
-        #   1. Take the tail out of vLLM's free queue and prefix cache. From
-        #      here on no new step can be given a tail block.
+        # When vLLM overlaps model batches (async scheduling), a drained tail
+        # is still not ready to acknowledge. The acknowledgement is what lets
+        # Kapsl tell the workers to unmap the tail, and a batch scheduled
+        # earlier may not have run yet. Such a batch can still write blocks
+        # whose reference count is already zero: a request can end, and vLLM
+        # free its blocks, before the last batch it was scheduled in has
+        # returned. (The pinned vLLM defers that free for a connector with a
+        # consumer role. The fence does not depend on it.) So:
+        #
+        #   1. Drain the tail out of vLLM's free queue and prefix cache. From
+        #      the moment the last block leaves, no new step can be given a
+        #      tail block.
         #   2. Acknowledge only after every worker has returned the number of
         #      every step up to the fence: the step being built now, or the
         #      next one if none is. By then each batch scheduled before (1)
-        #      has run, and each later one cannot touch the tail.
+        #      finished has run, and each later one cannot touch the tail.
         #
         # With one batch at a time there is no earlier batch, and the
-        # acknowledgement follows at once.
+        # acknowledgement follows the drain at once.
         with self._resize_lock:
             operations = list(self._pending_scheduler_operations)
         actor = {"role": "scheduler"}
@@ -1095,28 +1129,40 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
                 raise SharedPoolImportError("scheduler received a worker resize stage")
             target = int(operation["target_block_count"])
             generation = int(operation["resize_generation"])
-            fenced = stage == "retire_scheduler" and self._overlapping_batches
+            retiring = stage == "retire_scheduler"
+            with self._resize_lock:
+                cancelled = generation in self._cancelled_retirements
+            if retiring and cancelled:
+                self._give_back_cancelled_retirement(operation)
+                continue
+            fenced = retiring and self._overlapping_batches
             fence = self._retire_fences.get(generation) if fenced else None
             if fenced and fence is None and self._step_notes_failed:
                 # Already reported by _issue_step. This retirement could never
                 # be acknowledged, so the pool is left as it is.
                 return
             if fence is None:
-                try:
+                if retiring:
+                    with self._resize_lock:
+                        # Set before the tail is touched, so a poll answered
+                        # while it drains can tell that it was never
+                        # acknowledged.
+                        self._draining_generation = generation
+                    if not elastic.retire(target):
+                        if self._deferred_retire_generation != generation:
+                            self._deferred_retire_generation = generation
+                            logger.info(
+                                "draining the KV tail for shrink generation %d "
+                                "to %d blocks: %d block(s) are still in use",
+                                generation,
+                                target,
+                                elastic.draining_blocks,
+                            )
+                        return
+                    with self._resize_lock:
+                        self._draining_generation = None
+                else:
                     elastic.apply(target)
-                except SharedPoolTailBusyError as error:
-                    # Nothing was changed. A request still owns part of the
-                    # tail; retry on later steps and leave the deadline to the
-                    # coordinator instead of ending every request in flight.
-                    if self._deferred_retire_generation != generation:
-                        self._deferred_retire_generation = generation
-                        logger.warning(
-                            "deferred Kapsl KV shrink generation %d to %d blocks: %s",
-                            generation,
-                            target,
-                            error,
-                        )
-                    return
                 if fenced:
                     with self._resize_lock:
                         fence = self._steps_issued + 1
@@ -1133,17 +1179,27 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
                 # An earlier batch is still outstanding. The operation stays
                 # queued, which also keeps the scheduler stepping.
                 return
-            self._acknowledge_resize(
-                make_resize_ack_request(
-                    participant_epoch=int(operation["participant_epoch"]),
-                    actor=actor,
-                    binding_id=str(operation["binding_id"]),
-                    resize_generation=generation,
-                    stage=stage,
-                    applied_block_count=target,
-                ),
-                actor,
+            request = make_resize_ack_request(
+                participant_epoch=int(operation["participant_epoch"]),
+                actor=actor,
+                binding_id=str(operation["binding_id"]),
+                resize_generation=generation,
+                stage=stage,
+                applied_block_count=target,
             )
+            try:
+                self._acknowledge_resize(request, actor)
+            except KapslKvControlError as error:
+                if (
+                    not retiring
+                    or error.kind == "transport"
+                    or self._resize_acknowledgement_awaited(request, actor)
+                ):
+                    raise
+                # Kapsl refused the acknowledgement and no longer waits for
+                # it: it cancelled the shrink after the tail had drained.
+                self._give_back_cancelled_retirement(operation)
+                continue
             with self._resize_lock:
                 self._resize_applied_generation = max(
                     self._resize_applied_generation, generation
@@ -1159,6 +1215,55 @@ class KapslConnectorV1(KVConnectorBase_V1, SupportsHMA):
                     for queued in self._pending_scheduler_operations
                 ):
                     del self._retire_fences[generation]
+                self._forget_cancellations_through(self._resize_applied_generation)
+
+    def _give_back_cancelled_retirement(self, operation: Mapping[str, Any]) -> None:
+        """Return the tail of a shrink Kapsl cancelled to vLLM's free queue.
+
+        Kapsl cancels a shrink only before any worker has unmapped its tail,
+        so the whole tail is still mapped and may be used again. The drain
+        may be under way, or finished and waiting for its acknowledgement.
+        """
+
+        elastic = self._elastic_block_pool
+        if elastic is None:
+            raise SharedPoolImportError("elastic scheduler block pool is unavailable")
+        generation = int(operation["resize_generation"])
+        elastic.cancel_retire()
+        from_blocks = int(operation["from_block_count"])
+        if elastic.current_blocks < from_blocks:
+            # The drain had finished and lowered vLLM's capacity.
+            elastic.apply(from_blocks)
+        with self._resize_lock:
+            if self._draining_generation == generation:
+                self._draining_generation = None
+            self._retire_fences.pop(generation, None)
+            self._pending_scheduler_operations = [
+                queued
+                for queued in self._pending_scheduler_operations
+                if int(queued["resize_generation"]) != generation
+            ]
+            # Kapsl never offers this generation again; a poll answered
+            # before the cancellation must not queue it a second time.
+            self._resize_applied_generation = max(
+                self._resize_applied_generation, generation
+            )
+            self._forget_cancellations_through(self._resize_applied_generation)
+        logger.warning(
+            "Kapsl cancelled KV shrink generation %d to %d blocks; its tail "
+            "is back in use",
+            generation,
+            int(operation["target_block_count"]),
+        )
+
+    def _forget_cancellations_through(self, generation: int) -> None:
+        """Drop cancellation records a poll can no longer offer again."""
+
+        self._cancelled_retirements = {
+            cancelled
+            for cancelled in self._cancelled_retirements
+            if cancelled > generation
+        }
 
     def _acknowledge_resize(
         self, request: Mapping[str, Any], actor: Mapping[str, Any]

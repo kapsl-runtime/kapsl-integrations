@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 from kapsl_vllm_connector.client import KapslKvControlError
 from kapsl_vllm_connector.connector import KapslConnectorMetadata, KapslConnectorV1
-from kapsl_vllm_connector.shared_pool import SharedPoolTailBusyError
 
 
 def _transport() -> KapslKvControlError:
@@ -34,19 +33,48 @@ def _operation(generation: int, stage: str, target: int) -> dict[str, Any]:
 
 
 class FakeElastic:
+    """The scheduler's block pool. ``busy`` counts drain checks that still
+    find a tail block in use; ``("apply", n)`` records a finished resize."""
+
     def __init__(self, events: list[Any], *, busy: int = 0) -> None:
         self.events = events
         self.busy = busy
         self.minimum_blocks = 2
         self.initial_blocks = 8
         self.current_blocks = 8
+        self.retire_target: int | None = None
+
+    @property
+    def retiring(self) -> bool:
+        return self.retire_target is not None
+
+    @property
+    def draining_blocks(self) -> int:
+        return self.busy
 
     def apply(self, target: int) -> None:
-        if self.busy:
-            self.busy -= 1
-            raise SharedPoolTailBusyError("1 of 4 tail blocks are still referenced")
         self.events.append(("apply", target))
         self.current_blocks = target
+
+    def retire(self, target: int) -> bool:
+        if target >= self.current_blocks:
+            return True
+        if self.retire_target is None:
+            if self.busy:
+                self.events.append(("drain", target))
+            self.retire_target = target
+        if self.busy:
+            self.busy -= 1
+            return False
+        self.retire_target = None
+        self.events.append(("apply", target))
+        self.current_blocks = target
+        return True
+
+    def cancel_retire(self) -> None:
+        if self.retire_target is not None:
+            self.events.append(("cancel_drain", self.retire_target))
+            self.retire_target = None
 
 
 class FakeClient:
@@ -135,6 +163,8 @@ def _scheduler(
     connector._step_notes_failed = False
     connector._worker_count = 1
     connector._retire_fences = {}
+    connector._draining_generation = None
+    connector._cancelled_retirements = set()
     connector._retire_hold = None
     connector._retire_hold_expired_generation = 0
     connector._block_owners = set()
@@ -332,27 +362,33 @@ class ShrinkOrderingTests(unittest.TestCase):
         with self.assertRaisesRegex(KapslKvControlError, "fenced"):
             connector.on_new_request(_request("request-1"))
 
-    def test_referenced_tail_defers_the_shrink_without_acknowledging(self) -> None:
+    def test_referenced_tail_drains_before_the_shrink_is_acknowledged(self) -> None:
         events: list[Any] = []
         connector = _scheduler(events)
         connector._elastic_block_pool.busy = 2
         operation = _operation(3, "retire_scheduler", 4)
         connector._pending_scheduler_operations = [operation]
 
-        with self.assertLogs("vllm.kapsl_vllm_connector.connector", "WARNING") as logs:
+        with self.assertLogs("vllm.kapsl_vllm_connector.connector", "INFO") as logs:
             connector._apply_scheduler_resizes()
             connector._apply_scheduler_resizes()
 
-        # One warning per generation, no acknowledgement, operation kept.
+        # The drain starts once and is reported once; nothing is acknowledged
+        # and the operation stays queued while requests still hold the tail.
         self.assertEqual(len(logs.records), 1)
-        self.assertEqual(events, [])
+        self.assertIn("draining the KV tail", logs.output[0])
+        self.assertEqual(events, [("drain", 4)])
         self.assertEqual(connector._pending_scheduler_operations, [operation])
+        self.assertEqual(connector._draining_generation, 3)
         self.assertEqual(connector._resize_applied_generation, 0)
         self.assertTrue(connector.has_pending_push_work())
 
         connector._apply_scheduler_resizes()
 
-        self.assertEqual(events, [("apply", 4), ("ack", "retire_scheduler", 3)])
+        self.assertEqual(
+            events, [("drain", 4), ("apply", 4), ("ack", "retire_scheduler", 3)]
+        )
+        self.assertIsNone(connector._draining_generation)
         self.assertEqual(connector._pending_scheduler_operations, [])
         self.assertEqual(connector._resize_applied_generation, 3)
 
@@ -374,6 +410,171 @@ class ShrinkOrderingTests(unittest.TestCase):
 
         self.assertEqual(queued_during_ack, [[operation]])
         self.assertEqual(connector._pending_scheduler_operations, [])
+
+
+class ShrinkCancellationTests(unittest.TestCase):
+    """Kapsl may cancel a shrink while its tail drains; the tail comes back."""
+
+    _LOG = "vllm.kapsl_vllm_connector.connector"
+
+    def _draining(self, events: list[Any]) -> KapslConnectorV1:
+        connector = _scheduler(events)
+        connector._elastic_block_pool.busy = 5
+        connector._pending_scheduler_operations = [_operation(3, "retire_scheduler", 4)]
+        with self.assertLogs(self._LOG, "INFO"):
+            connector._apply_scheduler_resizes()
+        self.assertEqual(connector._draining_generation, 3)
+        events.clear()
+        return connector
+
+    def test_idle_coordinator_means_the_draining_shrink_was_cancelled(self) -> None:
+        events: list[Any] = []
+        connector = self._draining(events)
+        connector._client.polls = [([], [], False)]
+
+        connector._poll_scheduler_resizes()
+        with self.assertLogs(self._LOG, "WARNING") as logs:
+            connector._apply_scheduler_resizes()
+
+        self.assertEqual(events, [("poll", "scheduler"), ("cancel_drain", 4)])
+        self.assertIn("cancelled KV shrink generation 3", logs.output[0])
+        self.assertEqual(connector._pending_scheduler_operations, [])
+        self.assertIsNone(connector._draining_generation)
+        self.assertEqual(connector._resize_applied_generation, 3)
+        self.assertEqual(connector._elastic_block_pool.current_blocks, 8)
+
+    def test_newer_resize_means_the_draining_shrink_was_cancelled(self) -> None:
+        events: list[Any] = []
+        connector = self._draining(events)
+        connector._client.polls = [([_operation(4, "activate_scheduler", 12)], [], True)]
+
+        connector._poll_scheduler_resizes()
+        with self.assertLogs(self._LOG, "WARNING"):
+            connector._apply_scheduler_resizes()
+
+        # The tail comes back first, then the growth applies on top of it.
+        self.assertEqual(
+            events,
+            [
+                ("poll", "scheduler"),
+                ("cancel_drain", 4),
+                ("apply", 12),
+                ("ack", "activate_scheduler", 4),
+            ],
+        )
+        self.assertEqual(connector._pending_scheduler_operations, [])
+        self.assertEqual(connector._resize_applied_generation, 4)
+
+    def test_pending_shrink_keeps_draining(self) -> None:
+        events: list[Any] = []
+        connector = self._draining(events)
+        connector._client.polls = [
+            ([_operation(3, "retire_scheduler", 4)], [], True),
+            ([], [], True),
+        ]
+
+        connector._poll_scheduler_resizes()
+        connector._poll_scheduler_resizes()
+        connector._apply_scheduler_resizes()
+
+        self.assertEqual(connector._cancelled_retirements, set())
+        self.assertEqual(connector._draining_generation, 3)
+        self.assertEqual(len(connector._pending_scheduler_operations), 1)
+
+    def test_drain_that_started_during_the_poll_is_not_cancelled(self) -> None:
+        events: list[Any] = []
+        connector = _scheduler(events)
+        connector._elastic_block_pool.busy = 5
+        operation = _operation(3, "retire_scheduler", 4)
+        poll = connector._client.poll_resize_state_with_handles
+
+        def racing_poll(request: dict[str, Any]):
+            # The coordinator answered "idle" before generation 3 existed;
+            # the scheduler thread received it elsewhere and started it.
+            reply = poll(request)
+            connector._pending_scheduler_operations.append(operation)
+            with self.assertLogs(self._LOG, "INFO"):
+                connector._apply_scheduler_resizes()
+            return reply
+
+        connector._client.poll_resize_state_with_handles = racing_poll
+        connector._poll_scheduler_resizes()
+
+        self.assertEqual(connector._cancelled_retirements, set())
+        self.assertEqual(connector._draining_generation, 3)
+        self.assertEqual(connector._pending_scheduler_operations, [operation])
+
+    def test_cancelled_generation_offered_by_a_stale_poll_is_not_queued(self) -> None:
+        events: list[Any] = []
+        connector = self._draining(events)
+        connector._client.polls = [
+            ([], [], False),
+            ([_operation(3, "retire_scheduler", 4)], [], True),
+        ]
+        connector._poll_scheduler_resizes()
+        with self.assertLogs(self._LOG, "WARNING"):
+            connector._apply_scheduler_resizes()
+
+        connector._poll_scheduler_resizes()
+
+        self.assertEqual(connector._pending_scheduler_operations, [])
+
+    def test_refused_acknowledgement_of_a_cancelled_shrink_gives_the_tail_back(
+        self,
+    ) -> None:
+        events: list[Any] = []
+        connector = _scheduler(events)
+        connector._pending_scheduler_operations = [_operation(3, "retire_scheduler", 4)]
+        connector._client.acks = [
+            KapslKvControlError(
+                "participant has no pending live KV resize generation",
+                kind="invalid_request",
+            )
+        ]
+        # Asked whether it still waits, the coordinator offers nothing.
+        connector._client.polls = [([], [], False)]
+
+        with self.assertLogs(self._LOG, "WARNING"):
+            connector._apply_scheduler_resizes()
+
+        self.assertEqual(
+            events,
+            [
+                ("apply", 4),
+                ("ack", "retire_scheduler", 3),
+                ("poll", "scheduler"),
+                ("apply", 8),
+            ],
+        )
+        self.assertEqual(connector._elastic_block_pool.current_blocks, 8)
+        self.assertEqual(connector._pending_scheduler_operations, [])
+        self.assertEqual(connector._resize_applied_generation, 3)
+
+    def test_refused_acknowledgement_the_coordinator_still_awaits_fails(self) -> None:
+        events: list[Any] = []
+        connector = _scheduler(events)
+        operation = _operation(3, "retire_scheduler", 4)
+        connector._pending_scheduler_operations = [operation]
+        connector._client.acks = [
+            KapslKvControlError("malformed acknowledgement", kind="invalid_request")
+        ]
+        connector._client.polls = [([operation], [], True)]
+
+        with self.assertRaisesRegex(KapslKvControlError, "malformed"):
+            connector._apply_scheduler_resizes()
+
+    def test_refused_growth_acknowledgement_still_fails(self) -> None:
+        events: list[Any] = []
+        connector = _scheduler(events)
+        connector._pending_scheduler_operations = [_operation(3, "activate_scheduler", 12)]
+        connector._client.acks = [
+            KapslKvControlError("generation 3 is fenced", kind="invalid_request")
+        ]
+
+        with self.assertRaisesRegex(KapslKvControlError, "fenced"):
+            connector._apply_scheduler_resizes()
+
+        self.assertNotIn(("poll", "scheduler"), events)
 
 
 class CapacityWaitTests(unittest.TestCase):
@@ -564,13 +765,13 @@ class WorkerNoteTests(unittest.TestCase):
 
         self.assertTrue(connector.build_connector_meta(SimpleNamespace()).resize_pending)
 
-    def test_deferred_retirement_keeps_workers_asking(self) -> None:
+    def test_draining_retirement_keeps_workers_asking(self) -> None:
         events: list[Any] = []
         connector = _scheduler(events)
         connector._elastic_block_pool = FakeElastic(events, busy=5)
         connector._pending_scheduler_operations = [_operation(2, "retire_scheduler", 4)]
 
-        with self.assertLogs("vllm.kapsl_vllm_connector.connector", "WARNING"):
+        with self.assertLogs("vllm.kapsl_vllm_connector.connector", "INFO"):
             metadata = connector.build_connector_meta(SimpleNamespace())
 
         self.assertTrue(metadata.resize_pending)
