@@ -401,9 +401,9 @@ def validate_source_contract(
         f'version = "{ADAPTER_VERSION}"',
         f'ort = {{ version = "={ORT_BINDING_VERSION}"',
         'kapsl-backend-abi = "=0.2.0"',
-        'kapsl-core = "=0.3.1"',
+        'kapsl-core = "=0.4.0"',
         'kapsl-engine-api = "=0.3.0"',
-        'kapsl-llm = { version = "=0.3.11"',
+        'kapsl-llm = { version = "=0.4.0"',
     )
     missing = [literal for literal in required_literals if literal not in manifest]
     if missing:
