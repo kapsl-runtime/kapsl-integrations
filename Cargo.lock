@@ -659,7 +659,7 @@ checksum = "f85d199a812ee32c69fdee932f57ddd25677bab5ddbf82b12535af2544091338"
 
 [[package]]
 name = "kapsl-backend-ort"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "futures",
  "half",
