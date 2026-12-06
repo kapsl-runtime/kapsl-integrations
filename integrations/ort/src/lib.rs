@@ -1083,6 +1083,7 @@ fn validate_tuning(tuning: Option<&OrtTuning>) -> FfiResult<()> {
         || tuning.bucket_dim_granularity == Some(0)
         || tuning.bucket_max_dims == Some(0)
         || tuning.peak_concurrency_hint == Some(0)
+        || tuning.intra_op_threads == Some(0)
     {
         return Err(invalid_argument(
             "native ORT tuning values must be positive when supplied",

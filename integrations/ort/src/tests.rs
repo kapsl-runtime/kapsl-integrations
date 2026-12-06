@@ -262,6 +262,26 @@ unsafe extern "C" fn capture_one_stream_chunk_then_call_cancel_hook(
 }
 
 #[test]
+fn intra_op_threads_are_optional_and_must_be_positive() {
+    // A host from before the setting sends no key: ONNX Runtime's default.
+    let older: OrtTuning =
+        serde_json::from_value(serde_json::json!({ "session_buckets": 1 })).unwrap();
+    assert_eq!(older.intra_op_threads, None);
+    assert!(validate_tuning(Some(&older)).is_ok());
+
+    let tuned: OrtTuning =
+        serde_json::from_value(serde_json::json!({ "intra_op_threads": 2 })).unwrap();
+    assert_eq!(tuned.intra_op_threads, Some(2));
+    assert!(validate_tuning(Some(&tuned)).is_ok());
+
+    let zero = OrtTuning {
+        intra_op_threads: Some(0),
+        ..OrtTuning::default()
+    };
+    assert!(validate_tuning(Some(&zero)).is_err());
+}
+
+#[test]
 fn api_table_is_backend_abi_v1_compatible() {
     // SAFETY: the exported entrypoint returns a process-lifetime static table.
     let api = unsafe { &*kapsl_backend_v1() };
@@ -1814,7 +1834,8 @@ impl InitFixture {
                 "session_buckets": 1,
                 "bucket_dim_granularity": 64,
                 "bucket_max_dims": 4,
-                "peak_concurrency_hint": peak_concurrency
+                "peak_concurrency_hint": peak_concurrency,
+                "intra_op_threads": 1
             }
         }))
         .unwrap();

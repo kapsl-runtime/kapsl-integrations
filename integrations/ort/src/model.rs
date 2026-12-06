@@ -35,6 +35,10 @@ pub(crate) struct OrtTuning {
     pub(crate) bucket_dim_granularity: Option<usize>,
     pub(crate) bucket_max_dims: Option<usize>,
     pub(crate) peak_concurrency_hint: Option<u32>,
+    /// Intra-op threads of each session. The adapter opens up to
+    /// `peak_concurrency_hint` sessions, each with a thread pool of its own;
+    /// without a count every one of them takes a thread per physical core.
+    pub(crate) intra_op_threads: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -864,40 +868,14 @@ impl OrtBackend {
             self.enter_allocation_scope(KAPSL_ALLOCATION_CLASS_WEIGHTS, request_ids)?;
         #[cfg(feature = "profile-cpu")]
         let _ = request_ids;
-        let mut builder = Session::builder()
-            .map_err(|error| backend_error(format!("create ORT session builder: {error}")))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|error| backend_error(format!("configure ORT optimization: {error}")))?
-            .with_memory_pattern(self.tuning.memory_pattern.unwrap_or(true))
-            .map_err(|error| backend_error(format!("configure ORT memory pattern: {error}")))?;
-        builder = configure_session_threads(builder, COMPILED_PROFILE)?;
-        if self.tuning.disable_cpu_mem_arena.unwrap_or(false) {
-            builder = builder
-                .with_config_entry("session.disable_cpu_mem_arena", "1")
-                .map_err(|error| backend_error(format!("disable ORT CPU arena: {error}")))?;
-        }
+        let builder = session_builder(&self.tuning)?;
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-        {
-            builder = builder
-                .with_config_entry(crate::allocator::USE_ENV_ALLOCATORS_KEY, "1")
-                .map_err(|error| {
-                    backend_error(format!(
-                        "enable governed ORT environment allocator: {error}"
-                    ))
-                })?;
-            builder = builder
-                .with_config_entry("session.disable_cpu_ep_fallback", "1")
-                .map_err(|error| {
-                    backend_error(format!("disable implicit ORT CPU fallback: {error}"))
-                })?;
-            builder = configure_accelerator_provider(builder, self.device_id)?;
-            builder = builder
-                .with_config_entry(
-                    crate::allocator::provider::SESSION_ALLOCATOR_KEY,
-                    self.allocator_lease.provider_allocator_address(),
-                )
-                .map_err(|error| backend_error(format!("bind ORT provider allocator: {error}")))?;
-        }
+        let builder = configure_accelerator_provider(builder, self.device_id)?
+            .with_config_entry(
+                crate::allocator::provider::SESSION_ALLOCATOR_KEY,
+                self.allocator_lease.provider_allocator_address(),
+            )
+            .map_err(|error| backend_error(format!("bind ORT provider allocator: {error}")))?;
         builder
             .commit_from_file(model_path)
             .map_err(|error| backend_error(format!("load ONNX model: {error}")))
@@ -938,12 +916,64 @@ fn configure_session_threads(
     if profile == ProviderProfile::Cpu {
         return Ok(builder);
     }
-    // Accelerator sessions disallow CPU EP fallback. Their per-session CPU
-    // workers otherwise spin while idle and compete with engine requests for
-    // the container's CPU budget, multiplied by every prewarmed session.
+    // Accelerator sessions run only small shape subgraphs on the CPU provider
+    // (see `session_builder`). Their per-session CPU workers otherwise spin
+    // while idle and compete with engine requests for the container's CPU
+    // budget, multiplied by every prewarmed session.
     builder
         .with_intra_threads(1)
         .map_err(|error| backend_error(format!("configure ORT accelerator threads: {error}")))
+}
+
+/// Options shared by every session this adapter creates, before an
+/// accelerator execution provider is registered.
+///
+/// Accelerator sessions must take device memory from the governed environment
+/// allocator. They deliberately do not set ORT's
+/// `session.disable_cpu_ep_fallback`: ONNX Runtime 1.23.2's CUDA provider
+/// always hands small shape-computation subgraphs (for example
+/// `Shape -> Gather -> Cast`) to the CPU provider through
+/// `GetCpuPreferredNodes`, and that option rejects any graph with a node on the
+/// CPU provider, so it fails ordinary transformer exports on every GPU. ORT
+/// 1.23.2 offers no way to tell those nodes apart from operators without a
+/// CUDA kernel. CPU-provider nodes only touch host memory: the copies to and
+/// from the device are CUDA-provider nodes whose device buffers still come from
+/// the governed allocator. Accelerator registration itself stays mandatory
+/// (`error_on_failure`), so a missing or broken CUDA/TensorRT provider fails
+/// the load instead of running the model on the CPU.
+///
+/// Accelerator sessions get one intra-op thread (`configure_session_threads`)
+/// unless `intra_op_threads` is configured; CPU sessions keep ORT's default
+/// unless it is configured.
+fn session_builder(tuning: &OrtTuning) -> FfiResult<ort::session::builder::SessionBuilder> {
+    let mut builder = Session::builder()
+        .map_err(|error| backend_error(format!("create ORT session builder: {error}")))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|error| backend_error(format!("configure ORT optimization: {error}")))?
+        .with_memory_pattern(tuning.memory_pattern.unwrap_or(true))
+        .map_err(|error| backend_error(format!("configure ORT memory pattern: {error}")))?;
+    builder = configure_session_threads(builder, COMPILED_PROFILE)?;
+    if tuning.disable_cpu_mem_arena.unwrap_or(false) {
+        builder = builder
+            .with_config_entry("session.disable_cpu_mem_arena", "1")
+            .map_err(|error| backend_error(format!("disable ORT CPU arena: {error}")))?;
+    }
+    if let Some(threads) = tuning.intra_op_threads {
+        builder = builder
+            .with_intra_threads(threads)
+            .map_err(|error| backend_error(format!("configure ORT intra-op threads: {error}")))?;
+    }
+    #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+    {
+        builder = builder
+            .with_config_entry(crate::allocator::USE_ENV_ALLOCATORS_KEY, "1")
+            .map_err(|error| {
+                backend_error(format!(
+                    "enable governed ORT environment allocator: {error}"
+                ))
+            })?;
+    }
+    Ok(builder)
 }
 
 #[cfg(feature = "profile-cuda12")]
@@ -958,7 +988,7 @@ fn configure_accelerator_provider(
             .error_on_failure()])
         .map_err(|error| {
             backend_error(format!(
-                "register {} execution provider without CPU fallback: {error}",
+                "register required {} execution provider: {error}",
                 COMPILED_PROFILE.label()
             ))
         })
@@ -982,7 +1012,7 @@ fn configure_accelerator_provider(
         ])
         .map_err(|error| {
             backend_error(format!(
-                "register {} then CUDA fallback without CPU fallback: {error}",
+                "register required {} and CUDA execution providers: {error}",
                 COMPILED_PROFILE.label()
             ))
         })
@@ -1407,3 +1437,6 @@ mod cancellation_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod session_policy_tests;
