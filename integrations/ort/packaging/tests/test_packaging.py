@@ -143,18 +143,22 @@ class AcceleratorPackagingTests(unittest.TestCase):
     def test_dependency_closure_keeps_pack_libraries_and_host_driver_external(
         self,
     ) -> None:
+        profile = package_accelerator.PROFILES["cuda12"]
+        core, shared, cuda = profile.ort_libraries
         names = {
             package_accelerator.ENTRYPOINT,
-            package_accelerator.RUNTIME_SONAME,
-            "libonnxruntime_providers_cuda.so",
+            core,
+            shared,
+            cuda,
             "libcublas.so.12",
             "libcudnn.so.9",
             "libz.so.1",
         }
         candidates = {name: self.candidate(name) for name in names}
         dependencies = {
-            package_accelerator.ENTRYPOINT: [package_accelerator.RUNTIME_SONAME],
-            "libonnxruntime_providers_cuda.so": [
+            package_accelerator.ENTRYPOINT: ["libc.so.6"],
+            cuda: [
+                shared,
                 "libcublas.so.12",
                 "libcudnn.so.9",
                 "libcuda.so.1",
@@ -163,15 +167,13 @@ class AcceleratorPackagingTests(unittest.TestCase):
             "libcublas.so.12": ["libc.so.6"],
             "libcudnn.so.9": ["libz.so.1", "libc.so.6"],
             "libz.so.1": ["libc.so.6"],
-            package_accelerator.RUNTIME_SONAME: ["libc.so.6"],
+            core: ["libc.so.6"],
+            shared: ["libc.so.6"],
         }
 
         selected = package_accelerator.resolve_dependency_closure(
             candidates,
-            {
-                package_accelerator.ENTRYPOINT,
-                "libonnxruntime_providers_cuda.so",
-            },
+            package_accelerator.root_library_names(profile, candidates),
             lambda candidate: dependencies[candidate.path.name],
         )
 
@@ -538,7 +540,7 @@ class PackArchiveTests(unittest.TestCase):
             self.assertEqual(manifest["accelerator_profile"], "cpu")
             self.assertEqual(manifest["execution_mode"], "native")
             self.assertEqual(manifest["entrypoint"], package_cpu.ENTRYPOINT)
-            self.assertEqual(manifest["pack_version"], "0.2.2")
+            self.assertEqual(manifest["pack_version"], "0.2.3")
             self.assertEqual(manifest["formats"], ["onnx"])
             self.assertIn("generate", manifest["tasks"])
             self.assertFalse(manifest["capabilities"]["governed_device_allocator"])
@@ -783,7 +785,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 repository_root=PACKAGING_ROOT.parents[2],
                 event_name="push",
                 ref_type="tag",
-                ref_name="kapsl-ort-packs-v0.2.2-kapsl-v0.2.4",
+                ref_name="kapsl-ort-packs-v0.2.3-kapsl-v0.2.4",
                 requested_kapsl_version="",
                 requested_profile="all",
                 requested_publish="false",
@@ -885,6 +887,7 @@ class ReleasePackagingTests(unittest.TestCase):
                         output_dir=output,
                         part_bytes=7,
                         consume_archive=True,
+                        installed_blake3=False,
                     )
                 )
                 self.assertFalse(archive.exists())
@@ -1356,29 +1359,6 @@ class PackagingEntrypointTests(unittest.TestCase):
         self.assertIn("/lib/x86_64-linux-gnu/libz.so.1", collector)
         self.assertIn("/usr/share/doc/zlib1g/copyright", collector)
         self.assertIn('--zlib-license "$zlib_license"', builder)
-
-
-class SourceManifestContractTests(unittest.TestCase):
-    """The packaging constants must match the real manifest (CI's pack build checks this)."""
-
-    def test_the_real_manifest_satisfies_the_packaging_constants(self) -> None:
-        manifest = (Path(__file__).resolve().parents[2] / "Cargo.toml").read_text(
-            encoding="utf-8"
-        )
-        self.assertEqual(package_cpu.missing_manifest_literals(manifest), [])
-
-    def test_a_stale_pin_is_reported(self) -> None:
-        manifest = (Path(__file__).resolve().parents[2] / "Cargo.toml").read_text(
-            encoding="utf-8"
-        )
-        stale = manifest.replace(
-            'kapsl-llm = { version = "=0.3.10"', 'kapsl-llm = { version = "=0.3.9"'
-        )
-        self.assertNotEqual(stale, manifest)
-        self.assertEqual(
-            package_cpu.missing_manifest_literals(stale),
-            ['kapsl-llm = { version = "=0.3.10"'],
-        )
 
 
 if __name__ == "__main__":

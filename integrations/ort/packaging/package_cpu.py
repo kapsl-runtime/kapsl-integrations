@@ -37,7 +37,7 @@ from fetch_ort_runtime import (
 SCHEMA_VERSION = 1
 RUNTIME_ABI = 1
 ADAPTER_ABI = "kapsl-backend-v1"
-ADAPTER_VERSION = "0.2.2"
+ADAPTER_VERSION = "0.2.3"
 ORT_BINDING_VERSION = "2.0.0-rc.11"
 RUST_TOOLCHAIN = "1.92.0"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -224,7 +224,9 @@ def inspect_elf_header(path: Path, label: str) -> None:
         raise PackageError(f"{label} has ELF machine {machine}; expected x86_64 (62)")
 
 
-def inspect_glibc_contract(path: Path, label: str) -> str:
+def inspect_glibc_contract(
+    path: Path, label: str, *, allow_dependency_free: bool = False
+) -> str | None:
     version_info = run_tool(
         ["readelf", "--version-info", "--wide", str(path)],
         f"inspect {label} glibc versions",
@@ -234,6 +236,27 @@ def inspect_glibc_contract(path: Path, label: str) -> str:
         for raw in re.findall(r"\bGLIBC_([0-9]+(?:\.[0-9]+)+)\b", version_info)
     }
     if not versions:
+        if allow_dependency_free:
+            needed, _, _ = parse_dynamic_contract(path, label)
+            unresolved = run_tool(
+                ["nm", "-D", "--undefined-only", str(path)],
+                f"inspect {label} unresolved symbols",
+            )
+            # ORT's shared-provider host can contain only pointer accessors,
+            # with no libc dependency. Permit the optional compiler CRT hooks,
+            # but never infer compatibility for required unversioned imports.
+            crt_hooks = {
+                "_ITM_deregisterTMCloneTable",
+                "_ITM_registerTMCloneTable",
+                "__cxa_finalize",
+                "__gmon_start__",
+            }
+            imports = [line.split() for line in unresolved.splitlines() if line.strip()]
+            if not needed and all(
+                len(fields) == 2 and fields[0] in {"w", "v"} and fields[1] in crt_hooks
+                for fields in imports
+            ):
+                return None
         raise PackageError(f"{label} declares no versioned glibc requirements")
     maximum = max(versions)
     if maximum > MAX_GLIBC_VERSION:
@@ -374,25 +397,20 @@ def validate_source_contract(
     manifest = read_bounded(
         repository_root / "integrations/ort/Cargo.toml", "ORT Cargo manifest"
     ).decode("utf-8")
-    missing = missing_manifest_literals(manifest)
+    required_literals = (
+        f'version = "{ADAPTER_VERSION}"',
+        f'ort = {{ version = "={ORT_BINDING_VERSION}"',
+        'kapsl-backend-abi = "=0.2.0"',
+        'kapsl-core = "=0.4.0"',
+        'kapsl-engine-api = "=0.3.0"',
+        'kapsl-llm = { version = "=0.4.0"',
+    )
+    missing = [literal for literal in required_literals if literal not in manifest]
     if missing:
         raise PackageError(
             "ORT source manifest does not match packaging constants: "
             + ", ".join(missing)
         )
-
-
-def missing_manifest_literals(manifest: str) -> list[str]:
-    """Pins the packaging constants require in integrations/ort/Cargo.toml."""
-    required_literals = (
-        f'version = "{ADAPTER_VERSION}"',
-        f'ort = {{ version = "={ORT_BINDING_VERSION}"',
-        'kapsl-backend-abi = "=0.2.0"',
-        'kapsl-core = "=0.3.0"',
-        'kapsl-engine-api = "=0.3.0"',
-        'kapsl-llm = { version = "=0.3.10"',
-    )
-    return [literal for literal in required_literals if literal not in manifest]
 
 
 def json_bytes(value: Mapping[str, Any]) -> bytes:

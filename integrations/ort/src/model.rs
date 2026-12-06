@@ -1,11 +1,10 @@
-use crate::tensor::{dtype_bytes, from_ort_value, to_session_input, BorrowedTensor, OwnedTensor};
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-use crate::{
-    allocator::{
-        AllocationScope, AllocationScopeBridge, AllocatorLease, ClientKey, HostDeviceCallbacks,
-    },
-    profile::COMPILED_PROFILE,
+use crate::allocator::{
+    AllocationScope, AllocationScopeBridge, AllocatorLease, ClientKey, HostDeviceCallbacks,
 };
+use crate::profile::{ProviderProfile, COMPILED_PROFILE};
+use crate::request_profile::{RequestProfile, RequestTiming};
+use crate::tensor::{dtype_bytes, from_ort_value, to_session_input, BorrowedTensor, OwnedTensor};
 use crate::{backend_error, cancelled_error, invalid_argument, FfiResult};
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 use kapsl_backend_abi::{KAPSL_ALLOCATION_CLASS_WEIGHTS, KAPSL_ALLOCATION_CLASS_WORKSPACE};
@@ -252,6 +251,7 @@ impl Drop for PooledSession<'_> {
 }
 
 pub(crate) struct OrtBackend {
+    pub(crate) request_profile: RequestProfile,
     tuning: OrtTuning,
     loaded: RwLock<Option<Arc<LoadedModel>>>,
     active_requests: ActiveRequests,
@@ -260,7 +260,7 @@ pub(crate) struct OrtBackend {
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     allocation_scopes: AllocationScopeBridge,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-    _allocator_lease: AllocatorLease,
+    allocator_lease: AllocatorLease,
 }
 
 #[derive(Default)]
@@ -448,6 +448,7 @@ impl OrtBackend {
         retain_ort_environment()?;
         Ok(Self {
             tuning,
+            request_profile: RequestProfile::new("ort", 0, 0),
             loaded: RwLock::new(None),
             active_requests: ActiveRequests::default(),
         })
@@ -470,11 +471,12 @@ impl OrtBackend {
                 .map_err(backend_error)?;
         Ok(Self {
             tuning,
+            request_profile: RequestProfile::new("ort", model_id, replica_id),
             loaded: RwLock::new(None),
             active_requests: ActiveRequests::default(),
             device_id,
             allocation_scopes: AllocationScopeBridge::new(device_id, allocation_client),
-            _allocator_lease: allocator_lease,
+            allocator_lease,
         })
     }
 
@@ -509,6 +511,8 @@ impl OrtBackend {
                 "ORT model is already loaded; unload it before loading another model",
             ));
         }
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        self.allocator_lease.reclaim().map_err(backend_error)?;
         let canonical = model_path.canonicalize().map_err(|error| {
             backend_error(format!(
                 "resolve ONNX model {}: {error}",
@@ -545,6 +549,9 @@ impl OrtBackend {
         inputs: &[BorrowedTensor<'_>],
         registration: &RequestRegistration<'_>,
     ) -> FfiResult<OwnedTensor> {
+        let mut timing = self
+            .request_profile
+            .start("ort.infer", registration.request_ids()[0]);
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
         let _allocation_scope = self
             .enter_allocation_scope(KAPSL_ALLOCATION_CLASS_WORKSPACE, registration.request_ids())?;
@@ -561,11 +568,19 @@ impl OrtBackend {
         registration.attach(Arc::new(SessionWaitTerminator {
             pool: Arc::clone(&pool),
         }))?;
+        timing.mark("scope_and_session_selection");
         let mut session = pool.acquire(
             || self.create_session(&loaded.model_path, registration.request_ids()),
             || registration.is_cancelled(),
         )?;
-        infer_with_session(&mut session, inputs, &loaded.metadata, registration)
+        timing.mark("session_acquire");
+        infer_with_session(
+            &mut session,
+            inputs,
+            &loaded.metadata,
+            registration,
+            &mut timing,
+        )
     }
 
     pub(crate) fn infer_batch(
@@ -573,6 +588,7 @@ impl OrtBackend {
         requests: &[Vec<BorrowedTensor<'_>>],
         registration: &RequestRegistration<'_>,
     ) -> FfiResult<Vec<OwnedTensor>> {
+        let can_stack = self.supports_request_coalescing();
         let mut results = (0..requests.len()).map(|_| None).collect::<Vec<_>>();
         let mut groups: HashMap<BatchKey, Vec<usize>> = HashMap::new();
 
@@ -582,7 +598,7 @@ impl OrtBackend {
                     "native ORT batch request {index} has no primary input"
                 )));
             };
-            if inputs.len() != 1 || primary.shape.len() < 2 {
+            if !can_stack || inputs.len() != 1 || primary.shape.len() < 2 {
                 results[index] = Some(self.infer(inputs, registration)?);
                 continue;
             }
@@ -613,8 +629,8 @@ impl OrtBackend {
                     if registration.is_cancelled()? {
                         return Err(error);
                     }
-                    // Fixed-batch graphs and unusual output layouts may reject
-                    // an otherwise compatible stack. Preserve correctness by
+                    // Unusual output layouts may reject an otherwise
+                    // compatible stack. Preserve correctness by
                     // using the same per-request path as embedded ORT.
                     for index in indices {
                         results[index] = Some(self.infer(&requests[index], registration)?);
@@ -659,6 +675,9 @@ impl OrtBackend {
             .write()
             .map_err(|_| backend_error("native ORT model state lock is poisoned"))?;
         *loaded = None;
+        drop(loaded);
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        self.allocator_lease.reclaim().map_err(backend_error)?;
         Ok(())
     }
 
@@ -681,6 +700,48 @@ impl OrtBackend {
         self.loaded_model()
             .map(|loaded| collect_pool_stats(&loaded))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn supports_request_coalescing(&self) -> bool {
+        self.loaded_model().is_ok_and(|model| {
+            model.metadata.input_names.len() == 1
+                && model
+                    .metadata
+                    .input_shapes
+                    .first()
+                    .is_some_and(|shape| shape.len() >= 2 && shape[0] < 0)
+        })
+    }
+
+    /// Request-transient bytes for the conventional inputs this request
+    /// leaves for the adapter to fill in. Zero until a model is loaded.
+    pub(crate) fn planned_synthesized_input_bytes(
+        &self,
+        inputs: &[BorrowedTensor<'_>],
+        primary_shape: &[i64],
+    ) -> FfiResult<usize> {
+        let Ok(model) = self.loaded_model() else {
+            return Ok(0);
+        };
+        model
+            .metadata
+            .input_names
+            .iter()
+            .skip(1)
+            .filter(|model_name| {
+                !inputs
+                    .iter()
+                    .skip(1)
+                    .any(|input| input.name == model_name.as_str())
+            })
+            .try_fold(0_usize, |bytes, model_name| {
+                bytes
+                    .checked_add(crate::tensor::synthesized_input_bytes(
+                        model_name,
+                        primary_shape,
+                    )?)
+                    .ok_or_else(|| invalid_argument("native ORT synthesized input bytes overflow"))
+            })
     }
 
     pub(crate) fn actual_memory(&self, allocation_id: &str) -> MemoryReport {
@@ -727,10 +788,7 @@ impl OrtBackend {
     }
 
     fn max_bucket_sessions(&self) -> usize {
-        self.tuning
-            .session_buckets
-            .unwrap_or(4)
-            .clamp(1, MAX_SESSION_BUCKETS)
+        bucket_session_limit(COMPILED_PROFILE, self.tuning.session_buckets)
     }
 
     fn pool_for_request(
@@ -812,7 +870,12 @@ impl OrtBackend {
         let _ = request_ids;
         let builder = session_builder(&self.tuning)?;
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-        let builder = configure_accelerator_provider(builder, self.device_id)?;
+        let builder = configure_accelerator_provider(builder, self.device_id)?
+            .with_config_entry(
+                crate::allocator::provider::SESSION_ALLOCATOR_KEY,
+                self.allocator_lease.provider_allocator_address(),
+            )
+            .map_err(|error| backend_error(format!("bind ORT provider allocator: {error}")))?;
         builder
             .commit_from_file(model_path)
             .map_err(|error| backend_error(format!("load ONNX model: {error}")))
@@ -828,6 +891,38 @@ impl OrtBackend {
             .enter_adapter_scope(allocation_class, request_ids)
             .map_err(backend_error)
     }
+}
+
+/// How many session pools a model may keep: the primary pool plus one per
+/// extra input-shape bucket.
+///
+/// On CPU, a bucket pool keeps a session whose memory pattern fits that shape
+/// range. On CUDA/TensorRT every extra session uploads another full copy of the
+/// weights through the governed device allocator, so a few distinct input
+/// lengths fill a fixed device pool (kapsl-engine#250). ORT already serves
+/// dynamic shapes from one session, so accelerators keep a single pool and
+/// ignore `session_buckets`.
+fn bucket_session_limit(profile: ProviderProfile, configured: Option<usize>) -> usize {
+    if profile != ProviderProfile::Cpu {
+        return 1;
+    }
+    configured.unwrap_or(4).clamp(1, MAX_SESSION_BUCKETS)
+}
+
+fn configure_session_threads(
+    builder: ort::session::builder::SessionBuilder,
+    profile: ProviderProfile,
+) -> FfiResult<ort::session::builder::SessionBuilder> {
+    if profile == ProviderProfile::Cpu {
+        return Ok(builder);
+    }
+    // Accelerator sessions run only small shape subgraphs on the CPU provider
+    // (see `session_builder`). Their per-session CPU workers otherwise spin
+    // while idle and compete with engine requests for the container's CPU
+    // budget, multiplied by every prewarmed session.
+    builder
+        .with_intra_threads(1)
+        .map_err(|error| backend_error(format!("configure ORT accelerator threads: {error}")))
 }
 
 /// Options shared by every session this adapter creates, before an
@@ -846,6 +941,10 @@ impl OrtBackend {
 /// the governed allocator. Accelerator registration itself stays mandatory
 /// (`error_on_failure`), so a missing or broken CUDA/TensorRT provider fails
 /// the load instead of running the model on the CPU.
+///
+/// Accelerator sessions get one intra-op thread (`configure_session_threads`)
+/// unless `intra_op_threads` is configured; CPU sessions keep ORT's default
+/// unless it is configured.
 fn session_builder(tuning: &OrtTuning) -> FfiResult<ort::session::builder::SessionBuilder> {
     let mut builder = Session::builder()
         .map_err(|error| backend_error(format!("create ORT session builder: {error}")))?
@@ -853,6 +952,7 @@ fn session_builder(tuning: &OrtTuning) -> FfiResult<ort::session::builder::Sessi
         .map_err(|error| backend_error(format!("configure ORT optimization: {error}")))?
         .with_memory_pattern(tuning.memory_pattern.unwrap_or(true))
         .map_err(|error| backend_error(format!("configure ORT memory pattern: {error}")))?;
+    builder = configure_session_threads(builder, COMPILED_PROFILE)?;
     if tuning.disable_cpu_mem_arena.unwrap_or(false) {
         builder = builder
             .with_config_entry("session.disable_cpu_mem_arena", "1")
@@ -919,6 +1019,8 @@ fn configure_accelerator_provider(
 }
 
 fn retain_ort_environment() -> FfiResult<()> {
+    #[cfg(feature = "scoped-provider-runtime")]
+    crate::provider_runtime::initialize().map_err(backend_error)?;
     match ORT_ENVIRONMENT.get_or_init(|| {
         ort::environment::get_environment()
             .map_err(|error| format!("initialize shared ORT environment: {error}"))
@@ -1022,46 +1124,54 @@ fn infer_with_session(
     inputs: &[BorrowedTensor<'_>],
     metadata: &ModelMetadata,
     registration: &RequestRegistration<'_>,
+    timing: &mut RequestTiming<'_>,
 ) -> FfiResult<OwnedTensor> {
-    if inputs.len() != metadata.input_names.len() {
-        return Err(invalid_argument(format!(
-            "ONNX model requires {} inputs, request supplied {}",
-            metadata.input_names.len(),
-            inputs.len()
-        )));
-    }
+    let primary = inputs
+        .first()
+        .ok_or_else(|| invalid_argument("native ORT request has no primary input"))?;
     let primary_output_name = metadata
         .output_names
         .first()
         .ok_or_else(|| backend_error("ONNX model declares no outputs"))?;
     let run_options = Arc::new(CancellableRunOptions::primary(primary_output_name)?);
     registration.attach(Arc::clone(&run_options) as Arc<dyn RunTerminator>)?;
+    timing.mark("run_options");
 
-    let output_result = if inputs.len() == 1 {
-        let value = to_session_input(&inputs[0])?;
+    // The engine ABI bridge names the primary tensor `input`; as with embedded
+    // ORT it maps positionally to model input zero and every other model input
+    // is matched by its declared name. Request tensors the model does not
+    // declare are not sent to ORT, again as embedded ORT: task postprocessing
+    // may still read them, so an `attention_mask` can drive embedding pooling
+    // for a graph that has no such input.
+    let output_result = if metadata.input_names.len() == 1 {
+        let value = to_session_input(primary)?;
+        timing.mark("tensor_conversion");
         session.run_with_options([value], run_options.options())
     } else {
         let mut values: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
-            Vec::with_capacity(inputs.len());
+            Vec::with_capacity(metadata.input_names.len());
         for (index, model_name) in metadata.input_names.iter().enumerate() {
-            // The engine ABI bridge names the primary tensor `input`; as with
-            // embedded ORT it maps positionally to model input zero. Every
-            // additional tensor is matched by the model's declared name.
-            let input = if index == 0 {
-                &inputs[0]
+            let value = if index == 0 {
+                to_session_input(primary)?
+            } else if let Some(input) = inputs.iter().skip(1).find(|input| input.name == model_name)
+            {
+                to_session_input(input)?
             } else {
-                inputs
-                    .iter()
-                    .skip(1)
-                    .find(|input| input.name == model_name)
-                    .ok_or_else(|| {
-                        invalid_argument(format!("ONNX request is missing input `{model_name}`"))
-                    })?
+                // Embedded ORT fills in a missing `attention_mask` or
+                // `position_ids`. It also fabricates empty float16
+                // `past_key_values` for decoder graphs; that workaround is
+                // deliberately not ported, because KV-cache decoders run on
+                // this adapter's generation backend.
+                crate::tensor::synthesized_input(model_name, primary.shape)?.ok_or_else(|| {
+                    invalid_argument(format!("ONNX request is missing input `{model_name}`"))
+                })?
             };
-            values.push((Cow::Borrowed(model_name.as_str()), to_session_input(input)?));
+            values.push((Cow::Borrowed(model_name.as_str()), value));
         }
+        timing.mark("tensor_conversion");
         session.run_with_options(values, run_options.options())
     };
+    timing.mark("ort_run");
     let outputs = match output_result {
         Ok(outputs) => outputs,
         Err(error) if registration.is_cancelled()? => {
@@ -1079,7 +1189,9 @@ fn infer_with_session(
     if outputs.len() == 0 {
         return Err(backend_error("ORT returned no primary output"));
     }
-    from_ort_value(&outputs[0], primary_output_name)
+    let result = from_ort_value(&outputs[0], primary_output_name);
+    timing.mark("output_conversion");
+    result
 }
 
 fn collect_pool_stats(loaded: &LoadedModel) -> SessionPoolStats {
@@ -1173,6 +1285,93 @@ fn tensor_element_name(element_type: TensorElementType) -> &'static str {
         TensorElementType::Int64 => "int64",
         TensorElementType::Uint8 => "uint8",
         _ => "unsupported",
+    }
+}
+
+#[cfg(test)]
+mod bucket_policy_tests {
+    use super::*;
+
+    #[test]
+    fn accelerators_keep_one_session_pool_whatever_the_bucket_tuning() {
+        for profile in ProviderProfile::ALL {
+            for configured in [None, Some(1), Some(4), Some(MAX_SESSION_BUCKETS)] {
+                let limit = bucket_session_limit(profile, configured);
+                if profile == ProviderProfile::Cpu {
+                    assert_eq!(limit, configured.unwrap_or(4), "{profile:?} {configured:?}");
+                } else {
+                    assert_eq!(limit, 1, "{profile:?} {configured:?}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod threading_tests {
+    use super::*;
+    use ort::environment::ThreadManager;
+    use ort::value::Tensor;
+    use std::thread::{self, JoinHandle};
+
+    struct CountingThreads(Arc<AtomicUsize>);
+
+    impl ThreadManager for CountingThreads {
+        type Thread = JoinHandle<()>;
+
+        fn create(&self, work: impl FnOnce() + Send + 'static) -> ort::Result<Self::Thread> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(thread::spawn(work))
+        }
+
+        fn join(thread: Self::Thread) -> ort::Result<()> {
+            thread.join().expect("ORT worker panicked");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn accelerator_session_pools_do_not_spawn_cpu_workers() {
+        // Use the real CPU runtime and count actual ORT worker creations.
+        // No GPU provider is registered and no timing threshold is involved.
+        // Two threads also make the CPU control meaningful on a one-core host.
+        retain_ort_environment().unwrap();
+        for profile in ProviderProfile::ALL {
+            let created = Arc::new(AtomicUsize::new(0));
+            let mut sessions = Vec::new();
+            for _ in 0..4 {
+                let builder = Session::builder()
+                    .unwrap()
+                    .with_independent_thread_pool()
+                    .unwrap()
+                    .with_intra_threads(2)
+                    .unwrap()
+                    .with_thread_manager(CountingThreads(Arc::clone(&created)))
+                    .unwrap();
+                let mut session = configure_session_threads(builder, profile)
+                    .unwrap()
+                    .commit_from_memory(include_bytes!("../tests/fixtures/profile-matmul.onnx"))
+                    .unwrap();
+                let input = Tensor::from_array(([1, 4], vec![1.0_f32, 2.0, 3.0, 4.0])).unwrap();
+                {
+                    let output = session.run(ort::inputs![input]).unwrap();
+                    let (shape, values) = output[0].try_extract_tensor::<f32>().unwrap();
+                    assert_eq!(shape.as_ref(), &[1, 4]);
+                    assert_eq!(values, &[2.0, 4.0, 6.0, 8.0]);
+                }
+                sessions.push(session);
+            }
+            assert_eq!(
+                created.load(Ordering::SeqCst),
+                if profile == ProviderProfile::Cpu {
+                    4
+                } else {
+                    0
+                },
+                "{profile:?} session pool created unexpected CPU workers"
+            );
+            drop(sessions);
+        }
     }
 }
 

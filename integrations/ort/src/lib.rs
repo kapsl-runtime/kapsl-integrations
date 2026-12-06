@@ -16,6 +16,9 @@ compile_error!("select exactly one ORT profile feature");
 ))]
 compile_error!("ORT profile features are mutually exclusive");
 
+#[cfg(all(feature = "profile-cpu", feature = "scoped-provider-runtime"))]
+compile_error!("scoped-provider-runtime is available only for accelerator profiles");
+
 use kapsl_backend_abi::*;
 use kapsl_core::Manifest;
 use kapsl_engine_api::{EngineMetrics, MemoryAllocationClass, MemoryDomain, MemoryReport};
@@ -29,13 +32,20 @@ use std::time::Instant;
 mod model;
 mod preprocess;
 mod profile;
+mod request_profile;
 mod task;
 mod tensor;
+#[cfg(any(test, feature = "profile-tensorrt10"))]
+mod tensorrt_profiles;
 
 mod generation;
+#[cfg(any(test, feature = "profile-tensorrt10"))]
+mod generation_session;
 
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 mod allocator;
+#[cfg(feature = "scoped-provider-runtime")]
+mod provider_runtime;
 
 use model::{OrtBackend, OrtTuning, SessionPoolStats};
 use preprocess::InputPreprocessor;
@@ -415,19 +425,22 @@ unsafe extern "C" fn initialize(
                     config.model_id,
                     config.replica_id,
                     host.governed_device_callbacks()?,
+                    &manifest,
                 )?))
             }
         } else {
             #[cfg(feature = "profile-cpu")]
-            let backend = OrtBackend::new_cpu(options.onnx_tuning.unwrap_or_default())?;
+            let mut backend = OrtBackend::new_cpu(options.onnx_tuning.unwrap_or_default())?;
             #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-            let backend = OrtBackend::new_accelerator(
+            let mut backend = OrtBackend::new_accelerator(
                 options.onnx_tuning.unwrap_or_default(),
                 config.device_id,
                 config.model_id,
                 config.replica_id,
                 host.governed_device_callbacks()?,
             )?;
+            backend.request_profile =
+                request_profile::RequestProfile::new("ort", config.model_id, config.replica_id);
             PackBackend::Stateless(Box::new(backend))
         };
         let state = Box::new(PackState {
@@ -506,15 +519,21 @@ unsafe extern "C" fn planned_request_memory(
     with_ffi_error(error_out, || {
         let state = unsafe { state(handle) }?;
         let report = match &state.backend {
-            PackBackend::Stateless(_) => {
+            PackBackend::Stateless(backend) => {
                 let (_, tensors) = unsafe { request_tensors(request) }?;
                 let input_bytes = tensors.iter().try_fold(0_usize, |bytes, tensor| {
                     bytes
                         .checked_add(tensor.data.len())
                         .ok_or_else(|| invalid_argument("native ORT request input bytes overflow"))
                 })?;
+                let preprocessing_bytes = state.preprocessor.planned_additional_bytes(&tensors)?;
+                let synthesized_bytes = backend.planned_synthesized_input_bytes(
+                    &tensors,
+                    &state.preprocessor.planned_primary_shape(&tensors)?,
+                )?;
                 let bytes = input_bytes
-                    .checked_add(state.preprocessor.planned_additional_bytes(&tensors)?)
+                    .checked_add(preprocessing_bytes)
+                    .and_then(|bytes| bytes.checked_add(synthesized_bytes))
                     .ok_or_else(|| {
                         invalid_argument("native ORT request memory estimate overflows")
                     })?;
@@ -551,13 +570,17 @@ unsafe extern "C" fn infer(
             return unsafe { write_result(result_out, tensor) };
         }
         let backend = state.stateless_backend()?;
+        let mut timing = backend.request_profile.start("adapter.infer", 0);
         let (request_id, tensors) = unsafe { request_tensors(request) }?;
+        timing.request_id(request_id);
+        timing.mark("request_conversion");
         let registration = backend.register_requests(&[request_id])?;
         if unsafe { request_is_cancelled(request, request_id) } || registration.is_cancelled()? {
             return Err(cancelled_error(
                 "native ORT request was cancelled before execution",
             ));
         }
+        timing.mark("cancellation_registration");
         let started = Instant::now();
         let result = (|| {
             let prepared = state.preprocessor.prepare(&tensors)?;
@@ -568,12 +591,22 @@ unsafe extern "C" fn infer(
                     "native ORT request was cancelled during preprocessing",
                 ));
             }
+            let image = prepared
+                .as_ref()
+                .and_then(|prepared| prepared.image_placement());
             let effective_tensors = prepared
                 .as_ref()
                 .map_or_else(|| tensors.clone(), |prepared| prepared.views(&tensors));
-            backend
-                .infer(&effective_tensors, &registration)
-                .and_then(|output| state.task.postprocess(output, &effective_tensors))
+            timing.mark("preprocessing");
+            let output = backend.infer(&effective_tensors, &registration);
+            timing.mark("backend_infer");
+            let output = output.and_then(|output| {
+                state
+                    .task
+                    .postprocess(output, &effective_tensors, image.as_ref())
+            });
+            timing.mark("postprocessing");
+            output
         })();
         let elapsed = started.elapsed().as_secs_f64();
         let loaded_bytes = state.stateless_resident_memory_usage()?;
@@ -583,13 +616,16 @@ unsafe extern "C" fn infer(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .record(elapsed, 1, result.is_ok(), loaded_bytes, pool);
+        timing.mark("metrics");
         let tensor = result?;
         if unsafe { request_is_cancelled(request, request_id) } || registration.is_cancelled()? {
             return Err(cancelled_error(
                 "native ORT request was cancelled during execution",
             ));
         }
-        unsafe { write_result(result_out, tensor) }
+        let result = unsafe { write_result(result_out, tensor) };
+        timing.mark("result_conversion");
+        result
     })
 }
 
@@ -756,9 +792,21 @@ unsafe extern "C" fn infer_batch(
                         .map_or_else(|| inputs.clone(), |prepared| prepared.views(inputs))
                 })
                 .collect::<Vec<_>>();
+            let images = prepared
+                .iter()
+                .map(|prepared| {
+                    prepared
+                        .as_ref()
+                        .and_then(|prepared| prepared.image_placement())
+                })
+                .collect::<Vec<_>>();
             backend
                 .infer_batch(&effective_tensors, &registration)
-                .and_then(|outputs| state.task.postprocess_batch(outputs, &effective_tensors))
+                .and_then(|outputs| {
+                    state
+                        .task
+                        .postprocess_batch(outputs, &effective_tensors, &images)
+                })
         })();
         let elapsed = started.elapsed().as_secs_f64();
         let loaded_bytes = state.stateless_resident_memory_usage()?;
@@ -871,12 +919,22 @@ unsafe extern "C" fn batching_policy(
     with_ffi_error(error_out, || {
         let state = unsafe { state(handle) }?;
         let policy = match &state.backend {
-            PackBackend::Stateless(_) => BatchingPolicy {
-                mode: "request_coalescing",
-                max_requests: MAX_BATCH_REQUESTS,
-                self_batches: true,
-                supports_priority: false,
-            },
+            PackBackend::Stateless(backend) => {
+                // An infer_batch entrypoint can still serve independent
+                // requests for a fixed-batch graph. Only advertise scheduler
+                // coalescing when the loaded graph accepts a dynamic batch.
+                let coalesces = backend.supports_request_coalescing();
+                BatchingPolicy {
+                    mode: if coalesces {
+                        "request_coalescing"
+                    } else {
+                        "none"
+                    },
+                    max_requests: if coalesces { MAX_BATCH_REQUESTS } else { 1 },
+                    self_batches: false,
+                    supports_priority: false,
+                }
+            }
             PackBackend::Generation(_) => BatchingPolicy {
                 mode: "continuous",
                 max_requests: 1,
@@ -907,7 +965,13 @@ unsafe extern "C" fn unload(handle: *mut c_void, error_out: *mut KapslOwnedBuffe
     with_ffi_error(error_out, || {
         let state = unsafe { state(handle) }?;
         match &state.backend {
-            PackBackend::Stateless(backend) => backend.unload()?,
+            PackBackend::Stateless(backend) => {
+                let result = backend.unload();
+                backend
+                    .request_profile
+                    .flush(|line| state.logger.emit(KAPSL_LOG_INFO, line));
+                result?;
+            }
             PackBackend::Generation(backend) => backend.unload()?,
         }
         state.logger.emit(KAPSL_LOG_INFO, "unloaded ONNX model");
@@ -922,6 +986,11 @@ unsafe extern "C" fn shutdown(handle: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: shutdown is the terminal operation and consumes the handle.
         let state = unsafe { Box::from_raw(handle.cast::<PackState>()) };
+        if let PackBackend::Stateless(backend) = &state.backend {
+            backend
+                .request_profile
+                .flush(|line| state.logger.emit(KAPSL_LOG_INFO, line));
+        }
         state
             .logger
             .emit(KAPSL_LOG_INFO, "shutting down native ORT adapter");
@@ -1276,3 +1345,6 @@ fn with_ffi_error(
 
 #[cfg(all(test, feature = "profile-cpu"))]
 mod tests;
+
+#[cfg(all(test, feature = "profile-cuda12"))]
+mod gpu_tests;

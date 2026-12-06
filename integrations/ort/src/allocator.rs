@@ -28,6 +28,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) mod provider;
+
 pub(crate) const USE_ENV_ALLOCATORS_KEY: &str = "session.use_env_allocators";
 
 const CUDA_ALLOCATION_ALIGNMENT: u64 = 256;
@@ -277,6 +279,7 @@ struct LiveAllocation {
     allocation: KapslDeviceAllocationV1,
     callbacks: HostDeviceCallbacks,
     client: ClientKey,
+    provider_id: Option<u64>,
 }
 
 // SAFETY: the opaque device pointer is never dereferenced here. The matching
@@ -292,7 +295,7 @@ struct AllocatorInner {
 struct AllocatorState {
     memory_info: MemoryInfo,
     device_id: i32,
-    inner: Mutex<AllocatorInner>,
+    inner: Arc<Mutex<AllocatorInner>>,
 }
 
 #[repr(C)]
@@ -331,6 +334,19 @@ fn allocate_scoped(device_id: i32, state: &Mutex<AllocatorInner>, size: usize) -
         );
         return std::ptr::null_mut();
     };
+    allocate_with_context(state, &context, size, CUDA_ALLOCATION_ALIGNMENT, None)
+}
+
+fn allocate_with_context(
+    state: &Mutex<AllocatorInner>,
+    context: &AllocationContext,
+    size: usize,
+    alignment: u64,
+    provider_id: Option<u64>,
+) -> *mut c_void {
+    if size == 0 || alignment == 0 || !alignment.is_power_of_two() {
+        return std::ptr::null_mut();
+    }
     let mut inner = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -354,12 +370,12 @@ fn allocate_scoped(device_id: i32, state: &Mutex<AllocatorInner>, size: usize) -
         &context.request_ids,
     );
     let request = KapslScopedDeviceAllocationRequestV1::new(
-        device_id as u32,
+        context.device_id as u32,
         KAPSL_MEMORY_CUDA,
         context.allocation_class,
         scope,
         bytes,
-        CUDA_ALLOCATION_ALIGNMENT,
+        alignment,
     );
     let allocation = match callbacks.allocate(&request) {
         Ok(allocation) => allocation,
@@ -376,7 +392,7 @@ fn allocate_scoped(device_id: i32, state: &Mutex<AllocatorInner>, size: usize) -
         && allocation.allocation_id != 0
         && pointer != 0
         && allocation.granted_bytes >= bytes
-        && pointer.is_multiple_of(CUDA_ALLOCATION_ALIGNMENT as usize);
+        && (pointer as u64).is_multiple_of(alignment);
     if !valid || inner.live.contains_key(&pointer) {
         let _ = callbacks.free(&allocation);
         callbacks.emit_error(
@@ -390,6 +406,7 @@ fn allocate_scoped(device_id: i32, state: &Mutex<AllocatorInner>, size: usize) -
             allocation,
             callbacks,
             client: context.client,
+            provider_id,
         },
     );
     pointer as *mut c_void
@@ -491,6 +508,18 @@ pub(crate) struct AllocatorLease {
     device_id: i32,
     client: ClientKey,
     callbacks: HostDeviceCallbacks,
+    provider_allocator: Box<provider::ProviderAllocator>,
+}
+
+impl AllocatorLease {
+    pub(crate) fn provider_allocator_address(&self) -> String {
+        self.provider_allocator.address()
+    }
+    // The caller must first drain its requests and drop its ORT sessions and
+    // values. Keep the client registered so a later load can use fresh scopes.
+    pub(crate) fn reclaim(&self) -> Result<(), String> {
+        reclaim_client_allocations(self.device_id, self.client, self.callbacks)
+    }
 }
 
 impl Drop for AllocatorLease {
@@ -506,6 +535,7 @@ pub(crate) fn register_client(
     client: ClientKey,
     callbacks: HostDeviceCallbacks,
 ) -> Result<AllocatorLease, String> {
+    crate::provider_runtime::initialize()?;
     let mut registry = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -523,10 +553,16 @@ pub(crate) fn register_client(
             ));
         }
         inner.clients.insert(client, callbacks);
+        let provider_allocator = provider::ProviderAllocator::new(
+            device_id,
+            client,
+            Arc::clone(&registration.allocator.state.inner),
+        );
         return Ok(AllocatorLease {
             device_id,
             client,
             callbacks,
+            provider_allocator,
         });
     }
 
@@ -552,16 +588,18 @@ pub(crate) fn register_client(
         state: AllocatorState {
             memory_info,
             device_id,
-            inner: Mutex::new(AllocatorInner {
+            inner: Arc::new(Mutex::new(AllocatorInner {
                 clients,
                 live: HashMap::new(),
-            }),
+            })),
         },
     });
     // SAFETY: the Box pins the allocator until successful unregistration.
     let status =
         unsafe { (ort::api().RegisterAllocator)(environment.ptr().cast_mut(), &mut allocator.ort) };
     status_to_result(status).map_err(|error| format!("ORT RegisterAllocator failed: {error}"))?;
+    let provider_allocator =
+        provider::ProviderAllocator::new(device_id, client, Arc::clone(&allocator.state.inner));
     registry.insert(
         device_id,
         Registration {
@@ -573,7 +611,69 @@ pub(crate) fn register_client(
         device_id,
         client,
         callbacks,
+        provider_allocator,
     })
+}
+
+fn reclaim_client_allocations(
+    device_id: i32,
+    client: ClientKey,
+    callbacks: HostDeviceCallbacks,
+) -> Result<(), String> {
+    let state = {
+        let registry = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let registration = registry.get(&device_id).ok_or_else(|| {
+            format!("ORT governed allocator for device {device_id} was already unregistered")
+        })?;
+        Arc::clone(&registration.allocator.state.inner)
+    };
+    // Do not hold the registry/allocator lock across synchronization: another
+    // model may need its allocator callbacks to finish outstanding work.
+    let status = callbacks.synchronize(device_id as u32);
+    if status != KAPSL_STATUS_OK {
+        return Err(format!(
+            "device synchronization failed with status {status}"
+        ));
+    }
+    let allocations = {
+        let mut inner = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pointers = inner
+            .live
+            .iter()
+            .filter_map(|(pointer, live)| (live.client == client).then_some(*pointer))
+            .collect::<Vec<_>>();
+        pointers
+            .into_iter()
+            .filter_map(|pointer| inner.live.remove(&pointer).map(|live| (pointer, live)))
+            .collect::<Vec<_>>()
+    };
+    let mut errors = Vec::new();
+    for (pointer, live) in allocations {
+        let status = live.callbacks.free(&live.allocation);
+        if status != KAPSL_STATUS_OK {
+            errors.push(format!(
+                "free allocation {} failed with status {status}",
+                live.allocation.allocation_id
+            ));
+            // A failed host free retains its storage and charge; the address
+            // cannot be assigned to another client. Retain its exact identity
+            // for the next unload attempt.
+            state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .live
+                .insert(pointer, live);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn unregister_client(
@@ -581,7 +681,10 @@ fn unregister_client(
     client: ClientKey,
     callbacks: HostDeviceCallbacks,
 ) -> Result<(), String> {
-    let synchronize_status = callbacks.synchronize(device_id as u32);
+    let mut errors = reclaim_client_allocations(device_id, client, callbacks)
+        .err()
+        .into_iter()
+        .collect::<Vec<_>>();
     let mut registry = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -590,7 +693,6 @@ fn unregister_client(
             "ORT governed allocator for device {device_id} was already unregistered"
         ));
     };
-    let mut reclaimed = 0_usize;
     let clients_remaining = {
         let mut inner = registration
             .allocator
@@ -598,16 +700,17 @@ fn unregister_client(
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let live_pointers = inner
-            .live
-            .iter()
-            .filter_map(|(pointer, live)| (live.client == client).then_some(*pointer))
-            .collect::<Vec<_>>();
-        for pointer in live_pointers {
-            if let Some(live) = inner.live.remove(&pointer) {
-                let _ = live.callbacks.free(&live.allocation);
-                reclaimed += 1;
-            }
+        // Shutdown is terminal. If cleanup still fails, the host keeps the
+        // authoritative allocation handles and performs final reclamation or
+        // quarantine. Detach this client's callback pointers before the host
+        // destroys its user_data; other clients must never invoke them later.
+        let before = inner.live.len();
+        inner.live.retain(|_, live| live.client != client);
+        let retained_by_host = before - inner.live.len();
+        if retained_by_host != 0 {
+            errors.push(format!(
+                "host retains {retained_by_host} allocations after failed terminal cleanup"
+            ));
         }
         if inner.clients.remove(&client).is_none() {
             return Err(format!(
@@ -618,17 +721,6 @@ fn unregister_client(
         !inner.clients.is_empty()
     };
 
-    let mut errors = Vec::new();
-    if synchronize_status != KAPSL_STATUS_OK {
-        errors.push(format!(
-            "device synchronization failed with status {synchronize_status}"
-        ));
-    }
-    if reclaimed != 0 {
-        errors.push(format!(
-            "reclaimed {reclaimed} governed ORT allocations during client shutdown"
-        ));
-    }
     if !clients_remaining {
         // SAFETY: every client and live allocation has been removed, so ORT
         // can no longer legally call this allocator after unregistration.
@@ -663,7 +755,7 @@ mod tests {
         KAPSL_STATUS_BACKEND_ERROR, KAPSL_STATUS_INVALID_ARGUMENT,
     };
     use std::alloc::{alloc, dealloc, Layout};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     struct HostAllocation {
         pointer: usize,
@@ -671,25 +763,29 @@ mod tests {
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
-    struct ObservedRequest {
-        device_id: u32,
-        allocation_class: u32,
-        scope_kind: u32,
-        scope_id: u64,
-        model_id: u32,
-        replica_id: u32,
-        request_ids: Vec<u64>,
-        bytes: u64,
-        alignment: u64,
+    pub(super) struct ObservedRequest {
+        pub(super) device_id: u32,
+        pub(super) allocation_class: u32,
+        pub(super) scope_kind: u32,
+        pub(super) scope_id: u64,
+        pub(super) model_id: u32,
+        pub(super) replica_id: u32,
+        pub(super) request_ids: Vec<u64>,
+        pub(super) bytes: u64,
+        pub(super) alignment: u64,
     }
 
     #[derive(Default)]
-    struct HostProbe {
+    pub(super) struct HostProbe {
         next_id: AtomicU64,
-        requests: Mutex<Vec<ObservedRequest>>,
+        pub(super) requests: Mutex<Vec<ObservedRequest>>,
         live: Mutex<HashMap<u64, HostAllocation>>,
-        logs: Mutex<Vec<String>>,
-        synchronizations: AtomicUsize,
+        pub(super) logs: Mutex<Vec<String>>,
+        pub(super) synchronizations: AtomicUsize,
+        pub(super) free_attempts: AtomicUsize,
+        pub(super) fail_synchronize: AtomicBool,
+        pub(super) fail_free: AtomicBool,
+        pub(super) reject_allocations: AtomicBool,
     }
 
     impl Drop for HostProbe {
@@ -718,6 +814,9 @@ mod tests {
         }
         // SAFETY: test callbacks receive pointers retained by this test.
         let probe = unsafe { &*user_data.cast::<HostProbe>() };
+        if probe.reject_allocations.load(Ordering::Relaxed) {
+            return KAPSL_STATUS_BACKEND_ERROR;
+        }
         let request = unsafe { *request };
         if !request.is_well_formed() {
             return KAPSL_STATUS_INVALID_ARGUMENT;
@@ -790,6 +889,10 @@ mod tests {
         // SAFETY: test callbacks receive pointers retained by this test.
         let probe = unsafe { &*user_data.cast::<HostProbe>() };
         let allocation = unsafe { *allocation };
+        probe.free_attempts.fetch_add(1, Ordering::Relaxed);
+        if probe.fail_free.load(Ordering::Relaxed) {
+            return KAPSL_STATUS_BACKEND_ERROR;
+        }
         let Some(host) = probe
             .live
             .lock()
@@ -815,7 +918,11 @@ mod tests {
         // SAFETY: the test retains its probe through this callback.
         let probe = unsafe { &*user_data.cast::<HostProbe>() };
         probe.synchronizations.fetch_add(1, Ordering::Relaxed);
-        KAPSL_STATUS_OK
+        if probe.fail_synchronize.load(Ordering::Relaxed) {
+            KAPSL_STATUS_BACKEND_ERROR
+        } else {
+            KAPSL_STATUS_OK
+        }
     }
 
     unsafe extern "C" fn test_log(user_data: *mut c_void, _level: u32, message: KapslSlice) {
@@ -835,7 +942,7 @@ mod tests {
             .push(message);
     }
 
-    fn callbacks(probe: &HostProbe) -> HostDeviceCallbacks {
+    pub(super) fn callbacks(probe: &HostProbe) -> HostDeviceCallbacks {
         HostDeviceCallbacks::new(
             (probe as *const HostProbe).cast_mut().cast(),
             Some(test_log),
@@ -843,6 +950,184 @@ mod tests {
             test_free,
             test_synchronize,
         )
+    }
+
+    fn generation_manifest() -> kapsl_core::Manifest {
+        let metadata: serde_json::Value =
+            serde_json::from_str(include_str!("../examples/tiny-gpt2-tensorrt-metadata.json"))
+                .unwrap();
+        serde_json::from_value(serde_json::json!({
+            "project_name": "allocator-test", "framework": "onnx", "version": "1",
+            "created_at": "2026-09-11", "model_file": "model.onnx",
+            "format": "onnx", "model_type": "causal-lm", "task": "generate",
+            "metadata": metadata
+        }))
+        .unwrap()
+    }
+
+    fn retain_test_allocation(client: ClientKey, scope_id: u64) {
+        let _scope = AllocationScope::enter(
+            0,
+            client,
+            KAPSL_ALLOCATION_CLASS_WEIGHTS,
+            KAPSL_ALLOCATION_SCOPE_MODEL,
+            scope_id,
+            &[],
+        )
+        .unwrap();
+        let registry = registry().lock().unwrap();
+        let state = &registry.get(&0).unwrap().allocator.state.inner;
+        assert!(!allocate_scoped(0, state, 512).is_null());
+    }
+
+    #[cfg(feature = "profile-tensorrt10")]
+    #[test]
+    fn generation_adapter_rejects_unconfigured_files_and_still_unloads_cleanly() {
+        let probe = Box::new(HostProbe::default());
+        let backend = crate::generation::GenerationBackend::new_accelerator(
+            0,
+            205,
+            0,
+            callbacks(&probe),
+            &generation_manifest(),
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let model = root.path().join("unconfigured.onnx");
+        std::fs::write(&model, b"not an ONNX graph").unwrap();
+        for _ in 0..2 {
+            let (status, error) = backend.load(&model).unwrap_err();
+            assert_eq!(status, KAPSL_STATUS_INVALID_ARGUMENT);
+            assert!(
+                error.contains("no explicit TensorRT generation profiles"),
+                "{error}"
+            );
+            backend.unload().unwrap();
+        }
+        assert!(probe.requests.lock().unwrap().is_empty());
+        assert!(probe.live.lock().unwrap().is_empty());
+        assert!(probe.synchronizations.load(Ordering::Relaxed) >= 4);
+    }
+
+    #[test]
+    fn unload_releases_retained_allocations_before_host_reclamation_and_isolates_replicas() {
+        use crate::{generation::GenerationBackend, model::OrtBackend};
+
+        let first = Box::new(HostProbe::default());
+        let second = Box::new(HostProbe::default());
+        let first_key = ClientKey::new(201, 0);
+        let second_key = ClientKey::new(201, 1);
+        let generation = GenerationBackend::new_accelerator(
+            0,
+            201,
+            0,
+            callbacks(&first),
+            &generation_manifest(),
+        )
+        .unwrap();
+        let stateless =
+            OrtBackend::new_accelerator(Default::default(), 0, 201, 1, callbacks(&second)).unwrap();
+        retain_test_allocation(first_key, 1);
+        retain_test_allocation(second_key, 1);
+
+        generation.unload().unwrap();
+        assert!(first.live.lock().unwrap().is_empty());
+        assert_eq!(second.live.lock().unwrap().len(), 1);
+        assert_eq!(first.free_attempts.load(Ordering::Relaxed), 1);
+        generation.unload().unwrap();
+        assert_eq!(first.free_attempts.load(Ordering::Relaxed), 1);
+
+        // The same instance can acquire a new model scope after unloading.
+        retain_test_allocation(first_key, 2);
+        generation.unload().unwrap();
+        stateless.unload().unwrap();
+        assert!(first.live.lock().unwrap().is_empty());
+        assert!(second.live.lock().unwrap().is_empty());
+        drop(generation);
+        drop(stateless);
+        assert_eq!(first.free_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(second.free_attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn unload_retries_failed_synchronization_and_frees_without_losing_handles() {
+        let probe = Box::new(HostProbe::default());
+        let backend = crate::generation::GenerationBackend::new_accelerator(
+            0,
+            202,
+            0,
+            callbacks(&probe),
+            &generation_manifest(),
+        )
+        .unwrap();
+        retain_test_allocation(ClientKey::new(202, 0), 1);
+        probe.fail_synchronize.store(true, Ordering::Relaxed);
+        assert!(backend.unload().is_err());
+        assert_eq!(probe.free_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(probe.live.lock().unwrap().len(), 1);
+
+        probe.fail_synchronize.store(false, Ordering::Relaxed);
+        probe.fail_free.store(true, Ordering::Relaxed);
+        assert!(backend.unload().is_err());
+        assert_eq!(probe.free_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.live.lock().unwrap().len(), 1);
+        probe.fail_free.store(false, Ordering::Relaxed);
+        backend.unload().unwrap();
+        assert!(probe.live.lock().unwrap().is_empty());
+        drop(backend);
+        assert_eq!(probe.free_attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn terminal_cleanup_failure_leaves_storage_to_host_and_detaches_dead_callbacks() {
+        let first = Box::new(HostProbe::default());
+        let second = Box::new(HostProbe::default());
+        let first_key = ClientKey::new(203, 0);
+        let second_key = ClientKey::new(204, 0);
+        let first_backend = crate::generation::GenerationBackend::new_accelerator(
+            0,
+            203,
+            0,
+            callbacks(&first),
+            &generation_manifest(),
+        )
+        .unwrap();
+        let second_backend = crate::generation::GenerationBackend::new_accelerator(
+            0,
+            204,
+            0,
+            callbacks(&second),
+            &generation_manifest(),
+        )
+        .unwrap();
+        retain_test_allocation(first_key, 1);
+        retain_test_allocation(second_key, 1);
+        first.fail_synchronize.store(true, Ordering::Relaxed);
+        drop(first_backend);
+        assert_eq!(first.free_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(first.live.lock().unwrap().len(), 1);
+        {
+            let registry = registry().lock().unwrap();
+            let inner = registry
+                .get(&0)
+                .unwrap()
+                .allocator
+                .state
+                .inner
+                .lock()
+                .unwrap();
+            assert!(!inner.clients.contains_key(&first_key));
+            assert!(inner.live.values().all(|live| live.client != first_key));
+        }
+        second_backend.unload().unwrap();
+        assert!(second.live.lock().unwrap().is_empty());
+        assert_eq!(first.live.lock().unwrap().len(), 1);
+        assert!(first
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("synchronization failed")));
     }
 
     #[test]
