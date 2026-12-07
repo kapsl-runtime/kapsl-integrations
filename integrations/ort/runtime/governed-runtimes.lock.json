@@ -14,6 +14,11 @@
       "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
       "packaging_sha256": "07273ee7449d617ab425bc07c55fc210c0c5bda702155192f910d7f10fd15ccc",
       "reason": "Only the Kapsl SDK pins change: kapsl-llm from 0.3.6 to 0.4.0 and kapsl-core from 0.3.1 to 0.4.0, so the workspace resolves one kapsl-llm with the llama.cpp pack, which needs 0.4.0 for the pooled GGUF tasks. Both are Rust crates outside the native runtime. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
+    },
+    {
+      "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
+      "packaging_sha256": "33f71aad557b9caf93114309200d388381824df3cf4ad07bccc380a4451723d3",
+      "reason": "Only the kapsl-llm pin changes from 0.4.0 to 0.4.1, so the workspace keeps one kapsl-llm with the llama.cpp pack, which needs 0.4.1 for the GGUF host-weight fix (kapsl-engine #360). 0.4.1 changes only GGUF placement reporting; the ONNX path is untouched. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
     }
   ],
   "profiles": {
