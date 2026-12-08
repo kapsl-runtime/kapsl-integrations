@@ -23,7 +23,8 @@ generation across the CPU, CUDA 12, and TensorRT 10 profiles:
 - strict parsing and `EngineKind` validation of the published Kapsl manifest
   contract before an ORT session is created;
 - raw forward, masked-mean/L2 embedding, classifier softmax, YOLO decode/NMS,
-  and greedy CTC transcription output profiles;
+  and greedy CTC transcription output profiles, the last returning text when
+  the package provides a vocabulary;
 - detection boxes reported in original-image pixels (or model-input pixels)
   and clipped whenever vision preprocessing is configured, optional class
   `labels`, `tensor` or labeled `json` output, and rejection of unknown
@@ -31,9 +32,11 @@ generation across the CPU, CUDA 12, and TensorRT 10 profiles:
 - manifest-selected vision preprocessing from bounded JPEG/PNG bytes into
   normalized NCHW/NHWC tensors, including stretch and letterbox resize with
   the embedded path's single-precision geometry and RGB or BGR channel order;
-- manifest-selected audio preprocessing from finite float32 PCM into log-mel
-  tensors, including Slaney/HTK filters, log compression, feature
-  normalization, layouts, and optional derived frame-count inputs;
+- manifest-selected audio preprocessing from finite float32 PCM or WAV bytes
+  (8/16/24/32-bit PCM or 32/64-bit float, any channel count, mixed to mono and
+  resampled to the model rate) into log-mel tensors, including Slaney/HTK
+  filters, log compression, feature normalization, layouts, and optional
+  derived frame-count inputs, or into the waveform itself;
 - autoregressive generation through the exact published
   `kapsl-llm = "=0.3.10"` crate, without a path patch or sibling checkout;
 - bounded request-metadata decoding, UTF-8 prompt validation, request-scoped
@@ -155,7 +158,8 @@ The adapter resolves `format`, `model_type`, and `task` through the published
 `classify`, `detect`, `transcribe`, and `generate` for `model_type: causal-lm`.
 Task-specific knobs remain in `metadata.embed`, `metadata.classify`,
 `metadata.detect`, and `metadata.transcribe`, matching the embedded
-implementation.
+implementation apart from the audio additions listed at the end of this
+section.
 
 `metadata.detect` requires `num_classes` and accepts `score_threshold`,
 `iou_threshold`, `max_detections`, `box_format` (`xywh` or `xyxy`),
@@ -201,12 +205,39 @@ JPEG/PNG bytes and supports `width`, `height`, `resize`, `layout`, `scale`,
 `mean` and `std` index the emitted channels). It also accepts bounded-decoder
 controls `max_decode_width`, `max_decode_height`, and `max_decode_bytes`.
 
-`kind: audio` accepts finite float32 mono PCM and supports `sample_rate`,
-`n_fft`, `hop_length`, `n_mels`, `f_min`, `f_max`, `mel_scale`, `norm`, `log`,
-`power`, `center`, `normalize`, `normalize_eps`, and `layout`. When
-`length_input` is set, the adapter derives that int32/int64 input from the
-actual emitted frame count and replaces any stale client value with the same
-name.
+`kind: audio` accepts finite float32 mono PCM at `sample_rate`, or a uint8
+packet holding a WAV file, the way vision accepts image bytes. WAV files may
+hold 8/16/24/32-bit integer PCM or 32/64-bit float samples, plain or in
+`WAVE_FORMAT_EXTENSIBLE`; their channels are averaged to mono and they are
+resampled to `sample_rate` with a Kaiser-windowed sinc filter. A data chunk
+that declares more bytes than the file holds is read to the end of the file,
+as written by a recorder streaming to a pipe. `features` selects what the model
+receives: `log_mel` (the default) supports `n_fft`, `hop_length`, `n_mels`,
+`f_min`, `f_max`, `mel_scale`, `norm`, `log`, `power`, `center`, `normalize`
+(`none` or `per_feature`), `normalize_eps`, and `layout`; `waveform` sends the
+samples themselves as `[1, samples]`, for wav2vec2-style models, with
+`normalize` `none` or `per_utterance` (`(x - mean) / sqrt(variance +
+normalize_eps)`; `normalize_eps: 1e-7` matches Hugging Face's wav2vec2
+feature extractor). When `length_input` is set, the adapter derives that
+int32/int64 input from the actual emitted frame (or sample) count and replaces
+any stale client value with the same name.
+
+`metadata.transcribe` accepts `blank_id` (default 0), `collapse_repeats`
+(default true), `vocabulary`, and `word_delimiter` (default `|`). Without a
+vocabulary the result is an int32 `tokens` tensor of greedy CTC token ids.
+With one it is a UTF-8 `text` tensor of shape `[byte_len]`: `vocabulary` is
+either the token list itself, in id order, or a path relative to the package
+root naming a JSON object of token to id (Hugging Face's `vocab.json`), a JSON
+array of tokens, or a text file with one token per line. The file is read when
+the model loads. Decoding drops special tokens written as `<...>` or `[...]`,
+writes the word delimiter and SentencePiece's `▁` as spaces, and collapses
+runs of whitespace.
+
+WAV input, `features: waveform`, `normalize: per_utterance`, and the
+`metadata.transcribe` keys `vocabulary` and `word_delimiter` exist only in
+this adapter. Under the embedded ORT rollback (`KAPSL_GENERIC_NATIVE_PACKS=0`)
+a WAV packet is refused, `features` and the two transcribe keys are ignored
+(log-mel features, int32 `tokens`), and `per_utterance` fails initialization.
 
 ## Validation
 

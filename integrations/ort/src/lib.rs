@@ -484,7 +484,8 @@ unsafe extern "C" fn load_model(
                 backend.load(&path)?;
                 let validation = backend
                     .model_info()
-                    .and_then(|info| state.preprocessor.validate_model_info(&info));
+                    .and_then(|info| state.preprocessor.validate_model_info(&info))
+                    .and_then(|()| state.task.load_assets(&path));
                 if let Err(error) = validation {
                     let _ = backend.unload();
                     return Err(error);
