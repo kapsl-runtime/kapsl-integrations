@@ -1,8 +1,15 @@
-//! Float32 mono PCM input to log-mel ONNX feature tensors.
+//! Audio input to the tensor an ONNX audio model takes.
+//!
+//! A request carries float32 mono PCM samples at the model's rate, or the
+//! bytes of a WAV file as `uint8`, which [`super::wav`] decodes, mixes to mono
+//! and resamples. `features` then picks what the model gets: log-mel features
+//! (the default, for models such as NeMo's) or the waveform itself (for
+//! wav2vec2-style models).
 
+use super::wav;
 use crate::tensor::{BorrowedTensor, OwnedTensor};
 use crate::{invalid_argument, FfiResult};
-use kapsl_backend_abi::{KAPSL_DTYPE_F32, KAPSL_DTYPE_I32, KAPSL_DTYPE_I64};
+use kapsl_backend_abi::{KAPSL_DTYPE_F32, KAPSL_DTYPE_I32, KAPSL_DTYPE_I64, KAPSL_DTYPE_U8};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -46,10 +53,26 @@ enum AudioLayout {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+enum AudioFeatures {
+    /// `[1, n_mels, frames]` or `[1, frames, n_mels]` log-mel features.
+    #[default]
+    LogMel,
+    /// `[1, samples]`: the waveform itself, at `sample_rate`.
+    Waveform,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum FeatureNormalization {
     #[default]
     None,
+    /// Each mel row to zero mean and unit (sample) deviation; log-mel only.
     PerFeature,
+    /// The whole waveform to zero mean and unit variance,
+    /// `(x - mean) / sqrt(variance + normalize_eps)`; waveform only. With
+    /// `normalize_eps: 1e-7` this matches Hugging Face's wav2vec2 feature
+    /// extractor.
+    PerUtterance,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -94,6 +117,8 @@ fn default_normalize_eps() -> f32 {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct AudioConfig {
+    #[serde(default)]
+    features: AudioFeatures,
     #[serde(default = "default_sample_rate")]
     sample_rate: u32,
     #[serde(default = "default_n_fft")]
@@ -130,6 +155,14 @@ pub(super) struct AudioConfig {
     length_dtype: LengthDtype,
 }
 
+/// The waveform a request carries, before it is decoded.
+enum Waveform<'a> {
+    /// Float32 samples at the model's rate.
+    Samples(&'a [u8]),
+    /// A WAV file.
+    Wav(wav::WavHeader, &'a [u8]),
+}
+
 pub(crate) struct AudioPreprocessor {
     config: AudioConfig,
     window: Vec<f32>,
@@ -156,6 +189,9 @@ impl AudioPreprocessor {
 
     pub(super) fn apply(&self, input: &BorrowedTensor<'_>) -> FfiResult<OwnedTensor> {
         let samples = self.samples(input)?;
+        if self.config.features == AudioFeatures::Waveform {
+            return Ok(self.waveform(samples));
+        }
         let signal = self.maybe_center(&samples)?;
         let frames = self.frame_count(signal.len())?;
         let elements = self
@@ -223,9 +259,9 @@ impl AudioPreprocessor {
         let Some(name) = self.config.length_input.as_ref() else {
             return Ok(Vec::new());
         };
-        let axis = match self.config.layout {
-            AudioLayout::MelTime => 2,
-            AudioLayout::TimeMel => 1,
+        let axis = match (self.config.features, self.config.layout) {
+            (AudioFeatures::Waveform, _) | (AudioFeatures::LogMel, AudioLayout::TimeMel) => 1,
+            (AudioFeatures::LogMel, AudioLayout::MelTime) => 2,
         };
         let frames = output.shape.get(axis).copied().ok_or_else(|| {
             invalid_argument(format!(
@@ -251,8 +287,29 @@ impl AudioPreprocessor {
     }
 
     pub(super) fn planned_bytes(&self, input: &BorrowedTensor<'_>) -> FfiResult<usize> {
-        self.validate_input(input)?;
-        let samples = input.data.len() / 4;
+        let waveform = self.waveform_input(input)?;
+        let samples = self.sample_count(&waveform)?;
+        let decode_bytes = match &waveform {
+            Waveform::Samples(_) => 0,
+            // The mono signal at the file's rate, before resampling.
+            Waveform::Wav(header, _) => header
+                .frames
+                .checked_mul(4)
+                .ok_or_else(|| invalid_argument("audio decode memory estimate overflows"))?,
+        };
+        let length_bytes = if self.config.length_input.is_some() {
+            8
+        } else {
+            0
+        };
+        if self.config.features == AudioFeatures::Waveform {
+            // The samples, then the tensor encoded from them.
+            return samples
+                .checked_mul(8)
+                .and_then(|bytes| bytes.checked_add(decode_bytes))
+                .and_then(|bytes| bytes.checked_add(length_bytes))
+                .ok_or_else(|| invalid_argument("audio preprocessing memory estimate overflows"));
+        }
         let signal = self.centered_length(samples)?;
         let frames = self.frame_count(signal)?;
         let mel_elements = self
@@ -286,24 +343,22 @@ impl AudioPreprocessor {
             .and_then(|bytes| bytes.checked_mul(feature_copies))
             .ok_or_else(|| invalid_argument("audio feature memory estimate overflows"))?;
         sample_bytes
-            .checked_add(centered_bytes)
+            .checked_add(decode_bytes)
+            .and_then(|bytes| bytes.checked_add(centered_bytes))
             .and_then(|bytes| bytes.checked_add(fft_bytes))
             .and_then(|bytes| bytes.checked_add(scratch_bytes))
             .and_then(|bytes| bytes.checked_add(feature_bytes))
-            .and_then(|bytes| {
-                bytes.checked_add(if self.config.length_input.is_some() {
-                    8
-                } else {
-                    0
-                })
-            })
+            .and_then(|bytes| bytes.checked_add(length_bytes))
             .ok_or_else(|| invalid_argument("audio preprocessing memory estimate overflows"))
     }
 
     /// Shape `apply` will emit for this waveform, without computing features.
     pub(super) fn planned_shape(&self, input: &BorrowedTensor<'_>) -> FfiResult<Vec<i64>> {
-        self.validate_input(input)?;
-        let frames = self.frame_count(self.centered_length(input.data.len() / 4)?)? as i64;
+        let samples = self.sample_count(&self.waveform_input(input)?)?;
+        if self.config.features == AudioFeatures::Waveform {
+            return Ok(vec![1, samples as i64]);
+        }
+        let frames = self.frame_count(self.centered_length(samples)?)? as i64;
         let mels = self.config.n_mels as i64;
         Ok(match self.config.layout {
             AudioLayout::MelTime => vec![1, mels, frames],
@@ -331,9 +386,10 @@ impl AudioPreprocessor {
     }
 
     pub(super) fn expected_shape(&self) -> Vec<i64> {
-        match self.config.layout {
-            AudioLayout::MelTime => vec![1, self.config.n_mels as i64, -1],
-            AudioLayout::TimeMel => vec![1, -1, self.config.n_mels as i64],
+        match (self.config.features, self.config.layout) {
+            (AudioFeatures::Waveform, _) => vec![1, -1],
+            (AudioFeatures::LogMel, AudioLayout::MelTime) => vec![1, self.config.n_mels as i64, -1],
+            (AudioFeatures::LogMel, AudioLayout::TimeMel) => vec![1, -1, self.config.n_mels as i64],
         }
     }
 
@@ -348,12 +404,17 @@ impl AudioPreprocessor {
     }
 
     fn samples(&self, input: &BorrowedTensor<'_>) -> FfiResult<Vec<f32>> {
-        self.validate_input(input)?;
-        let samples = input
-            .data
-            .chunks_exact(4)
-            .map(|bytes| f32::from_ne_bytes(bytes.try_into().expect("four bytes")))
-            .collect::<Vec<_>>();
+        let samples = match self.waveform_input(input)? {
+            Waveform::Samples(data) => data
+                .chunks_exact(4)
+                .map(|bytes| f32::from_ne_bytes(bytes.try_into().expect("four bytes")))
+                .collect::<Vec<_>>(),
+            Waveform::Wav(header, data) => wav::resample(
+                &wav::decode_mono(data, &header),
+                header.sample_rate,
+                self.config.sample_rate,
+            )?,
+        };
         if samples.iter().any(|sample| !sample.is_finite()) {
             return Err(invalid_argument(
                 "audio preprocessing requires finite PCM samples",
@@ -362,19 +423,44 @@ impl AudioPreprocessor {
         Ok(samples)
     }
 
-    fn validate_input(&self, input: &BorrowedTensor<'_>) -> FfiResult<()> {
-        if input.dtype != KAPSL_DTYPE_F32 {
-            return Err(invalid_argument(format!(
-                "audio preprocessing expects float32 PCM samples, received dtype {}",
-                input.dtype
-            )));
+    fn waveform_input<'a>(&self, input: &BorrowedTensor<'a>) -> FfiResult<Waveform<'a>> {
+        match input.dtype {
+            KAPSL_DTYPE_F32 => {
+                if input.data.is_empty() || !input.data.len().is_multiple_of(4) {
+                    return Err(invalid_argument(
+                        "audio preprocessing requires a non-empty float32 waveform",
+                    ));
+                }
+                Ok(Waveform::Samples(input.data))
+            }
+            KAPSL_DTYPE_U8 => Ok(Waveform::Wav(wav::parse_header(input.data)?, input.data)),
+            dtype => Err(invalid_argument(format!(
+                "audio preprocessing expects float32 PCM samples or the bytes of a WAV file \
+                 (uint8), received dtype {dtype}"
+            ))),
         }
-        if input.data.is_empty() || !input.data.len().is_multiple_of(4) {
-            return Err(invalid_argument(
-                "audio preprocessing requires a non-empty float32 waveform",
-            ));
+    }
+
+    /// Samples at the model's rate once the waveform is decoded.
+    fn sample_count(&self, waveform: &Waveform<'_>) -> FfiResult<usize> {
+        match waveform {
+            Waveform::Samples(data) => Ok(data.len() / 4),
+            Waveform::Wav(header, _) => {
+                wav::resampled_len(header.frames, header.sample_rate, self.config.sample_rate)
+            }
         }
-        Ok(())
+    }
+
+    fn waveform(&self, mut samples: Vec<f32>) -> OwnedTensor {
+        if self.config.normalize == FeatureNormalization::PerUtterance {
+            normalize_utterance(&mut samples, self.config.normalize_eps);
+        }
+        OwnedTensor {
+            name: "input".to_string(),
+            dtype: KAPSL_DTYPE_F32,
+            shape: vec![1, samples.len() as i64],
+            data: encode_f32(samples),
+        }
     }
 
     fn centered_length(&self, samples: usize) -> FfiResult<usize> {
@@ -481,6 +567,21 @@ impl AudioConfig {
             return Err(invalid_argument(format!(
                 "audio frequencies must satisfy 0 <= f_min < f_max <= Nyquist ({nyquist})"
             )));
+        }
+        match (self.features, self.normalize) {
+            (AudioFeatures::Waveform, FeatureNormalization::PerFeature) => {
+                return Err(invalid_argument(
+                    "audio normalize `per_feature` applies to log_mel features; use `per_utterance` \
+                     for a waveform",
+                ))
+            }
+            (AudioFeatures::LogMel, FeatureNormalization::PerUtterance) => {
+                return Err(invalid_argument(
+                    "audio normalize `per_utterance` applies to waveform features; use \
+                     `per_feature` for log_mel",
+                ))
+            }
+            _ => {}
         }
         if !matches!(self.power, 1.0 | 2.0) {
             return Err(invalid_argument("audio power must be 1.0 or 2.0"));
@@ -605,6 +706,20 @@ fn reflect_index(index: isize, length: usize) -> usize {
     }
 }
 
+fn normalize_utterance(samples: &mut [f32], epsilon: f32) {
+    let count = samples.len() as f64;
+    let mean = samples.iter().map(|sample| f64::from(*sample)).sum::<f64>() / count;
+    let variance = samples
+        .iter()
+        .map(|sample| (f64::from(*sample) - mean).powi(2))
+        .sum::<f64>()
+        / count;
+    let scale = 1.0 / (variance + f64::from(epsilon)).sqrt();
+    for sample in samples {
+        *sample = ((f64::from(*sample) - mean) * scale) as f32;
+    }
+}
+
 fn encode_f32(values: Vec<f32>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len().saturating_mul(4));
     for value in values {
@@ -615,10 +730,12 @@ fn encode_f32(values: Vec<f32>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::wav::tests::{pcm16, wav_bytes};
     use super::*;
 
     fn config() -> AudioConfig {
         AudioConfig {
+            features: AudioFeatures::LogMel,
             sample_rate: 16_000,
             n_fft: 4,
             hop_length: 2,
@@ -703,5 +820,143 @@ mod tests {
             .chunks_exact(4)
             .map(|chunk| f32::from_ne_bytes(chunk.try_into().unwrap()))
             .all(|value| (value + 10.0).abs() < 1e-3));
+    }
+
+    fn tensor<'a>(dtype: u32, shape: &'a [i64], data: &'a [u8]) -> BorrowedTensor<'a> {
+        BorrowedTensor {
+            name: "input",
+            dtype,
+            shape,
+            data,
+        }
+    }
+
+    fn floats(tensor: &OwnedTensor) -> Vec<f32> {
+        tensor
+            .data
+            .chunks_exact(4)
+            .map(|chunk| f32::from_ne_bytes(chunk.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_wav_file_gives_the_same_features_as_its_samples() {
+        let mut config = config();
+        config.length_input = None;
+        let preprocessor = AudioPreprocessor::new(config).unwrap();
+        let pcm = [0_i16, 16_384, 0, -16_384, 0, 16_384];
+        let wav = wav_bytes(1, 1, 16_000, 16, &pcm16(&pcm));
+        let samples = pcm
+            .iter()
+            .flat_map(|sample| (f32::from(*sample) / 32_768.0).to_ne_bytes())
+            .collect::<Vec<_>>();
+        let wav_shape = [wav.len() as i64];
+        let sample_shape = [pcm.len() as i64];
+        let from_wav = tensor(KAPSL_DTYPE_U8, &wav_shape, &wav);
+        let from_samples = tensor(KAPSL_DTYPE_F32, &sample_shape, &samples);
+        let left = preprocessor.apply(&from_wav).unwrap();
+        let right = preprocessor.apply(&from_samples).unwrap();
+        assert_eq!(left.shape, right.shape);
+        assert_eq!(left.data, right.data);
+        assert_eq!(
+            preprocessor.planned_shape(&from_wav).unwrap(),
+            preprocessor.planned_shape(&from_samples).unwrap()
+        );
+        // Planning also counts the decoded signal.
+        assert!(
+            preprocessor.planned_bytes(&from_wav).unwrap()
+                > preprocessor.planned_bytes(&from_samples).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_wav_file_at_another_rate_is_resampled_to_the_model_rate() {
+        let mut config = config();
+        config.features = AudioFeatures::Waveform;
+        config.length_input = Some("length".to_string());
+        let preprocessor = AudioPreprocessor::new(config).unwrap();
+        // One second of stereo at 48 kHz becomes 16 000 mono samples.
+        let pcm = vec![1_000_i16; 2 * 48_000];
+        let wav = wav_bytes(1, 2, 48_000, 16, &pcm16(&pcm));
+        let shape = [wav.len() as i64];
+        let input = tensor(KAPSL_DTYPE_U8, &shape, &wav);
+        let output = preprocessor.apply(&input).unwrap();
+        assert_eq!(output.shape, [1, 16_000]);
+        assert_eq!(preprocessor.planned_shape(&input).unwrap(), [1, 16_000]);
+        let middle = floats(&output)[8_000];
+        assert!((middle - 1_000.0 / 32_768.0).abs() < 1e-4, "{middle}");
+        let derived = preprocessor.derived_inputs(&output).unwrap();
+        assert_eq!(
+            i64::from_ne_bytes(derived[0].data.clone().try_into().unwrap()),
+            16_000
+        );
+        assert!(preprocessor.planned_bytes(&input).unwrap() >= 16_000 * 8);
+    }
+
+    #[test]
+    fn waveform_features_pass_samples_through_or_normalize_the_utterance() {
+        let mut shape_config = config();
+        shape_config.features = AudioFeatures::Waveform;
+        assert_eq!(
+            AudioPreprocessor::new(shape_config)
+                .unwrap()
+                .expected_shape(),
+            [1, -1]
+        );
+        let samples = [1.0_f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|sample| sample.to_ne_bytes())
+            .collect::<Vec<_>>();
+        let shape = [4_i64];
+        let input = tensor(KAPSL_DTYPE_F32, &shape, &samples);
+
+        let mut plain = config();
+        plain.features = AudioFeatures::Waveform;
+        let output = AudioPreprocessor::new(plain)
+            .unwrap()
+            .apply(&input)
+            .unwrap();
+        assert_eq!(output.shape, [1, 4]);
+        assert_eq!(floats(&output), [1.0, 2.0, 3.0, 4.0]);
+
+        let mut normalized = config();
+        normalized.features = AudioFeatures::Waveform;
+        normalized.normalize = FeatureNormalization::PerUtterance;
+        normalized.normalize_eps = 1e-7;
+        let values = floats(
+            &AudioPreprocessor::new(normalized)
+                .unwrap()
+                .apply(&input)
+                .unwrap(),
+        );
+        let mean = values.iter().sum::<f32>() / 4.0;
+        let variance = values.iter().map(|value| value * value).sum::<f32>() / 4.0;
+        assert!(
+            mean.abs() < 1e-6 && (variance - 1.0).abs() < 1e-5,
+            "{values:?}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_normalization_that_does_not_fit_the_features() {
+        let mut waveform = config();
+        waveform.features = AudioFeatures::Waveform;
+        waveform.normalize = FeatureNormalization::PerFeature;
+        assert!(AudioPreprocessor::new(waveform).is_err());
+        let mut log_mel = config();
+        log_mel.normalize = FeatureNormalization::PerUtterance;
+        assert!(AudioPreprocessor::new(log_mel).is_err());
+    }
+
+    #[test]
+    fn refuses_bytes_that_are_not_a_wav_file_and_other_dtypes() {
+        let preprocessor = AudioPreprocessor::new(config()).unwrap();
+        let shape = [4_i64];
+        let mp3 = tensor(KAPSL_DTYPE_U8, &shape, b"ID3\x04");
+        let (_, error) = preprocessor.apply(&mp3).err().unwrap();
+        assert!(error.contains("not a WAV file"), "{error}");
+        let int32 = tensor(KAPSL_DTYPE_I32, &shape, &[0; 16]);
+        let (_, error) = preprocessor.planned_bytes(&int32).unwrap_err();
+        assert!(error.contains("WAV file (uint8)"), "{error}");
     }
 }

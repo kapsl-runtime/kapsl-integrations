@@ -6,6 +6,7 @@
 
 mod audio;
 mod vision;
+mod wav;
 
 use crate::tensor::{BorrowedTensor, OwnedTensor};
 use crate::{invalid_argument, FfiResult};
