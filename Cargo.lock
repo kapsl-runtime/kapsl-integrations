@@ -700,9 +700,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-engine-api"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "279a1f1abe9afc205c22bc0951df3ccd165cd3010ee4f0f360bad47f399f9931"
+checksum = "cd73f7c65c30033a8f5ac5152f53b4ee6809391542a3fd5412247b8cbb46f27b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
