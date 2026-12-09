@@ -1,5 +1,12 @@
 [workspace]
-members = ["integrations/llama-cpp", "integrations/ort"]
+members = [
+    "contract/conformance",
+    "contract/fakes/managed",
+    "contract/fakes/model",
+    "contract/fakes/native",
+    "integrations/llama-cpp",
+    "integrations/ort",
+]
 resolver = "2"
 
 [workspace.package]

@@ -1,0 +1,25 @@
+[package]
+name = "kapsl-backend-conformance"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Conformance kit for Kapsl backend packs (kapsl_backend_v1 and kapsl-managed-v1)"
+publish = false
+
+[[bin]]
+name = "kapsl-conformance"
+path = "src/main.rs"
+
+[dependencies]
+kapsl-backend-abi = "=0.2.0"
+kapsl-engine-api = "=0.3.0"
+kapsl-managed-abi = "=0.1.1"
+libloading = "=0.8.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

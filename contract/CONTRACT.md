@@ -232,7 +232,7 @@ A pack is accepted when it passes the conformance kit in [`conformance/`](confor
   checks the results, the errors, cancellation, streaming order and cleanup.
 - It needs no GPU. Performance is not part of conformance.
 
-Two fake packs, one native and one managed, are kept in the kit. Kapsl's own
+Two fake packs, one native and one managed, are kept in [`fakes/`](fakes/). Kapsl's own
 tests install, select, load, run and unload them with an engine binary that has
 never heard of them. That is the test that the engine names no backend.
 

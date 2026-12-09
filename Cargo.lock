@@ -772,6 +772,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f85d199a812ee32c69fdee932f57ddd25677bab5ddbf82b12535af2544091338"
 
 [[package]]
+name = "kapsl-backend-conformance"
+version = "0.1.0"
+dependencies = [
+ "kapsl-backend-abi",
+ "kapsl-engine-api",
+ "kapsl-managed-abi",
+ "libloading",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "kapsl-backend-llama-cpp"
 version = "0.1.0"
 dependencies = [
@@ -840,6 +853,36 @@ dependencies = [
  "kapsl-kv-abi",
  "serde",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "kapsl-fake-backend"
+version = "0.1.0"
+dependencies = [
+ "kapsl-engine-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kapsl-fake-managed-pack"
+version = "0.1.0"
+dependencies = [
+ "kapsl-engine-api",
+ "kapsl-fake-backend",
+ "kapsl-managed-abi",
+ "serde_json",
+]
+
+[[package]]
+name = "kapsl-fake-native-pack"
+version = "0.1.0"
+dependencies = [
+ "kapsl-backend-abi",
+ "kapsl-engine-api",
+ "kapsl-fake-backend",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -938,6 +981,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "kapsl-managed-abi"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88774bffe3e7b01f28917b67eff52b2266eeb99bc5cfee4e5b7b7518de7efe46"
+dependencies = [
+ "kapsl-engine-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

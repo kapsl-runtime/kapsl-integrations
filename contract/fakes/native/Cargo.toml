@@ -1,0 +1,22 @@
+[package]
+name = "kapsl-fake-native-pack"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fake native backend pack (kapsl_backend_v1) for the backend contract's conformance kit"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kapsl-backend-abi = "=0.2.0"
+kapsl-engine-api = "=0.3.0"
+kapsl-fake-backend = { path = "../model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
