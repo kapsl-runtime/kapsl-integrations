@@ -167,6 +167,22 @@ again with a fresh admission.
 Replicas, scheduling, memory admission, reclaim and the APIs do not change.
 They see only the `Engine` trait.
 
+**Memory from the HAL up.** Budget and backing are separate. `MemoryAuthority`
+keeps the ledgers and admits loads and KV leases; it holds no pointers. One
+`GpuDevicePool` per GPU owns the physical regions that kapsl-hal creates
+(arena, IPC and VMM regions behind the `GpuRegion` trait) and hands out leases
+on them. Moving memory into the pool is not a second budget charge, and a
+region is freed only after everything reading it has let go. A native pack's
+device memory is a range of the shared arena, reached through the host's
+`allocate_device` callback; its KV pool is an elastic VMM region, reached
+through `kapsl-kv-native`. A managed backend's shared KV is an exported region
+sent over the KV control socket; its own weights and workspace are charged to
+the budget from its report and never backed. In 0.3.3 the pack decides whether
+a model uses the device pool: the manifest's `governed_device_allocator` says
+whether it can, and its planned memory report (allocations marked
+`runtime-managed`) says whether this model will. Pool owners, quotas and metric
+labels are keyed by pack id instead of a backend family.
+
 The backend-specific engine code is deleted: the closed backend enums, the
 per-backend strategies, the vLLM and SGLang command lines and planners, the
 Python checks, `--onnx-*` and the ONNX-only selection route, the llama-only

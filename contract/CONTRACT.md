@@ -131,8 +131,11 @@ not.
 The engine owns memory admission. The backend says what it needs; the engine
 decides whether it gets it.
 
-- Planned, live and per-request reports *must* name each allocation and its
-  domain (host or device), so the engine can account for them separately.
+- Planned, live and per-request reports *must* name each allocation, its
+  domain (host or device) and its source: `runtime-managed` when the memory
+  comes from the engine's host callbacks, `backend-managed` when the backend
+  allocates it itself. The engine accounts for them separately and backs only
+  runtime-managed allocations from its device pool.
 - A backend *must* stay within the admitted amounts. Reporting fewer bytes does
   not free anything: the engine's accounting and the memory it observes are
   authoritative.
