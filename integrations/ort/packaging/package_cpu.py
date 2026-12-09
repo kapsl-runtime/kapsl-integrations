@@ -336,9 +336,8 @@ def atomic_write(path: Path, payload: bytes, mode: int = 0o644) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary_path = Path(temporary)
     try:
-        if os.name == "nt":
-            os.chmod(temporary_path, mode)
-        else:
+        # Windows has no POSIX modes; archive members carry their own.
+        if os.name != "nt":
             os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
