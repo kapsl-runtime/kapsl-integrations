@@ -177,6 +177,164 @@ jobs:
             | length == 0
           '
 
+  ort-cpu-platforms:
+    name: ORT CPU pack (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+          - platform: macos-aarch64
+            runner: macos-latest
+          - platform: windows-x86_64
+            runner: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACK_PLATFORM: ${{ matrix.platform }}
+
+    steps:
+      - name: Keep checked-out files byte-identical to git
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install rustup if the runner image has none
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Show pinned Rust toolchain and host C library
+        run: |
+          rustc --version --verbose
+          case "$RUNNER_OS" in
+            Linux) ldd --version | head -n 1 ;;
+            macOS) sw_vers ;;
+          esac
+
+      - name: Prepare the exact official ORT CPU runtime for tests
+        run: |
+          set -euo pipefail
+          temp_root="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then
+            temp_root="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+          runtime_dir="$temp_root/onnxruntime"
+          python integrations/ort/packaging/fetch_ort_platform_runtime.py \
+            --platform "$PACK_PLATFORM" \
+            --output-dir "$runtime_dir"
+          native_dir="$runtime_dir"
+          case "$PACK_PLATFORM" in
+            linux-*)
+              ln -s libonnxruntime.so.1 "$runtime_dir/libonnxruntime.so"
+              echo "LD_LIBRARY_PATH=$runtime_dir" >> "$GITHUB_ENV"
+              ;;
+            macos-*)
+              ln -s libonnxruntime.1.23.2.dylib "$runtime_dir/libonnxruntime.dylib"
+              ;;
+            windows-*)
+              native_dir="$(cygpath -w "$runtime_dir")"
+              ;;
+          esac
+          {
+            echo "ORT_RUNTIME_DIR=$runtime_dir"
+            echo "ORT_LIB_LOCATION=$native_dir"
+            echo "ORT_PREFER_DYNAMIC_LINK=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Test CPU task pipelines, batching, cancellation, concurrency, and lifecycle through ABI v1
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Test executables get no run path from build.rs; SIP strips DYLD_*.
+            export RUSTFLAGS="-C link-arg=-Wl,-rpath,$ORT_RUNTIME_DIR"
+            export MACOSX_DEPLOYMENT_TARGET=13.4
+          fi
+          cargo test -p kapsl-backend-ort --locked --no-run
+          if [ "$RUNNER_OS" = Windows ]; then
+            # The loader looks beside the executable before System32, which may
+            # hold an unrelated onnxruntime.dll.
+            cp "$ORT_RUNTIME_DIR/onnxruntime.dll" target/debug/deps/
+          fi
+          cargo test -p kapsl-backend-ort --locked
+
+      - name: Build the CPU pack twice, compare, and load it like the engine
+        env:
+          KAPSL_VERSION: "0.2.3"
+        run: |
+          set -euo pipefail
+          temp_root="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then
+            temp_root="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+          test_root="$(mktemp -d "$temp_root/ort-cpu-pack.XXXXXX")"
+          if openssl version 2>/dev/null | grep -q '^OpenSSL 3'; then
+            openssl genpkey -algorithm ED25519 -out "$test_root/key.pem"
+            KAPSL_BACKEND_EXPECTED_PUBLIC_KEY="$(openssl pkey -in "$test_root/key.pem" -pubout -outform DER \
+              | tail -c 32 | base64 | tr -d '\n')"
+            export KAPSL_BACKEND_SIGNING_KEY="$test_root/key.pem"
+            export KAPSL_BACKEND_EXPECTED_PUBLIC_KEY
+          fi
+
+          for run in first second; do
+            KAPSL_ORT_PACK_OUTPUT_DIR="$test_root/$run" \
+            KAPSL_ORT_PACK_BUILD_DIR="$test_root/build" \
+              integrations/ort/packaging/build_cpu_pack.sh
+          done
+
+          dirty="$(git status --porcelain=v1 --untracked-files=all)"
+          if [ -n "$dirty" ]; then
+            echo "Packaging modified the certified source checkout:" >&2
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
+
+          artifact="kapsl-backend-onnx-cpu-${KAPSL_VERSION}-${PACK_PLATFORM}.tar.gz"
+          for suffix in "" .manifest.json .sha256; do
+            cmp "$test_root/first/$artifact$suffix" "$test_root/second/$artifact$suffix"
+          done
+          if [ -n "${KAPSL_BACKEND_SIGNING_KEY:-}" ]; then
+            cmp "$test_root/first/$artifact.sig" "$test_root/second/$artifact.sig"
+          fi
+
+          mkdir "$test_root/extracted"
+          tar -xzf "$test_root/first/$artifact" -C "$test_root/extracted"
+          ls -l "$test_root/extracted"
+          tar -xzOf "$test_root/first/$artifact" provenance.json
+          # LD_LIBRARY_PATH would win over the pack's RUNPATH; load it as the engine does.
+          env -u LD_LIBRARY_PATH python integrations/ort/packaging/check_pack_load.py \
+            --platform "$PACK_PLATFORM" \
+            --pack-dir "$test_root/extracted"
+          output_dir="$test_root/first"
+          if [ "$RUNNER_OS" = Windows ]; then
+            output_dir="$(cygpath -w "$output_dir")"
+          fi
+          echo "PACK_OUTPUT_DIR=$output_dir" >> "$GITHUB_ENV"
+
+      - name: Upload the CPU pack for engine-side testing
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ort-cpu-pack-${{ matrix.platform }}
+          path: ${{ env.PACK_OUTPUT_DIR }}
+          retention-days: 7
+          if-no-files-found: error
+
   vllm-tests:
     name: vLLM host tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest

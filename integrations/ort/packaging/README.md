@@ -2,8 +2,9 @@
 
 This directory owns the reproducible, fail-closed release handoff for the Rust
 ORT adapter. It packages the Linux x86_64 `cpu`, `cuda12`, and `tensorrt10`
-profiles. The build entrypoints do not invoke a GPU or change the runtime's
-backend index.
+profiles, and the `cpu` profile for linux-aarch64, macos-aarch64 and
+windows-x86_64 (see [CPU packs on other platforms](#cpu-packs-on-other-platforms)).
+The build entrypoints do not invoke a GPU or change the runtime's backend index.
 
 ## Build from an exact source commit
 
@@ -33,6 +34,42 @@ pack. The CPU wrapper:
    `__isoc23_*` imports, and no GLIBC requirement newer than 2.35;
 6. writes a deterministic tar/gzip archive and matching engine manifest
    template, checksum, and provenance.
+
+### CPU packs on other platforms
+
+`build_cpu_pack.sh` builds natively on each supported host; there is no
+cross-compilation. It takes the runtime from `fetch_ort_platform_runtime.py`
+(see `PLATFORMS.md`) and checks each binary format without loading it
+(`native_binary.py` reads Mach-O and PE headers):
+
+| Platform | Host | Entrypoint | Pack-local runtime | Runtime lookup |
+|---|---|---|---|---|
+| linux-x86_64 | Linux x86_64 (ubuntu-22.04) | `libkapsl_backend_ort.so` | `libonnxruntime.so.1` | RUNPATH `$ORIGIN`, GLIBC <= 2.35 |
+| linux-aarch64 | Linux arm64 (ubuntu-22.04-arm) | `libkapsl_backend_ort.so` | `libonnxruntime.so.1` | RUNPATH `$ORIGIN`, GLIBC <= 2.35 |
+| macos-aarch64 | macOS arm64 | `libkapsl_backend_ort.dylib` | `libonnxruntime.1.23.2.dylib` | `@rpath` install names, LC_RPATH `@loader_path`, macOS >= 13.4 |
+| windows-x86_64 | Windows x64, Git Bash | `kapsl_backend_ort.dll` | `onnxruntime.dll` | the host loads the entrypoint with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` |
+
+- macOS: dependencies may only be the runtime and `/usr/lib` or
+  `/System/Library/Frameworks` libraries, and every file must carry a code
+  signature that `codesign --verify --strict` accepts. The adapter is built for
+  macOS 13.4, the version Microsoft's runtime declares. For a release whose
+  `kapsl` uses the hardened runtime, set `KAPSL_ORT_PACK_MACOS_SIGNING_HOOK` to
+  an executable that re-signs both dylibs with the same Developer ID: it runs as
+  `HOOK ADAPTER RUNTIME` on staged copies after inspection and before archiving,
+  so the archive and its digests hold the re-signed bytes. Provenance keeps
+  Microsoft's runtime digest as `upstream_sha256`.
+- Windows: imports may only be the runtime, Windows system DLLs and the Visual
+  C++ 2015-2022 x64 runtime (`vcruntime140*.dll`, `msvcp140*.dll`), which
+  Microsoft's `onnxruntime.dll` itself imports. The adapter must import
+  `onnxruntime.dll` at load time, so the host's DLL search finds the copy beside
+  it before any `onnxruntime.dll` in System32. The PE timestamp comes from the
+  image contents (`/Brepro`). Check out the sources with `core.autocrlf=false`
+  so the Cargo lock and sources hash the same as in git.
+- `check_pack_load.py --pack-dir DIR` loads an extracted pack the way the engine
+  does and verifies that ONNX Runtime 1.23.2 was loaded from inside the pack.
+- `release.py` and `build_release_profile.sh` still publish only the Linux
+  x86_64 profiles as GitHub releases; the engine builds the other CPU packs from
+  its pinned integrations commit with `build_cpu_pack.sh`.
 
 For accelerator assembly, provide the already-collected user-space runtime
 closures from the pinned release image:
