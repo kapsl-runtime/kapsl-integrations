@@ -28,7 +28,7 @@ engine chooses a pack from these fields alone:
 |---|---|
 | `backend`, `profile`, `pack_version` | Identity. `backend` is an opaque id such as `vllm`; the engine never compares it with a name it knows. |
 | `platform`, `architecture`, `accelerator_profile`, `accelerator_requirements`, `minimum_cuda`, `minimum_driver` | Where it runs. |
-| `execution_mode` | `native` (a library loaded into the engine) or `external` (a child process, run by the managed host). See [Transports](#2-the-methods-on-one-of-two-transports). |
+| `execution_mode` | `native` (a library loaded into the engine) or `managed` (a child process speaking `kapsl-managed-v1`). See [Transports](#2-the-methods-on-one-of-two-transports). The 0.3.2 index wrote `external` for vLLM and SGLang; 0.3.3 packs write `managed`, the value the managed descriptor already requires. |
 | `entrypoint` | The library or executable the engine starts. |
 | `formats`, `model_types`, `tasks` | What it serves, for example `safetensors` / `causal-lm` / `generate`. |
 | `capabilities` | Batching, streaming, cancellation, memory reporting, governed or scoped device allocation, KV participation, concurrent inference. |
