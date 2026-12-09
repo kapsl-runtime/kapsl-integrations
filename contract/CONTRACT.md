@@ -1,0 +1,244 @@
+# Kapsl backend contract v1
+
+This document is the contract between the Kapsl engine and an inference
+backend. A backend that meets it runs on Kapsl without any change to the
+engine. The words *must*, *must not* and *may* are requirements; everything
+else explains them.
+
+The wire formats are defined by three published crates in
+[kapsl-sdk](https://github.com/kapsl-runtime/kapsl-sdk). This document says
+what every backend must do on top of them, whichever one it uses.
+
+| Part | Defined by |
+|---|---|
+| Native transport, C function table `kapsl_backend_v1` | `kapsl-backend-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-backend-abi/README.md), `include/kapsl_backend_v1.h`) |
+| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.1 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-managed-abi/README.md)) |
+| KV participation and the `kapsl-kv-native` host extension | `kapsl-kv-abi` 0.6 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-kv-abi/README.md)) |
+| Tensor requests, results and reports | `kapsl-engine-api` 0.3 (JSON representations) |
+| The pack manifest | [`schema/backend-pack.v1.json`](schema/backend-pack.v1.json) in this directory |
+
+## 1. A backend is a signed pack
+
+A backend ships as a pack: an archive with the backend's entrypoint and
+everything it needs to run offline. The pack's entry in the signed pack index
+(its manifest) tells the engine what the pack is, where it runs and what it can
+serve. The engine selects, downloads, verifies and starts packs from these
+entries alone.
+
+- A pack *must* be self-contained. Starting it *must not* download code or
+  mutable dependencies.
+- The manifest *must* validate against the schema. The engine refuses an entry
+  that does not.
+- `execution_mode` names the transport: `native` for a library loaded into the
+  engine's process, `managed` for an executable the engine starts as a child
+  process.
+- `backend` is the pack's id. It is opaque: the engine compares it with the id
+  a user or model package names, never with a name built into the engine. An
+  id is 1 to 128 characters of `a-z`, `0-9`, `-`, `_` and `.`, starting with a
+  letter or digit. `aliases` lists other ids that name the same backend, with
+  the same rules.
+- `compatible_kapsl` is a semver requirement on the engine version. Packs are
+  built and signed for the engine releases they name.
+
+### How the engine chooses a pack
+
+1. If the load request names a backend (`kapsl run --serving-backend <id>`, or
+   `serving_backend` in `POST /api/models/start`), that id is used.
+2. Otherwise, if the model package names one (`metadata.serving.backend`),
+   that id is used.
+3. Otherwise, or if the named value is `auto`, the engine chooses.
+
+A named id selects the packs whose `backend` or `aliases` contain it. Then,
+named or not, the engine keeps only the packs that:
+
+- list the model's format, model type and task in `formats`, `model_types` and
+  `tasks`;
+- run on this platform, architecture and accelerator, including
+  `minimum_cuda` and `minimum_driver`;
+- have a `compatible_kapsl` that matches this engine;
+- have the capabilities the deployment requires (for example `streaming` for
+  a streamed API, or a governed device allocator where the operator demands
+  one).
+
+Among those, the highest `priority` wins. Two remaining packs with the same
+`priority` and version are an error: the operator must name one. If nothing
+remains, the load fails and the error lists each rejected pack and why. The
+engine never substitutes another backend for a named one.
+
+## 2. The methods
+
+Every backend implements the same methods on either transport.
+
+| Method | Required | Native table field | Managed command |
+|---|---|---|---|
+| describe | always | `describe` | `describe` |
+| initialize | always | `initialize` | `initialize` |
+| planned memory | always | `planned_memory` | `planned_memory` |
+| planned request memory | always | `planned_request_memory` | `planned_request_memory` |
+| load | always | `load_model` | `load` |
+| infer | always | `infer` | `infer` |
+| infer batch | if `batching` | `infer_batch` | `infer_batch` |
+| infer stream | if `streaming` | `infer_stream` | `infer_stream` |
+| cancel | if `cancellation` | `cancel` | `cancel` |
+| actual memory | always | `actual_memory` | `actual_memory` |
+| metrics | always | `metrics` | `metrics` |
+| model info | always | `model_info` | `model_info` |
+| batching policy | always | `batching_policy` | `batching_policy` |
+| KV capabilities, KV topology | if `kv_participation` | `kv_capabilities`, `kv_topology` | `kv_capabilities`, `kv_topology` |
+| health | always | `health_check` | `health` |
+| unload | always | `unload` | `unload` |
+| shutdown | always | `shutdown` | `shutdown` |
+
+- A backend *must* implement every method marked "always", and *must*
+  implement an optional method exactly when it declares the capability. A
+  declared method that answers "unsupported" fails conformance.
+- `streaming` requires `cancellation`.
+- `memory_reporting` is required.
+
+### Lifecycle
+
+```text
+start → describe → initialize → planned memory → (engine admits) → load → inference
+                                                                     ↑          │
+                                                                     └─ unload ─┘
+                                        any state → shutdown → stop
+```
+
+- **describe** reports identity, formats, model types, tasks, capabilities and
+  (managed) the implemented methods. The engine compares every field with the
+  signed manifest and refuses the pack if they disagree.
+- **initialize** binds the assigned devices, the model package's manifest and
+  the pack settings (section 4). It *must not* allocate model or device memory.
+- **planned memory** and **planned request memory** estimate what loading the
+  model and serving one request will need. They *must not* allocate what they
+  estimate.
+- **load** loads the model inside the memory the engine admitted. Only load may
+  allocate model memory. A successful load means the model serves requests and
+  its live memory is reportable.
+- **unload** waits for inference, cancellation and device work to finish and
+  releases the model's memory before it reports success. The backend may then
+  be loaded again.
+- **shutdown** is valid in every state, including after a failed initialize or
+  load. It releases everything the backend owns, including child processes.
+- **health** and the reports work in every state after initialize.
+
+Calling a method in the wrong state *must* fail with a clear error, never
+succeed silently. A failure *must never* report memory as released when it is
+not.
+
+## 3. Memory
+
+The engine owns memory admission. The backend says what it needs; the engine
+decides whether it gets it.
+
+- Planned, live and per-request reports *must* name each allocation, its
+  domain (host or device) and its source: `runtime-managed` when the memory
+  comes from the engine's host callbacks, `backend-managed` when the backend
+  allocates it itself. The engine accounts for them separately and backs only
+  runtime-managed allocations from its device pool.
+- A backend *must* stay within the admitted amounts. Reporting fewer bytes does
+  not free anything: the engine's accounting and the memory it observes are
+  authoritative.
+- Native: when the manifest declares `governed_device_allocator`, all device
+  memory on the certified path *must* come from the host callbacks in
+  `KapslBackendHostV1`, and be returned with the same allocation id and
+  pointer. Device work *must* be synchronized before unload or shutdown lets
+  that memory be reused.
+- Managed: every load and request carries an engine-issued admission grant. The
+  adapter *must* refuse work whose grant is missing or does not match, and
+  *must not* create, enlarge or transfer grants.
+
+The manifest's `memory` and `memory_behavior` fields describe the backend's
+memory before it is downloaded, so the engine can refuse a pack that cannot
+fit without fetching it.
+
+## 4. Settings
+
+A model package may carry settings for a backend under
+`metadata.serving.<backend>`, where `<backend>` is the pack id or one of its
+aliases. An operator may override single settings at load time.
+
+- The engine does not read these settings. It merges the operator's overrides
+  into the package's settings and passes the result to the backend at
+  initialize: `options_json` on the native transport, `options` on the managed
+  one.
+- The manifest's `settings_schema` is a JSON Schema for them. The engine
+  rejects settings that do not validate before starting the backend, and the
+  backend *must* reject settings it does not understand rather than ignore
+  them.
+- A setting *must not* change which memory the engine admitted or which
+  devices it assigned. Those come from the engine only.
+
+Settings the engine itself acts on are not backend settings. Elastic KV, for
+example, is turned on with `metadata.serving.kv.live_resize` for any backend.
+
+## 5. Requests
+
+- A request is identified by an engine-issued id. A backend *must not* reuse,
+  invent or reassign request ids.
+- Batch results keep the input order and the request ids.
+- The engine calls inference concurrently only when the manifest declares
+  `concurrent_inference`. Cancellation is callable concurrently in any case.
+- **cancel** names live request ids. It returns once that work is quiet. Every
+  cancelled request still ends with its own terminal response. Cancelling a
+  finished request succeeds; cancelling an unknown id fails.
+- **infer stream** emits chunks numbered from zero without gaps, then exactly
+  one end event. If the client goes away, the engine cancels the request and
+  waits for the end event before releasing its memory.
+- A managed backend may declare `openai_wire`: the engine then passes OpenAI
+  API requests through unchanged and the adapter translates them. Credentials
+  never reach the backend.
+
+## 6. Errors
+
+Both transports use the same error kinds:
+
+| Kind | Native status | Managed code |
+|---|---|---|
+| Invalid argument | `KAPSL_STATUS_INVALID_ARGUMENT` | `invalid_argument` |
+| Incompatible version | `KAPSL_STATUS_INCOMPATIBLE_ABI` | `incompatible_protocol` |
+| Not supported | `KAPSL_STATUS_UNSUPPORTED` | `unsupported` |
+| Cancelled | `KAPSL_STATUS_CANCELLED` | `cancelled` |
+| Backend failure | `KAPSL_STATUS_BACKEND_ERROR` | `backend_error` |
+| Not ready | `KAPSL_STATUS_BACKEND_ERROR`, with a message | `not_ready` |
+| Out of resources | `KAPSL_STATUS_BACKEND_ERROR`, with a message | `resource_exhausted` |
+| Crash | `KAPSL_STATUS_PANIC` | process exit |
+
+A native backend *must not* let a panic or exception cross the C boundary. A
+managed backend that crashes, hangs or breaks the protocol is stopped as a
+whole process group; the engine waits until its memory is really free and then
+starts it again with a fresh admission.
+
+## 7. KV memory (optional)
+
+A backend that shares the engine's KV memory declares `kv_participation` and
+implements the KV reports.
+
+- Out of process, the backend registers as a KV participant over the
+  connection the engine passes at initialize (`kv_connection`), and follows the
+  registration, lease, resize and detach rules of `kapsl-kv-abi`.
+- In process, the backend asks the host for the `kapsl-kv-native` extension
+  and maps the engine's KV pool through it.
+- KV contents never travel in inference messages.
+
+## 8. Conformance
+
+A pack is accepted when it passes the conformance kit in [`conformance/`](conformance/).
+
+- The kit loads the real pack the way the engine does: it validates the
+  manifest, starts the entrypoint on its declared transport and compares
+  describe with the manifest.
+- It calls every method the pack declares, in order and out of order, and
+  checks the results, the errors, cancellation, streaming order and cleanup.
+- It needs no GPU. Performance is not part of conformance.
+
+Two fake packs, one native and one managed, are kept in the kit. Kapsl's own
+tests install, select, load, run and unload them with an engine binary that has
+never heard of them. That is the test that the engine names no backend.
+
+## 9. Versions
+
+This is version 1 of the contract. A change that alters an existing message,
+field meaning or behavior needs a new version on the affected transport; the
+engine refuses versions it does not know and never falls back to another one.
+Adding an optional capability is not a new version.

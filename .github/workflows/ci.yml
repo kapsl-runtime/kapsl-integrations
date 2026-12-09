@@ -33,6 +33,10 @@ jobs:
           python-version: "3.12"
       - name: Test pinned inputs and archive rejection without a GPU
         run: python -m unittest discover -s integrations/ort/packaging/tests -p test_platform_runtime.py -v
+      - name: Check the backend contract's manifest schema and examples
+        run: |
+          python -m pip install --disable-pip-version-check "jsonschema==4.23.0"
+          python -m unittest discover -s contract/tests -v
 
   ort-cpu:
     name: ORT native adapter (CPU)

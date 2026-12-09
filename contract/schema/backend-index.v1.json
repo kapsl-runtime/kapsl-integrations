@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:kapsl:contract:backend-index:v1",
+  "title": "Kapsl signed backend index, contract v1",
+  "description": "The signed index a Kapsl release publishes: one entry per pack, each a pack manifest plus the artifact's location, size, digest and signature.",
+  "type": "object",
+  "properties": {
+    "schema_version": { "const": 1 },
+    "runtime_version": { "type": "string", "minLength": 1 },
+    "generated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "packs": { "type": "array", "items": { "$ref": "#/$defs/entry" } }
+  },
+  "required": ["schema_version", "runtime_version", "generated_at", "packs"],
+  "additionalProperties": false,
+  "$defs": {
+    "entry": {
+      "$ref": "urn:kapsl:contract:backend-pack:v1#/$defs/packFields",
+      "properties": {
+        "artifact": { "type": "string", "minLength": 1, "description": "Where the pack archive is downloaded from." },
+        "download_bytes": { "type": "integer", "minimum": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+        "signature": { "type": "string", "minLength": 1, "description": "Ed25519 signature over the domain-separated artifact digest." }
+      },
+      "required": ["artifact", "download_bytes", "sha256", "signature"],
+      "unevaluatedProperties": false
+    }
+  }
+}
