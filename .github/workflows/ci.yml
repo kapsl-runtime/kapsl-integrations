@@ -234,6 +234,82 @@ jobs:
             | length == 0
           '
 
+  # Kapsl 0.3.2 serves GGUF only from packs, so the CPU adapter must build and
+  # pass its tests on every platform the engine ships. On macOS, kapsl-llm
+  # 0.4.1 still turns Metal on; a CPU-only macOS pack needs an SDK release.
+  llama-cpp-cpu-platforms:
+    name: llama.cpp native pack (CPU, ${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+          - platform: macos-aarch64
+            runner: macos-latest
+          - platform: windows-x86_64
+            runner: windows-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Keep checked-out files byte-identical to git
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install rustup if the runner image has none
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install native build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang cmake libclang-dev
+
+      - name: Show pinned Rust and native build toolchain
+        run: |
+          rustc --version --verbose
+          cmake --version
+
+      - name: Test CPU pack ABI v1 entrypoint and native-KV contract
+        run: cargo test -p kapsl-backend-llama-cpp --locked
+
+      - name: Build the release adapter and show what it links
+        run: |
+          set -euo pipefail
+          cargo build -p kapsl-backend-llama-cpp --release --locked
+          case "$RUNNER_OS" in
+            Linux)
+              library=target/release/libkapsl_backend_llama_cpp.so
+              ls -l "$library"
+              readelf -d "$library" | grep -E 'NEEDED|RUNPATH|RPATH' || true
+              ;;
+            macOS)
+              library=target/release/libkapsl_backend_llama_cpp.dylib
+              ls -l "$library"
+              otool -L "$library"
+              ;;
+            Windows)
+              library=target/release/kapsl_backend_llama_cpp.dll
+              ls -l "$library"
+              objdump -p "$library" | grep 'DLL Name' || true
+              ;;
+          esac
+
   vllm-tests:
     name: vLLM host tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
