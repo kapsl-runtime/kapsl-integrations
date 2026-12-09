@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Build and optionally sign the reproducible Linux x86_64 ORT CPU pack."""
+"""Build and optionally sign the reproducible ORT CPU pack for one native platform.
+
+Packs are built and inspected on their own platform: linux-x86_64, linux-aarch64,
+macos-aarch64 or windows-x86_64. Each pack holds the adapter entrypoint beside the
+official ONNX Runtime library it links, and nothing else that is executable.
+"""
 
 from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import gzip
 import hashlib
 import io
@@ -12,11 +18,13 @@ import json
 import os
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
@@ -26,11 +34,16 @@ from fetch_ort_notices import (
     NoticeFetchError,
     validate_notice,
 )
-from fetch_ort_runtime import (
-    RUNTIME_ARCHIVE_SHA256,
-    RUNTIME_ARCHIVE_URL,
-    RUNTIME_LIBRARY_SHA256,
-    RUNTIME_SONAME,
+from fetch_ort_platform_runtime import CPU_RUNTIMES, PlatformRuntime, RuntimeFile
+from fetch_ort_runtime import RUNTIME_SONAME as RUNTIME_SONAME  # package_accelerator
+from native_binary import (
+    CPU_TYPE_ARM64,
+    IMAGE_FILE_MACHINE_AMD64,
+    BinaryFormatError,
+    MachOLibrary,
+    PeLibrary,
+    read_macho,
+    read_pe,
 )
 
 
@@ -73,6 +86,145 @@ ALLOWED_SYSTEM_LIBRARIES = {
     "librt.so.1",
     "libstdc++.so.6",
     "libutil.so.1",
+}
+EM_X86_64 = 62
+EM_AARCH64 = 183
+ELF_MACHINE_NAMES = {EM_X86_64: "x86_64", EM_AARCH64: "aarch64"}
+# Microsoft's macOS arm64 ONNX Runtime 1.23.2 declares macOS 13.4; the adapter is
+# built for the same deployment target (build_cpu_pack.sh), so no pack file may need
+# a newer macOS.
+MAX_MACOS_VERSION = (13, 4)
+MACOS_SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/Frameworks/")
+# Windows DLLs every supported Windows installation provides.
+WINDOWS_SYSTEM_LIBRARIES = frozenset(
+    {
+        "advapi32.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "cfgmgr32.dll",
+        "crypt32.dll",
+        "dbghelp.dll",
+        "dxgi.dll",
+        "iphlpapi.dll",
+        "kernel32.dll",
+        "ncrypt.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "powrprof.dll",
+        "psapi.dll",
+        "rpcrt4.dll",
+        "secur32.dll",
+        "setupapi.dll",
+        "shell32.dll",
+        "shlwapi.dll",
+        "user32.dll",
+        "userenv.dll",
+        "version.dll",
+        "winmm.dll",
+        "ws2_32.dll",
+    }
+)
+WINDOWS_SYSTEM_PREFIXES = ("api-ms-win-", "ext-ms-win-")
+# The Microsoft Visual C++ 2015-2022 x64 runtime. Microsoft's onnxruntime.dll imports
+# it, so the host needs the Visual C++ Redistributable whatever the adapter does.
+MSVC_RUNTIME_LIBRARIES = frozenset(
+    {
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+        "msvcp140_atomic_wait.dll",
+        "msvcp140_codecvt_ids.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+    }
+)
+ACCELERATOR_TOKENS = ("onnxruntime", "cuda", "cudnn", "nvinfer", "tensorrt", "directml")
+
+
+@dataclass(frozen=True)
+class CpuPlatform:
+    """One native target of the ORT CPU pack and the load contract it must meet."""
+
+    name: str
+    architecture: str
+    binary_format: str
+    host_system: str
+    host_machines: tuple[str, ...]
+    runtime: PlatformRuntime
+    elf_machine: int = 0
+    maximum_glibc: tuple[int, ...] = ()
+    system_libraries: frozenset[str] = frozenset()
+
+    @property
+    def target(self) -> str:
+        return self.runtime.target
+
+    @property
+    def entrypoint(self) -> str:
+        return self.runtime.entrypoint
+
+    @property
+    def runtime_file(self) -> RuntimeFile:
+        shipped = [item for item in self.runtime.files if not item.build_only]
+        if len(shipped) != 1:
+            raise PackageError(f"{self.name} must lock exactly one ORT runtime library")
+        return shipped[0]
+
+    @property
+    def runtime_library(self) -> str:
+        return self.runtime_file.output_name
+
+    @property
+    def runtime_sha256(self) -> str:
+        return self.runtime_file.sha256
+
+
+LINUX_X86_64 = CpuPlatform(
+    name="linux-x86_64",
+    architecture="x86_64",
+    binary_format="elf",
+    host_system="Linux",
+    host_machines=("x86_64", "amd64"),
+    runtime=CPU_RUNTIMES["linux-x86_64"],
+    elf_machine=EM_X86_64,
+    maximum_glibc=MAX_GLIBC_VERSION,
+    system_libraries=frozenset(ALLOWED_SYSTEM_LIBRARIES),
+)
+LINUX_AARCH64 = CpuPlatform(
+    name="linux-aarch64",
+    architecture="aarch64",
+    binary_format="elf",
+    host_system="Linux",
+    host_machines=("aarch64", "arm64"),
+    runtime=CPU_RUNTIMES["linux-aarch64"],
+    elf_machine=EM_AARCH64,
+    # Built on ubuntu-22.04-arm, the same glibc baseline as linux-x86_64.
+    maximum_glibc=(2, 35),
+    system_libraries=frozenset(
+        (ALLOWED_SYSTEM_LIBRARIES - {"ld-linux-x86-64.so.2"})
+        | {"ld-linux-aarch64.so.1"}
+    ),
+)
+MACOS_AARCH64 = CpuPlatform(
+    name="macos-aarch64",
+    architecture="aarch64",
+    binary_format="macho",
+    host_system="Darwin",
+    host_machines=("arm64",),
+    runtime=CPU_RUNTIMES["macos-aarch64"],
+)
+WINDOWS_X86_64 = CpuPlatform(
+    name="windows-x86_64",
+    architecture="x86_64",
+    binary_format="pe",
+    host_system="Windows",
+    host_machines=("AMD64", "x86_64"),
+    runtime=CPU_RUNTIMES["windows-x86_64"],
+)
+CPU_PLATFORMS = {
+    item.name: item
+    for item in (LINUX_X86_64, LINUX_AARCH64, MACOS_AARCH64, WINDOWS_X86_64)
 }
 
 
@@ -184,7 +336,9 @@ def atomic_write(path: Path, payload: bytes, mode: int = 0o644) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary_path = Path(temporary)
     try:
-        os.fchmod(descriptor, mode)
+        # Windows has no POSIX modes; archive members carry their own.
+        if os.name != "nt":
+            os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
             handle.flush()
@@ -209,7 +363,7 @@ def run_tool(arguments: Sequence[str], label: str) -> str:
     return completed.stdout
 
 
-def inspect_elf_header(path: Path, label: str) -> None:
+def inspect_elf_header(path: Path, label: str, expected: int = EM_X86_64) -> None:
     try:
         with path.open("rb") as stream:
             payload = stream.read(20)
@@ -220,11 +374,16 @@ def inspect_elf_header(path: Path, label: str) -> None:
     if payload[4] != 2 or payload[5] != 1:
         raise PackageError(f"{label} must be little-endian ELF64")
     machine = struct.unpack_from("<H", payload, 18)[0]
-    if machine != 62:
-        raise PackageError(f"{label} has ELF machine {machine}; expected x86_64 (62)")
+    if machine != expected:
+        raise PackageError(
+            f"{label} has ELF machine {machine}; expected "
+            f"{ELF_MACHINE_NAMES.get(expected, 'unknown')} ({expected})"
+        )
 
 
-def inspect_glibc_contract(path: Path, label: str) -> str:
+def inspect_glibc_contract(
+    path: Path, label: str, maximum_glibc: tuple[int, ...] = MAX_GLIBC_VERSION
+) -> str:
     version_info = run_tool(
         ["readelf", "--version-info", "--wide", str(path)],
         f"inspect {label} glibc versions",
@@ -236,9 +395,9 @@ def inspect_glibc_contract(path: Path, label: str) -> str:
     if not versions:
         raise PackageError(f"{label} declares no versioned glibc requirements")
     maximum = max(versions)
-    if maximum > MAX_GLIBC_VERSION:
+    if maximum > maximum_glibc:
         rendered = ".".join(str(component) for component in maximum)
-        policy = ".".join(str(component) for component in MAX_GLIBC_VERSION)
+        policy = ".".join(str(component) for component in maximum_glibc)
         raise PackageError(
             f"{label} requires GLIBC_{rendered}; release policy permits at most "
             f"GLIBC_{policy}"
@@ -281,55 +440,72 @@ def parse_dynamic_contract(
     return needed, sonames[0] if sonames else None, runpaths
 
 
-def inspect_linux_adapter(path: Path) -> dict[str, Any]:
-    inspect_elf_header(path, "ORT adapter library")
+def reject_accelerator_dependencies(names: Sequence[str], runtime: str) -> None:
+    for name in names:
+        lowered = name.lower()
+        if lowered != runtime.lower() and any(
+            token in lowered for token in ACCELERATOR_TOKENS
+        ):
+            raise PackageError(
+                f"CPU entrypoint unexpectedly links accelerator/runtime {name}"
+            )
+
+
+def verify_runtime_lock(path: Path, pack_platform: CpuPlatform) -> str:
+    digest = sha256_file(path)
+    if digest != pack_platform.runtime_sha256:
+        raise PackageError(
+            f"ONNX Runtime library has SHA-256 {digest}; "
+            f"expected {pack_platform.runtime_sha256}"
+        )
+    return digest
+
+
+def inspect_linux_adapter(
+    path: Path, pack_platform: CpuPlatform = LINUX_X86_64
+) -> dict[str, Any]:
+    inspect_elf_header(path, "ORT adapter library", pack_platform.elf_machine)
     symbols = run_tool(["nm", "-D", "--defined-only", str(path)], "inspect symbols")
     if not re.search(r"(?:^|\s)kapsl_backend_v1$", symbols, re.MULTILINE):
         raise PackageError("ORT CPU pack entrypoint does not export kapsl_backend_v1")
 
+    runtime = pack_platform.runtime_library
     needed, _, runpaths = parse_dynamic_contract(path, "ORT adapter library")
-    unexpected = sorted(set(needed) - ALLOWED_SYSTEM_LIBRARIES - {RUNTIME_SONAME})
+    unexpected = sorted(set(needed) - pack_platform.system_libraries - {runtime})
     if unexpected:
         raise PackageError(
             "ORT CPU entrypoint has unpackaged non-system dependencies: "
             + ", ".join(unexpected)
         )
-    if RUNTIME_SONAME not in needed:
+    if runtime not in needed:
         raise PackageError(
-            f"ORT CPU entrypoint must dynamically link the pack-local {RUNTIME_SONAME}"
+            f"ORT CPU entrypoint must dynamically link the pack-local {runtime}"
         )
-    for name in needed:
-        lowered = name.lower()
-        if name != RUNTIME_SONAME and any(
-            token in lowered
-            for token in ("onnxruntime", "cuda", "cudnn", "nvinfer", "tensorrt")
-        ):
-            raise PackageError(
-                f"CPU entrypoint unexpectedly links accelerator/runtime {name}"
-            )
+    reject_accelerator_dependencies(needed, runtime)
     if "$ORIGIN" not in runpaths:
         raise PackageError(
             "ORT CPU entrypoint must resolve its runtime through $ORIGIN"
         )
     return {
         "needed_libraries": needed,
-        "maximum_required_glibc": inspect_glibc_contract(path, "ORT adapter library"),
+        "maximum_required_glibc": inspect_glibc_contract(
+            path, "ORT adapter library", pack_platform.maximum_glibc
+        ),
     }
 
 
-def inspect_linux_runtime(path: Path) -> dict[str, Any]:
-    inspect_elf_header(path, "ONNX Runtime library")
-    digest = sha256_file(path)
-    if digest != RUNTIME_LIBRARY_SHA256:
-        raise PackageError(
-            f"ONNX Runtime library has SHA-256 {digest}; expected {RUNTIME_LIBRARY_SHA256}"
-        )
+def inspect_linux_runtime(
+    path: Path, pack_platform: CpuPlatform = LINUX_X86_64
+) -> dict[str, Any]:
+    inspect_elf_header(path, "ONNX Runtime library", pack_platform.elf_machine)
+    digest = verify_runtime_lock(path, pack_platform)
+    runtime = pack_platform.runtime_library
     needed, soname, _ = parse_dynamic_contract(path, "ONNX Runtime library")
-    if soname != RUNTIME_SONAME:
+    if soname != runtime:
         raise PackageError(
-            f"ONNX Runtime library SONAME is {soname!r}; expected {RUNTIME_SONAME!r}"
+            f"ONNX Runtime library SONAME is {soname!r}; expected {runtime!r}"
         )
-    unexpected = sorted(set(needed) - ALLOWED_SYSTEM_LIBRARIES)
+    unexpected = sorted(set(needed) - pack_platform.system_libraries)
     if unexpected:
         raise PackageError(
             "ONNX Runtime library has unexpected non-system dependencies: "
@@ -339,8 +515,255 @@ def inspect_linux_runtime(path: Path) -> dict[str, Any]:
         "needed_libraries": needed,
         "soname": soname,
         "sha256": digest,
-        "maximum_required_glibc": inspect_glibc_contract(path, "ONNX Runtime library"),
+        "maximum_required_glibc": inspect_glibc_contract(
+            path, "ONNX Runtime library", pack_platform.maximum_glibc
+        ),
     }
+
+
+def parse_version(value: str) -> tuple[int, ...]:
+    return tuple(int(component) for component in value.split("."))
+
+
+def is_macos_system_library(name: str) -> bool:
+    return name.startswith(MACOS_SYSTEM_PREFIXES)
+
+
+def inspect_macho(path: Path, label: str) -> MachOLibrary:
+    try:
+        library = read_macho(path)
+    except BinaryFormatError as error:
+        raise PackageError(f"{label}: {error}") from error
+    if library.cpu_type != CPU_TYPE_ARM64:
+        raise PackageError(f"{label} is not an arm64 Mach-O library")
+    if not library.code_signed:
+        raise PackageError(f"{label} has no code signature; arm64 macOS refuses it")
+    if library.minimum_macos is None:
+        raise PackageError(f"{label} declares no minimum macOS version")
+    if parse_version(library.minimum_macos) > MAX_MACOS_VERSION:
+        policy = ".".join(str(component) for component in MAX_MACOS_VERSION)
+        raise PackageError(
+            f"{label} requires macOS {library.minimum_macos}; release policy "
+            f"permits at most macOS {policy}"
+        )
+    # Ad-hoc, upstream or Developer ID: whatever signs the file must verify.
+    run_tool(
+        ["codesign", "--verify", "--strict", str(path)], f"verify {label} signature"
+    )
+    return library
+
+
+def inspect_macos_adapter(
+    path: Path, pack_platform: CpuPlatform = MACOS_AARCH64
+) -> dict[str, Any]:
+    label = "ORT adapter library"
+    library = inspect_macho(path, label)
+    install_name = f"@rpath/{pack_platform.entrypoint}"
+    if library.install_name != install_name:
+        raise PackageError(
+            f"{label} install name is {library.install_name!r}; expected {install_name!r}"
+        )
+    symbols = run_tool(["nm", "-gU", str(path)], "inspect symbols")
+    if not re.search(r"(?:^|\s)_kapsl_backend_v1$", symbols, re.MULTILINE):
+        raise PackageError("ORT CPU pack entrypoint does not export kapsl_backend_v1")
+
+    runtime = f"@rpath/{pack_platform.runtime_library}"
+    unexpected = sorted(
+        name
+        for name in library.dependencies
+        if name != runtime and not is_macos_system_library(name)
+    )
+    if unexpected:
+        raise PackageError(
+            "ORT CPU entrypoint has unpackaged non-system dependencies: "
+            + ", ".join(unexpected)
+        )
+    if runtime not in library.dependencies:
+        raise PackageError(
+            f"ORT CPU entrypoint must dynamically link the pack-local {runtime}"
+        )
+    reject_accelerator_dependencies(library.dependencies, runtime)
+    for rpath in library.rpaths:
+        if rpath != "@loader_path" and not rpath.startswith("@loader_path/"):
+            raise PackageError(f"{label} contains a non-pack-local run path: {rpath}")
+    if "@loader_path" not in library.rpaths:
+        raise PackageError(
+            "ORT CPU entrypoint must resolve its runtime through @loader_path"
+        )
+    return {
+        "install_name": library.install_name,
+        "needed_libraries": sorted(library.dependencies),
+        "run_paths": sorted(library.rpaths),
+        "minimum_macos": library.minimum_macos,
+        "code_signing": "as-built",
+    }
+
+
+def inspect_macos_runtime(
+    path: Path, pack_platform: CpuPlatform = MACOS_AARCH64, *, verify_lock: bool = True
+) -> dict[str, Any]:
+    label = "ONNX Runtime library"
+    digest = (
+        verify_runtime_lock(path, pack_platform) if verify_lock else sha256_file(path)
+    )
+    library = inspect_macho(path, label)
+    install_name = f"@rpath/{pack_platform.runtime_library}"
+    if library.install_name != install_name:
+        raise PackageError(
+            f"{label} install name is {library.install_name!r}; expected {install_name!r}"
+        )
+    unexpected = sorted(
+        name for name in library.dependencies if not is_macos_system_library(name)
+    )
+    if unexpected:
+        raise PackageError(
+            f"{label} has unexpected non-system dependencies: " + ", ".join(unexpected)
+        )
+    return {
+        "install_name": library.install_name,
+        "needed_libraries": sorted(library.dependencies),
+        "minimum_macos": library.minimum_macos,
+        "sha256": digest,
+        "upstream_sha256": digest,
+        "code_signing": "as-built",
+    }
+
+
+def is_windows_system_library(name: str) -> bool:
+    lowered = name.lower()
+    return (
+        lowered in WINDOWS_SYSTEM_LIBRARIES
+        or lowered in MSVC_RUNTIME_LIBRARIES
+        or lowered.startswith(WINDOWS_SYSTEM_PREFIXES)
+    )
+
+
+def inspect_pe(path: Path, label: str) -> PeLibrary:
+    try:
+        library = read_pe(path)
+    except BinaryFormatError as error:
+        raise PackageError(f"{label}: {error}") from error
+    if library.machine != IMAGE_FILE_MACHINE_AMD64:
+        raise PackageError(f"{label} is not an x86_64 (AMD64) DLL")
+    return library
+
+
+def inspect_windows_adapter(
+    path: Path, pack_platform: CpuPlatform = WINDOWS_X86_64
+) -> dict[str, Any]:
+    library = inspect_pe(path, "ORT adapter library")
+    if "kapsl_backend_v1" not in library.exports:
+        raise PackageError("ORT CPU pack entrypoint does not export kapsl_backend_v1")
+    runtime = pack_platform.runtime_library
+    dependencies = (*library.imports, *library.delay_imports)
+    unexpected = sorted(
+        name
+        for name in dependencies
+        if name.lower() != runtime.lower() and not is_windows_system_library(name)
+    )
+    if unexpected:
+        raise PackageError(
+            "ORT CPU entrypoint has unpackaged non-system dependencies: "
+            + ", ".join(unexpected)
+        )
+    # A load-time import lets the host's LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR find the
+    # pack-local runtime beside the adapter before any other onnxruntime.dll.
+    if runtime.lower() not in {name.lower() for name in library.imports}:
+        raise PackageError(
+            f"ORT CPU entrypoint must import the pack-local {runtime} at load time"
+        )
+    reject_accelerator_dependencies(dependencies, runtime)
+    return {
+        "needed_libraries": sorted(library.imports),
+        "delay_load_libraries": sorted(library.delay_imports),
+    }
+
+
+def inspect_windows_runtime(
+    path: Path, pack_platform: CpuPlatform = WINDOWS_X86_64
+) -> dict[str, Any]:
+    label = "ONNX Runtime library"
+    digest = verify_runtime_lock(path, pack_platform)
+    library = inspect_pe(path, label)
+    if "OrtGetApiBase" not in library.exports:
+        raise PackageError(f"{label} does not export OrtGetApiBase")
+    unexpected = sorted(
+        name
+        for name in (*library.imports, *library.delay_imports)
+        if not is_windows_system_library(name)
+    )
+    if unexpected:
+        raise PackageError(
+            f"{label} has unexpected non-system dependencies: " + ", ".join(unexpected)
+        )
+    return {
+        "needed_libraries": sorted(library.imports),
+        "delay_load_libraries": sorted(library.delay_imports),
+        "sha256": digest,
+    }
+
+
+def inspect_adapter(path: Path, pack_platform: CpuPlatform) -> dict[str, Any]:
+    if pack_platform.binary_format == "elf":
+        return inspect_linux_adapter(path, pack_platform)
+    if pack_platform.binary_format == "macho":
+        return inspect_macos_adapter(path, pack_platform)
+    return inspect_windows_adapter(path, pack_platform)
+
+
+def inspect_runtime(path: Path, pack_platform: CpuPlatform) -> dict[str, Any]:
+    if pack_platform.binary_format == "elf":
+        return inspect_linux_runtime(path, pack_platform)
+    if pack_platform.binary_format == "macho":
+        return inspect_macos_runtime(path, pack_platform)
+    return inspect_windows_runtime(path, pack_platform)
+
+
+def apply_macos_signing_hook(
+    hook: Path,
+    staging: Path,
+    library_path: Path,
+    runtime_library_path: Path,
+    adapter_inspection: Mapping[str, Any],
+    runtime_inspection: Mapping[str, Any],
+    pack_platform: CpuPlatform = MACOS_AARCH64,
+) -> tuple[Path, Path, dict[str, Any], dict[str, Any]]:
+    """MACOS SIGNING HOOK: re-sign the pack's dylibs after inspection, before archiving.
+
+    The hook runs as `HOOK ADAPTER RUNTIME` on staged copies and must re-sign both in
+    place, for example with `codesign --force --timestamp --options runtime --sign
+    "Developer ID Application: ..."`, so library validation in the hardened `kapsl`
+    accepts them. The archive then holds the re-signed bytes and their hashes; the
+    provenance keeps the upstream runtime digest. Signatures must verify afterwards
+    and the load contract (install names, dependencies, run paths) must not change.
+    """
+    staged_library = staging / pack_platform.entrypoint
+    staged_runtime = staging / pack_platform.runtime_library
+    shutil.copyfile(library_path, staged_library)
+    shutil.copyfile(runtime_library_path, staged_runtime)
+    try:
+        subprocess.run(
+            [str(hook), str(staged_library), str(staged_runtime)], check=True
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise PackageError(f"macOS signing hook failed: {error}") from error
+    signed_adapter = inspect_macos_adapter(staged_library, pack_platform)
+    signed_runtime = inspect_macos_runtime(
+        staged_runtime, pack_platform, verify_lock=False
+    )
+    ignored = {"sha256", "upstream_sha256", "code_signing"}
+    for label, before, after in (
+        ("adapter", adapter_inspection, signed_adapter),
+        ("ONNX Runtime library", runtime_inspection, signed_runtime),
+    ):
+        if {key: value for key, value in before.items() if key not in ignored} != {
+            key: value for key, value in after.items() if key not in ignored
+        }:
+            raise PackageError(f"macOS signing hook changed the {label} load contract")
+    signed_adapter["code_signing"] = "release-signing-hook"
+    signed_runtime["code_signing"] = "release-signing-hook"
+    signed_runtime["upstream_sha256"] = runtime_inspection["sha256"]
+    return staged_library, staged_runtime, signed_adapter, signed_runtime
 
 
 def validate_source_contract(
@@ -414,6 +837,7 @@ def build_entries(
     rust_toolchain_sha256: str,
     adapter_inspection: Mapping[str, Any],
     runtime_inspection: Mapping[str, Any],
+    pack_platform: CpuPlatform = LINUX_X86_64,
 ) -> dict[str, tuple[bytes, int]]:
     try:
         validate_notice(ort_notices)
@@ -423,10 +847,38 @@ def build_entries(
         raise PackageError("Rust dependency notices are missing their expected heading")
     binary_sha256 = sha256_bytes(library)
     runtime_sha256 = sha256_bytes(runtime_library)
-    if runtime_sha256 != RUNTIME_LIBRARY_SHA256:
+    if runtime_sha256 != runtime_inspection["sha256"]:
         raise PackageError(
-            f"ONNX Runtime library has SHA-256 {runtime_sha256}; "
-            f"expected {RUNTIME_LIBRARY_SHA256}"
+            f"ONNX Runtime library has SHA-256 {runtime_sha256}, "
+            f"but the inspected library has {runtime_inspection['sha256']}"
+        )
+    upstream_sha256 = runtime_inspection.get("upstream_sha256", runtime_sha256)
+    if upstream_sha256 != pack_platform.runtime_sha256:
+        raise PackageError(
+            f"ONNX Runtime library has SHA-256 {upstream_sha256}; "
+            f"expected {pack_platform.runtime_sha256}"
+        )
+    entrypoint = pack_platform.entrypoint
+    runtime_name = pack_platform.runtime_library
+    if pack_platform.binary_format == "elf":
+        platform_build = {
+            "maximum_permitted_glibc": ".".join(
+                str(component) for component in pack_platform.maximum_glibc
+            ),
+        }
+        closure = "allowlisted host system libraries"
+    elif pack_platform.binary_format == "macho":
+        platform_build = {
+            "maximum_permitted_macos": ".".join(
+                str(component) for component in MAX_MACOS_VERSION
+            ),
+        }
+        closure = "macOS system libraries and frameworks"
+    else:
+        platform_build = {}
+        closure = (
+            "allowlisted Windows system DLLs and the Microsoft Visual C++ "
+            "2015-2022 x64 runtime"
         )
     payload_manifest = {
         "schema_version": SCHEMA_VERSION,
@@ -435,9 +887,9 @@ def build_entries(
         "pack_version": ADAPTER_VERSION,
         "runtime_abi": RUNTIME_ABI,
         "adapter_abi": ADAPTER_ABI,
-        "platform": PLATFORM,
+        "platform": pack_platform.name,
         "execution_mode": "native",
-        "entrypoint": ENTRYPOINT,
+        "entrypoint": entrypoint,
         "accelerator_requirements": {
             "execution_providers": ["cpu"],
             "implicit_cpu_fallback": False,
@@ -460,33 +912,33 @@ def build_entries(
             "version": ORT_RUNTIME_VERSION,
             "binding_crate": "ort",
             "binding_version": ORT_BINDING_VERSION,
-            "distribution_url": RUNTIME_ARCHIVE_URL,
-            "distribution_sha256": RUNTIME_ARCHIVE_SHA256,
+            "distribution_url": pack_platform.runtime.url,
+            "distribution_sha256": pack_platform.runtime.archive_sha256,
             "library": {
-                "path": RUNTIME_SONAME,
+                **{
+                    key: sorted(value) if isinstance(value, list) else value
+                    for key, value in runtime_inspection.items()
+                },
+                "path": runtime_name,
                 "sha256": runtime_sha256,
-                "soname": runtime_inspection["soname"],
-                "needed_libraries": sorted(runtime_inspection["needed_libraries"]),
-                "maximum_required_glibc": runtime_inspection["maximum_required_glibc"],
             },
         },
         "build": {
-            "target": TARGET,
+            "target": pack_platform.target,
             "rust_toolchain": RUST_TOOLCHAIN,
             "cargo_lock_sha256": cargo_lock_sha256,
             "rust_toolchain_sha256": rust_toolchain_sha256,
-            "maximum_permitted_glibc": ".".join(
-                str(component) for component in MAX_GLIBC_VERSION
-            ),
+            **platform_build,
         },
         "entrypoint": {
-            "path": ENTRYPOINT,
+            **{
+                key: sorted(value) if isinstance(value, list) else value
+                for key, value in adapter_inspection.items()
+            },
+            "path": entrypoint,
             "sha256": binary_sha256,
-            "needed_libraries": sorted(adapter_inspection["needed_libraries"]),
-            "maximum_required_glibc": adapter_inspection["maximum_required_glibc"],
             "dependency_closure": (
-                "pack-local official ONNX Runtime shared library plus "
-                "allowlisted host system libraries"
+                f"pack-local official ONNX Runtime shared library plus {closure}"
             ),
         },
         "notices": {
@@ -495,8 +947,8 @@ def build_entries(
         },
     }
     return {
-        ENTRYPOINT: (library, 0o755),
-        RUNTIME_SONAME: (runtime_library, 0o755),
+        entrypoint: (library, 0o755),
+        runtime_name: (runtime_library, 0o755),
         "backend-pack.json": (json_bytes(payload_manifest), 0o644),
         "provenance.json": (json_bytes(provenance), 0o644),
         "licenses/KAPSL-LICENSE": (kapsl_license, 0o644),
@@ -508,9 +960,12 @@ def build_entries(
 
 
 def manifest_template(
-    entries: Mapping[str, tuple[bytes, int]], kapsl_version: str
+    entries: Mapping[str, tuple[bytes, int]],
+    kapsl_version: str,
+    pack_platform: CpuPlatform = LINUX_X86_64,
 ) -> dict[str, Any]:
-    missing = {ENTRYPOINT, "backend-pack.json", PROVENANCE_PATH} - set(entries)
+    required = {pack_platform.entrypoint, pack_platform.runtime_library}
+    missing = (required | {"backend-pack.json", PROVENANCE_PATH}) - set(entries)
     if missing:
         raise PackageError(
             "CPU pack is missing required entries: " + ", ".join(sorted(missing))
@@ -531,11 +986,11 @@ def manifest_template(
         "runtime_abi": RUNTIME_ABI,
         "adapter_abi": ADAPTER_ABI,
         "compatible_kapsl": f"={kapsl_version}",
-        "platform": PLATFORM,
-        "architecture": "x86_64",
+        "platform": pack_platform.name,
+        "architecture": pack_platform.architecture,
         "accelerator_profile": "cpu",
         "execution_mode": "native",
-        "entrypoint": ENTRYPOINT,
+        "entrypoint": pack_platform.entrypoint,
         "accelerator_requirements": {
             "execution_providers": ["cpu"],
             "implicit_cpu_fallback": False,
@@ -712,9 +1167,10 @@ def sign_artifact(signing_key: Path, expected_public_key: str, digest: str) -> s
         )
 
     message = ARTIFACT_DOMAIN + f"sha256:{digest}".encode("ascii")
-    with tempfile.NamedTemporaryFile() as source:
-        source.write(message)
-        source.flush()
+    # A closed file in a private directory: Windows cannot reopen an open temporary.
+    with tempfile.TemporaryDirectory(prefix="kapsl-ort-sign-") as directory:
+        source = Path(directory) / "message"
+        source.write_bytes(message)
         signature = run_tool_bytes(
             [
                 "openssl",
@@ -724,7 +1180,7 @@ def sign_artifact(signing_key: Path, expected_public_key: str, digest: str) -> s
                 "-inkey",
                 str(signing_key),
                 "-in",
-                source.name,
+                str(source),
             ],
             "sign artifact digest",
         )
@@ -754,6 +1210,7 @@ def create_pack(
     runtime_inspection: Mapping[str, Any],
     signing_key: Path | None = None,
     expected_public_key: str | None = None,
+    pack_platform: CpuPlatform = LINUX_X86_64,
 ) -> dict[str, Path]:
     if not RUNTIME_VERSION.fullmatch(kapsl_version):
         raise PackageError("kapsl-version must be an exact semantic version")
@@ -776,9 +1233,10 @@ def create_pack(
         rust_toolchain_sha256=sha256_file(rust_toolchain_path),
         adapter_inspection=adapter_inspection,
         runtime_inspection=runtime_inspection,
+        pack_platform=pack_platform,
     )
-    template = manifest_template(entries, kapsl_version)
-    filename = f"kapsl-backend-onnx-cpu-{kapsl_version}-{PLATFORM}.tar.gz"
+    template = manifest_template(entries, kapsl_version, pack_platform)
+    filename = f"kapsl-backend-onnx-cpu-{kapsl_version}-{pack_platform.name}.tar.gz"
     archive_path = output_dir / filename
     template_path = output_dir / f"{filename}.manifest.json"
     checksum_path = output_dir / f"{filename}.sha256"
@@ -817,42 +1275,93 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--ort-notices", type=Path, required=True)
     result.add_argument("--signing-key", type=Path)
     result.add_argument("--expected-public-key")
+    result.add_argument(
+        "--platform",
+        choices=tuple(CPU_PLATFORMS),
+        help="pack platform; it must be this host's platform (default: detect)",
+    )
+    result.add_argument(
+        "--macos-signing-hook",
+        type=Path,
+        help="executable that re-signs the staged macOS dylibs before archiving",
+    )
     return result
+
+
+def host_platform() -> CpuPlatform:
+    system, machine = platform.system(), platform.machine()
+    for candidate in CPU_PLATFORMS.values():
+        if candidate.host_system == system and machine in candidate.host_machines:
+            return candidate
+    raise PackageError(
+        "ORT CPU packs are built natively on "
+        + ", ".join(CPU_PLATFORMS)
+        + f"; this host is {system} {machine}"
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        if platform.system() != "Linux" or platform.machine() not in (
-            "x86_64",
-            "amd64",
-        ):
-            raise PackageError("ORT CPU packs are currently built only on Linux x86_64")
+        pack_platform = host_platform()
+        if args.platform is not None and args.platform != pack_platform.name:
+            raise PackageError(
+                f"the {args.platform} ORT CPU pack must be built on a native "
+                f"{args.platform} host, not {pack_platform.name}"
+            )
         source_commit = args.source_commit.lower()
         repository_root = args.repository_root.resolve()
         validate_source_contract(repository_root, source_commit, args.source_date_epoch)
-        adapter_inspection = inspect_linux_adapter(args.library.resolve())
-        runtime_inspection = inspect_linux_runtime(args.runtime_library.resolve())
-        paths = create_pack(
-            library_path=args.library.resolve(),
-            runtime_library_path=args.runtime_library.resolve(),
-            output_dir=args.output_dir.resolve(),
-            kapsl_version=args.kapsl_version,
-            source_commit=source_commit,
-            source_date_epoch=args.source_date_epoch,
-            cargo_lock_path=repository_root / "Cargo.lock",
-            rust_toolchain_path=repository_root / "rust-toolchain.toml",
-            kapsl_license_path=repository_root / "LICENSE",
-            kapsl_notice_path=repository_root / "NOTICE",
-            ort_license_path=repository_root
-            / "integrations/ort/third_party/ONNX-RUNTIME-LICENSE",
-            ort_notices_path=args.ort_notices.resolve(),
-            cargo_notices_path=args.cargo_notices.resolve(),
-            adapter_inspection=adapter_inspection,
-            runtime_inspection=runtime_inspection,
-            signing_key=args.signing_key.resolve() if args.signing_key else None,
-            expected_public_key=args.expected_public_key,
-        )
+        library_path = args.library.resolve()
+        runtime_library_path = args.runtime_library.resolve()
+        adapter_inspection = inspect_adapter(library_path, pack_platform)
+        runtime_inspection = inspect_runtime(runtime_library_path, pack_platform)
+        with contextlib.ExitStack() as stack:
+            if args.macos_signing_hook is not None:
+                if pack_platform.binary_format != "macho":
+                    raise PackageError(
+                        "--macos-signing-hook applies to macOS packs only"
+                    )
+                staging = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix="kapsl-ort-macos-signing-")
+                    )
+                )
+                (
+                    library_path,
+                    runtime_library_path,
+                    adapter_inspection,
+                    runtime_inspection,
+                ) = apply_macos_signing_hook(
+                    args.macos_signing_hook.resolve(),
+                    staging,
+                    library_path,
+                    runtime_library_path,
+                    adapter_inspection,
+                    runtime_inspection,
+                    pack_platform,
+                )
+            paths = create_pack(
+                library_path=library_path,
+                runtime_library_path=runtime_library_path,
+                output_dir=args.output_dir.resolve(),
+                kapsl_version=args.kapsl_version,
+                source_commit=source_commit,
+                source_date_epoch=args.source_date_epoch,
+                cargo_lock_path=repository_root / "Cargo.lock",
+                rust_toolchain_path=repository_root / "rust-toolchain.toml",
+                kapsl_license_path=repository_root / "LICENSE",
+                kapsl_notice_path=repository_root / "NOTICE",
+                ort_license_path=repository_root
+                / "integrations/ort/third_party/ONNX-RUNTIME-LICENSE",
+                ort_notices_path=args.ort_notices.resolve(),
+                cargo_notices_path=args.cargo_notices.resolve(),
+                adapter_inspection=adapter_inspection,
+                runtime_inspection=runtime_inspection,
+                signing_key=args.signing_key.resolve() if args.signing_key else None,
+                expected_public_key=args.expected_public_key,
+                pack_platform=pack_platform,
+            )
         for path in paths.values():
             print(path)
         return 0
