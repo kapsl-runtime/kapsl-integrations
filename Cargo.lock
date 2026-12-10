@@ -792,7 +792,7 @@ dependencies = [
  "kapsl-backend-abi",
  "kapsl-engine-api",
  "kapsl-llama-cpp-sys-2",
- "kapsl-llm",
+ "kapsl-llm 0.5.0",
  "serde",
  "serde_json",
  "tokio",
@@ -808,7 +808,7 @@ dependencies = [
  "kapsl-backend-abi",
  "kapsl-core",
  "kapsl-engine-api",
- "kapsl-llm",
+ "kapsl-llm 0.4.1",
  "libc",
  "libloading",
  "ort",
@@ -911,9 +911,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llama-cpp-2"
-version = "0.1.146-kapsl.3"
+version = "0.1.146-kapsl.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75ee6773e0cc19915c0a45800e463e44d4301bd0e1cb0dfacbd962cd17d71f4b"
+checksum = "9a25ee29fe1b6c6bf31256aafe72bda96fe806c978fb53515e072fd05418a46d"
 dependencies = [
  "encoding_rs",
  "enumflags2",
@@ -925,9 +925,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llama-cpp-sys-2"
-version = "0.1.146-kapsl.2"
+version = "0.1.146-kapsl.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30d254c52efc2def11444bb4ef0725ea2a7fbcc02e6148d7fea1d67fe13aafe2"
+checksum = "fe57079f0b0f42c7dc8fdc436bc3dc5f80b49dba4d57e1f3bcf07398d1b72dc5"
 dependencies = [
  "bindgen",
  "cc",
@@ -952,12 +952,39 @@ dependencies = [
  "kapsl-engine-api",
  "kapsl-hal",
  "kapsl-kv-abi",
+ "log",
+ "ndarray",
+ "ort",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokenizers",
+ "tokio",
+ "turboquant-rs",
+ "uuid",
+]
+
+[[package]]
+name = "kapsl-llm"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b980e393e25f1bb50db045151f3847f10ec07a0f618159651b9a080f041a29d"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "futures",
+ "half",
+ "kapsl-core",
+ "kapsl-engine-api",
+ "kapsl-hal",
+ "kapsl-kv-abi",
  "kapsl-llama-cpp-2",
  "kapsl-llama-cpp-sys-2",
  "kapsl-loader",
  "log",
  "ndarray",
- "ort",
  "parking_lot",
  "serde",
  "serde_json",
