@@ -21,6 +21,7 @@
 //! Every backend method runs on its own task, so the reader stays responsive
 //! while a load or an inference is running.
 
+pub mod bridge;
 mod cancel;
 mod server;
 mod state;
