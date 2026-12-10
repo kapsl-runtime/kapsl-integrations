@@ -4,4 +4,5 @@
 //! `kapsl-managed-v1`. The KV connector inside vLLM stays as it is.
 
 pub mod environment;
+pub mod memory;
 pub mod settings;

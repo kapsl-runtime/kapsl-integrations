@@ -81,7 +81,11 @@ impl Backend for ScriptedBackend {
         }
     }
 
-    async fn initialize(&self, _config: Initialize) -> Result<(), Failure> {
+    async fn initialize(
+        &self,
+        _owner: InstanceIdentity,
+        _config: Initialize,
+    ) -> Result<(), Failure> {
         Ok(())
     }
 

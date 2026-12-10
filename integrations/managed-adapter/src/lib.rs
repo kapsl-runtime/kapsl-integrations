@@ -41,8 +41,8 @@ use kapsl_engine_api::{
     EngineMetrics, EngineModelInfo, KvBackendCapabilities, KvTopology, MemoryReport,
 };
 use kapsl_managed_abi::{
-    Admission, BatchingPolicy, Descriptor, ErrorCode, Failure, Initialize, Output, Request,
-    ResultItem,
+    Admission, BatchingPolicy, Descriptor, ErrorCode, Failure, Initialize, InstanceIdentity,
+    Output, Request, ResultItem,
 };
 
 /// A failure with the given protocol error code.
@@ -64,8 +64,14 @@ pub trait Backend: Send + Sync + 'static {
     fn descriptor(&self) -> Descriptor;
 
     /// Binds devices, the model package's manifest and the pack settings.
-    /// Must not allocate model or device memory.
-    fn initialize(&self, config: Initialize) -> impl Future<Output = Result<(), Failure>> + Send;
+    /// `owner` is the model, replica and instance this process serves; memory
+    /// report allocation ids should include it so two replicas never report
+    /// the same id by accident. Must not allocate model or device memory.
+    fn initialize(
+        &self,
+        owner: InstanceIdentity,
+        config: Initialize,
+    ) -> impl Future<Output = Result<(), Failure>> + Send;
 
     /// What loading the model needs. Must not allocate it.
     fn planned_memory(

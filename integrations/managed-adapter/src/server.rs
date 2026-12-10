@@ -133,7 +133,7 @@ where
                         continue;
                     }
                     owner = Some(sender.clone());
-                    shared.out.bind(sender);
+                    shared.out.bind(sender.clone());
                 }
                 Some(bound) if *bound == sender => {}
                 Some(_) => {
@@ -160,7 +160,7 @@ where
                 shared.out.send(id, Response::Ack);
                 return ServeEnd::Shutdown;
             }
-            dispatch(&shared, id, body);
+            dispatch(&shared, &sender, id, body);
         }
     });
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -285,7 +285,12 @@ async fn stop<B: Backend>(shared: &Arc<Shared<B>>) {
     let _ = tokio::time::timeout(SHUTDOWN_DRAIN, shared.wait_drained()).await;
 }
 
-fn dispatch<B: Backend>(shared: &Arc<Shared<B>>, id: u64, command: Command) {
+fn dispatch<B: Backend>(
+    shared: &Arc<Shared<B>>,
+    owner: &InstanceIdentity,
+    id: u64,
+    command: Command,
+) {
     let method = command.method();
     if !shared.descriptor.methods.contains(&method) {
         shared.out.send(
@@ -315,9 +320,15 @@ fn dispatch<B: Backend>(shared: &Arc<Shared<B>>, id: u64, command: Command) {
                 policy: backend.batching_policy(),
             },
         ),
-        Command::Initialize { config } => lifecycle(shared, id, method, async move {
-            backend.initialize(config).await.map(|()| Response::Ack)
-        }),
+        Command::Initialize { config } => {
+            let owner = owner.clone();
+            lifecycle(shared, id, method, async move {
+                backend
+                    .initialize(owner, config)
+                    .await
+                    .map(|()| Response::Ack)
+            })
+        }
         Command::Load {
             model_path,
             admission,
