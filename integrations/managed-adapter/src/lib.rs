@@ -23,6 +23,7 @@
 
 pub mod bridge;
 mod cancel;
+pub mod child;
 pub mod openai;
 mod server;
 mod state;

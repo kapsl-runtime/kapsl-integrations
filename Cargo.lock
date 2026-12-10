@@ -1053,6 +1053,7 @@ dependencies = [
  "hyper",
  "kapsl-engine-api",
  "kapsl-managed-abi",
+ "libc",
  "serde_json",
  "tokio",
 ]
