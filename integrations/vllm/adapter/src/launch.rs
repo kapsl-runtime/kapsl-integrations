@@ -38,6 +38,10 @@ pub struct KvConnection {
     #[serde(rename = "kapsl_participant_id")]
     pub participant_base: String,
     pub lease_ttl_ms: u64,
+    /// The engine's concurrency target for this replica, which automatic KV
+    /// sizing uses when the package sets none.
+    #[serde(default)]
+    pub target_concurrency: Option<usize>,
 }
 
 impl KvConnection {
@@ -56,6 +60,9 @@ impl KvConnection {
         }
         if connection.lease_ttl_ms == 0 {
             return Err("kv_connection.lease_ttl_ms must be positive".to_string());
+        }
+        if connection.target_concurrency == Some(0) {
+            return Err("kv_connection.target_concurrency must be positive".to_string());
         }
         Ok(connection)
     }

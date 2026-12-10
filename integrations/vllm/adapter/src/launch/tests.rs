@@ -9,6 +9,7 @@ fn connection() -> KvConnection {
         control_endpoint: "unix:///tmp/kapsl.sock".to_string(),
         participant_base: "worker".to_string(),
         lease_ttl_ms: 30_000,
+        target_concurrency: None,
     }
 }
 
@@ -67,6 +68,7 @@ fn the_kv_connection_comes_from_initialize() {
             control_endpoint: "unix:///run/kapsl/kv.sock".to_string(),
             participant_base: "kapsl-chat-7-0".to_string(),
             lease_ttl_ms: 30_000,
+            target_concurrency: None,
         }
     );
     assert!(KvConnection::from_initialize(None)

@@ -71,8 +71,9 @@ where
     if let Err(error) = descriptor.validate() {
         return ServeEnd::ProtocolError(format!("the adapter's descriptor is invalid: {error}"));
     }
+    // Timers and IO: backends reach their servers over loopback HTTP.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_time()
+        .enable_all()
         .thread_name("managed-adapter")
         .build()
     {

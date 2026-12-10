@@ -23,7 +23,7 @@ mod run;
 mod types;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use checks::*;
 pub use grant::*;

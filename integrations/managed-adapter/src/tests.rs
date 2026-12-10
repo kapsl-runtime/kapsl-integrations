@@ -126,6 +126,17 @@ impl Backend for ScriptedBackend {
         if mode.contains("slow") {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        if let Some(rest) = mode.split("connect:").nth(1) {
+            // Needs the runtime's IO driver, as every HTTP bridge does.
+            let port: u16 = rest
+                .trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .unwrap();
+            return tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .map(|_| Output::OpenaiChunk(b"connected".to_vec()))
+                .map_err(|error| failure(ErrorCode::BackendError, error.to_string()));
+        }
         Ok(Output::OpenaiChunk(mode.into_bytes()))
     }
 
@@ -626,6 +637,23 @@ fn a_panicking_backend_call_becomes_a_backend_error() {
         harness.call(infer(51, "echo")),
         Response::Result { .. }
     ));
+    expect_ack(harness.call(Command::Unload));
+    harness.close();
+}
+
+#[test]
+fn backends_can_use_network_io() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut harness = Harness::loaded();
+    match harness.call(infer(55, &format!("connect:{port}"))) {
+        Response::Result { result } => {
+            assert!(
+                matches!(result.output, Output::OpenaiChunk(ref bytes) if bytes == b"connected")
+            )
+        }
+        other => panic!("expected a result, got {other:?}"),
+    }
     expect_ack(harness.call(Command::Unload));
     harness.close();
 }

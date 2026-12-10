@@ -3,6 +3,7 @@
 //! memory and serves the engine's requests through it, all behind
 //! `kapsl-managed-v1`. The KV connector inside vLLM stays as it is.
 
+pub mod backend;
 pub mod environment;
 pub mod launch;
 pub mod memory;
