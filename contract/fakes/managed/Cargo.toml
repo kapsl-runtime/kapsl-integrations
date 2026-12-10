@@ -1,0 +1,19 @@
+[package]
+name = "kapsl-fake-managed-pack"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fake managed backend pack (kapsl-managed-v1) for the backend contract's conformance kit"
+publish = false
+
+[[bin]]
+name = "kapsl-fake-managed-pack"
+path = "src/main.rs"
+
+[dependencies]
+kapsl-engine-api = "=0.3.0"
+kapsl-fake-backend = { path = "../model" }
+kapsl-managed-abi = "=0.1.1"
+serde_json = "1"

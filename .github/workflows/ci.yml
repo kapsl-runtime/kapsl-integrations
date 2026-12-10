@@ -33,7 +33,21 @@ jobs:
           python-version: "3.12"
       - name: Test pinned inputs and archive rejection without a GPU
         run: python -m unittest discover -s integrations/ort/packaging/tests -p test_platform_runtime.py -v
-      - name: Check the backend contract's manifest schema and examples
+      - name: Build and test the conformance kit and fake packs
+        shell: bash
+        run: |
+          cargo build --locked -p kapsl-backend-conformance -p kapsl-fake-native-pack -p kapsl-fake-managed-pack
+          cargo test --locked -p kapsl-fake-backend -p kapsl-backend-conformance -p kapsl-fake-native-pack -p kapsl-fake-managed-pack
+      - name: Lint the conformance kit and fake packs
+        if: runner.os == 'Linux'
+        run: >-
+          cargo clippy --locked --all-targets
+          -p kapsl-fake-backend -p kapsl-backend-conformance -p kapsl-fake-native-pack -p kapsl-fake-managed-pack
+          -- -D warnings
+      - name: Check the backend contract's schema, examples, and conformance kit
+        shell: bash
+        env:
+          KAPSL_CONFORMANCE_TARGET_DIR: target/debug
         run: |
           python -m pip install --disable-pip-version-check "jsonschema==4.23.0"
           python -m unittest discover -s contract/tests -v

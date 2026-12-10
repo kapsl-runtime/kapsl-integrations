@@ -1,0 +1,80 @@
+# Conformance kit
+
+`kapsl-conformance` checks a backend pack against [the backend contract](../CONTRACT.md).
+It needs no engine and no GPU. It loads the pack's real entrypoint the way the
+engine does and calls every method the pack declares.
+
+```text
+cargo build --locked -p kapsl-backend-conformance
+target/debug/kapsl-conformance --manifest <manifest.json> --root <pack dir> --case <case.json> [--json <report.json>]
+```
+
+- `--manifest` is the signed pack manifest (or an installed-pack record that
+  wraps it in `{"manifest": ...}`).
+- `--root` is the unpacked pack directory. The entrypoint path in the manifest
+  is resolved under it.
+- `--case` names the model and requests to run (see below).
+- `--json` also writes the report as JSON.
+
+Exit status: `0` every check passed, `1` a check failed, `2` bad arguments,
+`3` a pack call hung for more than 120 seconds.
+
+## What it checks
+
+The kit prints one line per check: `PASS` or `FAIL`, the check id, and a detail.
+
+| Check | What a pack must do |
+|---|---|
+| `manifest.files` | Every file in `files` has the listed SHA-256, and the entrypoint is listed. |
+| `manifest.payload` | `backend-pack.json` in the pack agrees with the manifest. |
+| `native.entrypoint`, `native.table` | The library exports `kapsl_backend_v1`, and the table's prefix, size, functions and capability bits are consistent. |
+| `managed.entrypoint` | The process starts with `--kapsl-managed-protocol=1` and speaks JSON lines. |
+| `describe` | Describe matches the manifest: backend, version, profile, formats, tasks, capabilities, transport. |
+| `initialize.rejects-unknown-settings` | Initialize fails on a setting the pack does not declare. |
+| `load.invalid-model-fails`, `health.after-failed-load`, `shutdown.after-failed-load` | A bad model fails to load and leaves the instance healthy and able to shut down. |
+| `reports.before-load`, `infer.before-load-fails` | Reports work before load; inference does not. |
+| `planned-memory`, `planned-memory.allocates-nothing` | Planning reports memory without allocating it. |
+| `load`, `load.twice-fails`, `reports.loaded` | Load works once; model info, metrics and memory reports are valid afterwards. |
+| `request-memory` | Per-request memory estimates are valid. |
+| `infer`, `infer.concurrent` | Inference returns the expected output, also with concurrent requests when declared. |
+| `infer-batch` | A batch returns one result per request (when declared). |
+| `infer-stream` | A stream sends at least one chunk, in order, for its own request (when declared). |
+| `cancel.stream`, `cancel.finished-succeeds`, `cancel.unknown-fails` | Cancel stops a stream, succeeds on a finished request and fails on an unknown one. |
+| `admission.foreign-grant-fails`, `protocol.clean` | Managed only: a grant for another request is refused, and the process never broke the protocol. |
+| `unload`, `infer.after-unload-fails`, `unload.releases-memory` | Unload works, inference fails afterwards, and loaded memory is released. |
+| `reload`, `shutdown` | The instance loads again after unload and shuts down cleanly (a managed process must exit with success). |
+
+Checks for capabilities a pack does not declare (concurrency, batching,
+streaming, cancellation) are not run.
+
+## Case file
+
+```json
+{
+  "model": "fake-model.json",
+  "invalid_model": "not-a-model.json",
+  "devices": [{"kind": "cpu", "device_id": 0}],
+  "settings": {"chunk_delay_ms": 20},
+  "model_manifest": {},
+  "request": {"input": {"shape": [5], "dtype": "utf8", "data_base64": "aGVsbG8="}},
+  "stream_request": {"input": {"shape": [5], "dtype": "utf8", "data_base64": "aGVsbG8="},
+                     "metadata": {"max_new_tokens": 500}},
+  "expect_output": {"shape": [5], "dtype": "utf8", "data_base64": "aGVsbG8="}
+}
+```
+
+Paths are relative to the case file. `stream_request` is needed when the pack
+declares streaming and cancellation; it must stream at least two chunks, slowly
+enough to cancel after the first. `expect_output` is optional.
+[`../fakes/case.json`](../fakes/case.json) is the case the fake packs run with.
+
+## Tests
+
+[`../tests/test_conformance_kit.py`](../tests/test_conformance_kit.py) packages
+the [fake packs](../fakes/), runs the kit on them, and checks that every
+deliberate fault in the fakes fails the check named for it:
+
+```text
+cargo build --locked -p kapsl-backend-conformance -p kapsl-fake-native-pack -p kapsl-fake-managed-pack
+KAPSL_CONFORMANCE_TARGET_DIR=target/debug python -m unittest discover -s contract/tests -v
+```

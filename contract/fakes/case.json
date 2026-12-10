@@ -1,0 +1,29 @@
+{
+  "model": "fake-model.json",
+  "invalid_model": "not-a-model.json",
+  "settings": {
+    "chunk_delay_ms": 20
+  },
+  "request": {
+    "input": {
+      "shape": [5],
+      "dtype": "utf8",
+      "data_base64": "aGVsbG8="
+    }
+  },
+  "stream_request": {
+    "input": {
+      "shape": [5],
+      "dtype": "utf8",
+      "data_base64": "aGVsbG8="
+    },
+    "metadata": {
+      "max_new_tokens": 500
+    }
+  },
+  "expect_output": {
+    "shape": [5],
+    "dtype": "utf8",
+    "data_base64": "aGVsbG8="
+  }
+}
