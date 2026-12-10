@@ -5,4 +5,5 @@
 
 pub mod environment;
 pub mod memory;
+pub mod planner;
 pub mod settings;

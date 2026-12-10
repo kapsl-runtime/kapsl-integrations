@@ -6,8 +6,13 @@
 //! adapter's stderr, because it can contain model inputs (moved from the
 //! engine's `child_output.rs`). `stop` ends the server and the processes it
 //! started, found through Linux `/proc` while the server is still running.
+//!
+//! [`run_to_completion`] runs a short-lived helper (a planner, a probe) the
+//! same way: in the adapter's group, within a deadline, and refused if it
+//! leaves processes behind.
 
-use std::fs::OpenOptions;
+use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -24,6 +29,121 @@ use crate::openai::OpenAiServer;
 const KILL_WAIT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const POLL: Duration = Duration::from_millis(50);
+/// How long a helper's own children get to exit after it did.
+const STRAGGLER_WAIT: Duration = Duration::from_secs(3);
+/// How often a running helper is checked.
+const HELPER_POLL: Duration = Duration::from_millis(100);
+
+/// Opens `path` for appending, created with mode 0600 on Unix: server and
+/// helper output stays private to the adapter's user.
+pub fn open_private_log(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Why a helper run produced no exit status.
+#[derive(Debug)]
+pub enum RunFailure {
+    Spawn(io::Error),
+    Inspect(io::Error),
+    /// It ran past its deadline and was stopped with everything it started.
+    TimedOut(Duration),
+    /// It exited, but processes it started were still running
+    /// [`STRAGGLER_WAIT`] later. They were killed.
+    LeftProcesses(usize),
+}
+
+impl fmt::Display for RunFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn(error) => write!(formatter, "could not start: {error}"),
+            Self::Inspect(error) => write!(formatter, "could not be checked: {error}"),
+            Self::TimedOut(timeout) => write!(formatter, "exceeded {} s", timeout.as_secs()),
+            Self::LeftProcesses(count) => write!(
+                formatter,
+                "exited but left {count} process(es) running; they were killed"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RunFailure {}
+
+/// Runs `command` to completion within `timeout`, with stdin closed. The
+/// helper stays in the adapter's process group; on Linux the processes it
+/// starts are tracked while it runs, so a timeout stops all of them and
+/// any still running after it exits fail the run. Blocks; call it from a
+/// blocking task.
+pub fn run_to_completion(
+    name: &str,
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<ExitStatus, RunFailure> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(RunFailure::Spawn)?;
+    let deadline = Instant::now() + timeout;
+    #[cfg(unix)]
+    let mut tracked: Vec<i32> = Vec::new();
+    let status = loop {
+        #[cfg(unix)]
+        {
+            // Keep only live pids, so an exited one cannot be reused by an
+            // unrelated process before the straggler check.
+            tracked.retain(|&pid| alive(pid));
+            for pid in descendants(child.id() as i32) {
+                if !tracked.contains(&pid) {
+                    tracked.push(pid);
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(HELPER_POLL),
+            Ok(None) => {
+                stop_tree(name, &mut child, STRAGGLER_WAIT);
+                #[cfg(unix)]
+                kill_all(&tracked);
+                return Err(RunFailure::TimedOut(timeout));
+            }
+            Err(error) => {
+                stop_tree(name, &mut child, STRAGGLER_WAIT);
+                #[cfg(unix)]
+                kill_all(&tracked);
+                return Err(RunFailure::Inspect(error));
+            }
+        }
+    };
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + STRAGGLER_WAIT;
+        while Instant::now() < deadline && tracked.iter().any(|&pid| alive(pid)) {
+            std::thread::sleep(POLL);
+        }
+        let left = tracked.iter().filter(|&&pid| alive(pid)).count();
+        if left > 0 {
+            kill_all(&tracked);
+            return Err(RunFailure::LeftProcesses(left));
+        }
+    }
+    Ok(status)
+}
+
+#[cfg(unix)]
+fn kill_all(pids: &[i32]) {
+    for &pid in pids {
+        if alive(pid) {
+            signal(pid, libc::SIGKILL);
+        }
+    }
+}
 
 pub struct ServerProcess {
     name: &'static str,
@@ -35,14 +155,7 @@ impl ServerProcess {
     /// Spawns `command` with its output appended to `log_path` (created
     /// with mode 0600 on Unix). Stdin is closed.
     pub fn spawn(name: &'static str, command: &mut Command, log_path: &Path) -> io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let archive = Arc::new(Mutex::new(options.open(log_path)?));
+        let archive = Arc::new(Mutex::new(open_private_log(log_path)?));
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -162,7 +275,7 @@ impl Drop for ServerProcess {
     }
 }
 
-fn archive_output(mut reader: impl Read, archive: Arc<Mutex<std::fs::File>>) {
+fn archive_output(mut reader: impl Read, archive: Arc<Mutex<File>>) {
     let mut buffer = [0_u8; 8192];
     let mut archive_failed = false;
     loop {
@@ -352,5 +465,79 @@ mod tests {
         }
         assert!(std::fs::read_to_string(&log).unwrap().contains("started"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_runs_to_completion_with_its_exit_status() {
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "exit 0"]);
+        assert!(run_to_completion("helper", &mut ok, Duration::from_secs(5))
+            .unwrap()
+            .success());
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "exit 3"]);
+        let status = run_to_completion("helper", &mut failing, Duration::from_secs(5)).unwrap();
+        assert_eq!(status.code(), Some(3));
+        let mut missing = Command::new("/nonexistent/kapsl-helper");
+        assert!(matches!(
+            run_to_completion("helper", &mut missing, Duration::from_secs(5)),
+            Err(RunFailure::Spawn(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_past_its_deadline_is_stopped_with_its_children() {
+        let marker = std::env::temp_dir().join(format!("kapsl-helper-{}", std::process::id()));
+        let mut command = Command::new("sh");
+        // The child writes its pid, then both wait far past the deadline.
+        command.args([
+            "-c",
+            &format!("sleep 60 & echo $! > {}; wait", marker.display()),
+        ]);
+        let started = Instant::now();
+        let result = run_to_completion("helper", &mut command, Duration::from_millis(500));
+        assert!(matches!(result, Err(RunFailure::TimedOut(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        #[cfg(target_os = "linux")]
+        {
+            let pid: i32 = std::fs::read_to_string(&marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(!alive(pid), "the sleep child was stopped too");
+        }
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_helper_that_leaves_a_process_behind_fails() {
+        let marker = std::env::temp_dir().join(format!("kapsl-orphan-{}", std::process::id()));
+        let mut command = Command::new("sh");
+        // The child outlives the helper; the helper waits long enough to be
+        // seen with it.
+        command.args([
+            "-c",
+            &format!("sleep 60 & echo $! > {}; sleep 0.5", marker.display()),
+        ]);
+        let result = run_to_completion("helper", &mut command, Duration::from_secs(10));
+        assert!(
+            matches!(result, Err(RunFailure::LeftProcesses(1))),
+            "{result:?}"
+        );
+        let pid: i32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+        assert!(!alive(pid), "the orphan was killed");
+        let _ = std::fs::remove_file(&marker);
     }
 }

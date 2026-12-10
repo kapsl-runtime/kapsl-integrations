@@ -123,18 +123,13 @@ fn every_vllm_process_is_charged_its_own_overhead_on_its_device() {
 
     // The 1.5B model of engine issue #324: weights, an eighth of them as
     // workspace and 28 layers of CUDA graphs, then the process overhead.
-    let qwen15 = tempfile::tempdir().unwrap();
-    let weights = std::fs::File::create(qwen15.path().join("model.safetensors")).unwrap();
-    weights.set_len(3_087_467_144).unwrap();
-    std::fs::write(
-        qwen15.path().join("config.json"),
-        r#"{"model_type": "qwen2", "num_hidden_layers": 28}"#,
-    )
-    .unwrap();
-    let before = planned_memory(qwen15.path(), &[0], &owner(2), true, 0).unwrap();
+    // The byte count is passed in: a 3 GB file is not sparse on Windows.
+    let weights = 3_087_467_144;
+    let graphs = Some(28 * 24 * MIB);
+    let before = memory_report(weights, graphs, 0, &[0], &owner(2));
     assert_eq!(total(&before), 4_178_043_609);
     assert!(with_kind(&before, "process").is_empty());
-    let after = planned_memory(qwen15.path(), &[0], &owner(2), true, PROCESS_OVERHEAD).unwrap();
+    let after = memory_report(weights, graphs, PROCESS_OVERHEAD, &[0], &owner(2));
     assert_eq!(total(&after), 4_178_043_609 + PROCESS_OVERHEAD);
 }
 

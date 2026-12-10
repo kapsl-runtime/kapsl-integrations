@@ -1062,9 +1062,11 @@ dependencies = [
 name = "kapsl-vllm-adapter"
 version = "0.1.0"
 dependencies = [
+ "kapsl-kv-abi",
  "kapsl-managed-adapter",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

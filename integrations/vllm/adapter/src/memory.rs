@@ -38,10 +38,28 @@ pub fn planned_memory(
     }
     let model_root = model_root(model_path);
     let weight_bytes = safetensors_bytes(model_root)?;
-    // Tensor parallelism splits the weights; round each rank's share up.
-    let per_device_weights = weight_bytes.div_ceil(device_ids.len());
-    let workspace_bytes = (per_device_weights / 8).max(WORKSPACE_MIN_BYTES);
     let cuda_graph_bytes = cuda_graphs.then(|| cuda_graph_bytes(model_root));
+    Ok(memory_report(
+        weight_bytes,
+        cuda_graph_bytes,
+        process_overhead_bytes,
+        device_ids,
+        owner,
+    ))
+}
+
+/// The report for `weight_bytes` of weights split across `device_ids`, with
+/// `cuda_graph_bytes` on each device for a compiled launch.
+pub fn memory_report(
+    weight_bytes: usize,
+    cuda_graph_bytes: Option<usize>,
+    process_overhead_bytes: usize,
+    device_ids: &[usize],
+    owner: &InstanceIdentity,
+) -> MemoryReport {
+    // Tensor parallelism splits the weights; round each rank's share up.
+    let per_device_weights = weight_bytes.div_ceil(device_ids.len().max(1));
+    let workspace_bytes = (per_device_weights / 8).max(WORKSPACE_MIN_BYTES);
     let id = |kind: &str, device_id: usize| {
         format!(
             "managed-vllm:{}:{}:{kind}:{device_id}",
@@ -83,7 +101,7 @@ pub fn planned_memory(
             );
         }
     }
-    Ok(report)
+    report
 }
 
 /// The directory vLLM loads: `model_path` itself, or the directory holding
