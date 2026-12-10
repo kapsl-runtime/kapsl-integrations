@@ -23,6 +23,7 @@
 
 pub mod bridge;
 mod cancel;
+pub mod openai;
 mod server;
 mod state;
 #[cfg(test)]

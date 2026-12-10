@@ -615,3 +615,56 @@ impl StreamSink {
         lock(&self.state).next
     }
 }
+
+#[cfg(test)]
+pub(crate) mod capture {
+    //! A stream sink whose frames land in a buffer, for tests of code that
+    //! streams.
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Buffer {
+        pub(crate) fn responses(&self) -> Vec<Response> {
+            lock(&self.0)
+                .split(|&byte| byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    serde_json::from_slice::<Envelope<Response>>(line)
+                        .expect("a response frame")
+                        .body
+                })
+                .collect()
+        }
+    }
+
+    pub(crate) fn sink(request_id: u64) -> (StreamSink, Buffer) {
+        let buffer = Buffer::default();
+        let out = Out::new(Box::new(buffer.clone()));
+        out.bind(InstanceIdentity {
+            instance_id: "test".into(),
+            model_id: 1,
+            replica_id: 0,
+        });
+        let sink = StreamSink {
+            out: Arc::new(out),
+            command_id: 1,
+            request_id,
+            state: Arc::new(Mutex::new(SinkState::default())),
+        };
+        (sink, buffer)
+    }
+}
