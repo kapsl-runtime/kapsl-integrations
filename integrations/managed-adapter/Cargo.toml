@@ -1,0 +1,15 @@
+[package]
+name = "kapsl-managed-adapter"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The kapsl-managed-v1 side of Kapsl's managed backend adapters: command loop, lifecycle, requests and cancellation"
+publish = false
+
+[dependencies]
+kapsl-engine-api = "=0.3.0"
+kapsl-managed-abi = "=0.1.1"
+serde_json = "1"
+tokio = { version = "1.32", features = ["rt-multi-thread", "sync", "time"] }

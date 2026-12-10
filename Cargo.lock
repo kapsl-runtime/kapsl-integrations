@@ -995,6 +995,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kapsl-managed-adapter"
+version = "0.1.0"
+dependencies = [
+ "kapsl-engine-api",
+ "kapsl-managed-abi",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
