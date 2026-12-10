@@ -13,22 +13,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kapsl_kv_abi::{KvMemoryDomain, KvProvisioningGrant};
-use kapsl_managed_adapter::child::ServerProcess;
-use kapsl_managed_adapter::kapsl_engine_api::{
-    EngineMetrics, EngineModelInfo, MemoryDomain, MemoryReport,
-};
+use kapsl_managed_adapter::child::{reserve_loopback_port, ServerProcess};
+use kapsl_managed_adapter::kapsl_engine_api::{EngineMetrics, EngineModelInfo, MemoryReport};
 use kapsl_managed_adapter::kapsl_managed_abi::{
     Admission, BatchingMode, BatchingPolicy, Capabilities, Descriptor, ErrorCode, Failure,
     Initialize, InstanceIdentity, Method, Output, Request, MANAGED_BACKEND_PROTOCOL_VERSION,
 };
+use kapsl_managed_adapter::kv::KvConnection;
+use kapsl_managed_adapter::model::{model_fingerprint, model_root};
 use kapsl_managed_adapter::openai::OpenAiServer;
+use kapsl_managed_adapter::placement::{check_admission, cuda_devices, cuda_visibility};
 use kapsl_managed_adapter::{failure, Backend, Cancellation, StreamSink};
 
 use crate::environment::{find_certified_python, CertifiedPython};
-use crate::launch::{
-    cuda_visibility, kv_transfer_config, model_fingerprint, reserve_loopback_port, KvConnection,
-    Launch, MemoryArgument, VMM_CONFORMANCE_ENV,
-};
+use crate::launch::{kv_transfer_config, Launch, MemoryArgument, VMM_CONFORMANCE_ENV};
 use crate::memory::{self, logged_cuda_graph_bytes};
 use crate::planner::{
     align_elastic_plan, run_planner, GrantCandidate, GrantRequest, PlanTemplate, PlannerInvocation,
@@ -366,14 +364,15 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
                 config.backend, config.profile
             )));
         }
-        let device_ids = cuda_devices(&config)?;
+        let device_ids = cuda_devices(&config, "vLLM")?;
         let parsed = VllmSettings::from_options(&config.options, |name| std::env::var(name).ok())
             .map_err(invalid)?;
         for warning in &parsed.warnings {
             eprintln!("vLLM adapter: {warning}");
         }
         let settings = parsed.settings;
-        let kv = KvConnection::from_initialize(config.kv_connection.as_ref()).map_err(invalid)?;
+        let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "vLLM")
+            .map_err(invalid)?;
         if matches!(
             settings.kv_cache_policy,
             KvCachePolicy::Auto {
@@ -429,7 +428,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
         let model_path = PathBuf::from(model_path);
         let planned = self.planned(&config, &model_path)?;
         check_admission(&planned, &admission.limits)?;
-        let model_root = memory::model_root(&model_path).to_path_buf();
+        let model_root = model_root(&model_path).to_path_buf();
         if !model_root.join("config.json").is_file() {
             return Err(failure(
                 ErrorCode::InvalidArgument,
@@ -639,57 +638,6 @@ impl<G: KvGrants> VllmBackend<G> {
         }));
         Ok(())
     }
-}
-
-/// The assigned devices, which must all be CUDA devices.
-fn cuda_devices(config: &Initialize) -> Result<Vec<usize>, Failure> {
-    if config.devices.is_empty() {
-        return Err(failure(
-            ErrorCode::InvalidArgument,
-            "vLLM needs at least one CUDA device",
-        ));
-    }
-    let mut ids = Vec::with_capacity(config.devices.len());
-    for device in &config.devices {
-        if device.kind != "cuda" {
-            return Err(failure(
-                ErrorCode::InvalidArgument,
-                format!("vLLM runs on CUDA devices only, not {}", device.kind),
-            ));
-        }
-        let id = device.device_id as usize;
-        if ids.contains(&id) {
-            return Err(failure(
-                ErrorCode::InvalidArgument,
-                format!("CUDA device {id} is assigned twice"),
-            ));
-        }
-        ids.push(id);
-    }
-    Ok(ids)
-}
-
-/// Refuses a load whose plan needs more on any memory domain than the
-/// engine admitted there.
-fn check_admission(planned: &MemoryReport, limits: &MemoryReport) -> Result<(), Failure> {
-    let domains: Vec<&MemoryDomain> = planned
-        .allocations
-        .iter()
-        .map(|allocation| &allocation.domain)
-        .collect();
-    for domain in domains {
-        let needed = planned.bytes_for_domain(domain);
-        let admitted = limits.bytes_for_domain(domain);
-        if needed > admitted {
-            return Err(failure(
-                ErrorCode::ResourceExhausted,
-                format!(
-                    "the model needs {needed} bytes on {domain:?} and the grant admits {admitted}"
-                ),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// A KV grant below the package's target concurrency used to show only in a

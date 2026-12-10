@@ -1052,9 +1052,13 @@ dependencies = [
  "futures",
  "hyper",
  "kapsl-engine-api",
+ "kapsl-kv-abi",
  "kapsl-managed-abi",
  "libc",
+ "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
 ]
 

@@ -1,3 +1,6 @@
 # Unified diffs preserve upstream context, including blank context lines.
 # runtime/test_host.py checks added C++ with git apply --whitespace=error-all.
 integrations/ort/runtime/patches/*.patch whitespace=-blank-at-eol
+
+# Run directly as a pack's bin/python, so a CRLF checkout breaks its shebang.
+integrations/*/adapter/tests/conformance/stub_python.py text eol=lf

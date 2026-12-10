@@ -421,9 +421,53 @@ pub(crate) fn parse_stat(stat: &str) -> Option<(u8, i32, i32)> {
     Some((state, parent, group))
 }
 
+/// A free loopback port for the server.
+pub fn reserve_loopback_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|error| format!("reserve a loopback port for the server: {error}"))?;
+    listener
+        .local_addr()
+        .map(|address| address.port())
+        .map_err(|error| format!("resolve the server's loopback port: {error}"))
+}
+
+/// `PATH` for a server started with `python`: the directory holding it
+/// first, so the environment's own tools win. `None` when `python` is a bare
+/// name.
+pub fn path_with_python_first(python: &Path) -> Result<Option<std::ffi::OsString>, String> {
+    let Some(bin_dir) = python.parent().filter(|path| !path.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let mut paths = vec![bin_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths)
+        .map(Some)
+        .map_err(|error| format!("build the server's PATH: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loopback_port_is_reserved() {
+        assert_ne!(reserve_loopback_port().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_python_directory_goes_first_on_path() {
+        let python = PathBuf::from("pack").join("bin").join("python");
+        let path = path_with_python_first(&python)
+            .unwrap()
+            .expect("PATH is set");
+        assert_eq!(
+            std::env::split_paths(&path).next().unwrap(),
+            PathBuf::from("pack").join("bin")
+        );
+        assert_eq!(path_with_python_first(Path::new("python3")).unwrap(), None);
+    }
 
     #[test]
     fn proc_stat_fields_follow_the_last_parenthesis() {

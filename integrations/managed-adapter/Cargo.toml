@@ -5,15 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The kapsl-managed-v1 side of Kapsl's managed backend adapters: command loop, lifecycle, requests and cancellation"
+description = "The kapsl-managed-v1 side of Kapsl's managed backend adapters: command loop, lifecycle, requests, cancellation, and what Python-server adapters share"
 publish = false
 
 [dependencies]
 futures = "0.3"
 hyper = { version = "0.14", features = ["client", "http1", "stream", "tcp"] }
 kapsl-engine-api = "=0.3.0"
+kapsl-kv-abi = "0.6.2"
 kapsl-managed-abi = "=0.1.1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1.32", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -21,3 +24,4 @@ libc = "0.2"
 
 [dev-dependencies]
 hyper = { version = "0.14", features = ["server"] }
+tempfile = "3"

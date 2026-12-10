@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use kapsl_managed_adapter::kapsl_engine_api::{
-    MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource,
+    MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource, MemoryDomain,
 };
 use kapsl_managed_adapter::kapsl_managed_abi::DeviceAssignment;
 
