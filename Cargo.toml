@@ -7,6 +7,7 @@ members = [
     "integrations/llama-cpp",
     "integrations/managed-adapter",
     "integrations/ort",
+    "integrations/sglang/adapter",
     "integrations/vllm/adapter",
 ]
 resolver = "2"

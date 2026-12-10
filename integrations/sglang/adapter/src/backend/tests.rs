@@ -1,0 +1,307 @@
+use std::collections::BTreeMap;
+
+use kapsl_managed_adapter::kapsl_engine_api::{
+    MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource, MemoryDomain,
+};
+use kapsl_managed_adapter::kapsl_managed_abi::DeviceAssignment;
+
+use super::*;
+
+const GIB: usize = 1024 * 1024 * 1024;
+
+fn owner() -> InstanceIdentity {
+    InstanceIdentity {
+        instance_id: "instance-1".to_string(),
+        model_id: 7,
+        replica_id: 0,
+    }
+}
+
+fn manifest() -> serde_json::Value {
+    serde_json::json!({"project_name": "chat"})
+}
+
+fn initialize(options: serde_json::Value) -> Initialize {
+    Initialize {
+        backend: BACKEND.to_string(),
+        profile: PACK_PROFILE.to_string(),
+        pack_version: PACK_VERSION.to_string(),
+        devices: vec![DeviceAssignment {
+            kind: "cuda".to_string(),
+            device_id: 0,
+        }],
+        manifest: manifest(),
+        options: options
+            .as_object()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+        kv_connection: Some(serde_json::json!({
+            "kapsl_control_endpoint": "unix:///tmp/kapsl-kv.sock",
+            "kapsl_participant_id": "kapsl-chat-7-0",
+            "lease_ttl_ms": 30_000,
+            "target_concurrency": 2,
+        })),
+    }
+}
+
+fn new_backend(python: PathBuf, runtime_dir: &Path) -> SglangBackend {
+    let find: Arc<FindPython> = Arc::new(move || Ok(python.clone()));
+    SglangBackend::new(find, runtime_dir.to_path_buf())
+}
+
+/// A model directory with Qwen2.5-0.5B's attention shape.
+fn model_dir() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("config.json"),
+        serde_json::json!({
+            "num_hidden_layers": 24,
+            "num_attention_heads": 14,
+            "num_key_value_heads": 2,
+            "hidden_size": 896,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("model.safetensors"), vec![0_u8; 64]).unwrap();
+    directory
+}
+
+fn admission(bytes: usize) -> Admission {
+    Admission {
+        grant_id: "grant-1".to_string(),
+        request_ids: Vec::new(),
+        limits: MemoryReport {
+            allocations: vec![MemoryAllocation {
+                allocation_id: "limit".to_string(),
+                domain: MemoryDomain::Cuda { device_id: 0 },
+                class: MemoryAllocationClass::ModelSession,
+                source: MemoryAllocationSource::BackendManaged,
+                bytes,
+            }],
+        },
+    }
+}
+
+#[test]
+fn the_descriptor_is_a_valid_managed_descriptor() {
+    let runtime = tempfile::tempdir().unwrap();
+    let backend = new_backend(PathBuf::from("python"), runtime.path());
+    let descriptor = backend.descriptor();
+    descriptor.validate().unwrap();
+    assert_eq!(descriptor.backend, "sglang");
+    assert_eq!(descriptor.profile, "cu130");
+    assert!(descriptor.capabilities.openai_wire);
+}
+
+#[tokio::test]
+async fn initialize_refuses_what_sglang_cannot_serve() {
+    let runtime = tempfile::tempdir().unwrap();
+    let refused = |config: Initialize, code: ErrorCode| {
+        let backend = new_backend(PathBuf::from("python"), runtime.path());
+        async move {
+            let failure = backend.initialize(owner(), config).await.unwrap_err();
+            assert_eq!(failure.code, code, "{failure:?}");
+            failure.message
+        }
+    };
+    let mut wrong_profile = initialize(serde_json::json!({}));
+    wrong_profile.profile = "cuda".to_string();
+    assert!(refused(wrong_profile, ErrorCode::InvalidArgument)
+        .await
+        .contains("sglang/cu130"));
+
+    let mut two_devices = initialize(serde_json::json!({}));
+    two_devices.devices.push(DeviceAssignment {
+        kind: "cuda".to_string(),
+        device_id: 1,
+    });
+    assert!(refused(two_devices, ErrorCode::InvalidArgument)
+        .await
+        .contains("one CUDA device; 2 were assigned"));
+
+    assert!(refused(
+        initialize(serde_json::json!({"max_tokens": 1})),
+        ErrorCode::InvalidArgument
+    )
+    .await
+    .contains("not an SGLang setting"));
+
+    assert!(refused(
+        initialize(serde_json::json!({"live_resize": true})),
+        ErrorCode::Unsupported
+    )
+    .await
+    .contains("KV provisioning grant"));
+
+    let mut no_kv = initialize(serde_json::json!({}));
+    no_kv.kv_connection = None;
+    assert!(refused(no_kv, ErrorCode::InvalidArgument)
+        .await
+        .contains("needs the KV connection"));
+
+    let mut no_concurrency = initialize(serde_json::json!({}));
+    no_concurrency.kv_connection = Some(serde_json::json!({
+        "kapsl_control_endpoint": "unix:///tmp/kapsl-kv.sock",
+        "kapsl_participant_id": "kapsl-chat-7-0",
+        "lease_ttl_ms": 30_000,
+    }));
+    assert!(refused(no_concurrency, ErrorCode::InvalidArgument)
+        .await
+        .contains("max_total_tokens"));
+
+    let mut unnamed = initialize(serde_json::json!({}));
+    unnamed.manifest = serde_json::json!({});
+    assert!(refused(unnamed, ErrorCode::InvalidArgument)
+        .await
+        .contains("project_name"));
+}
+
+#[tokio::test]
+async fn an_initialized_backend_plans_its_pool_and_names_its_batch_size() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let backend = new_backend(PathBuf::from("python"), runtime.path());
+    assert_eq!(
+        backend
+            .planned_memory(model.path().display().to_string())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotReady
+    );
+    backend
+        .initialize(owner(), initialize(serde_json::json!({})))
+        .await
+        .unwrap();
+    let report = backend
+        .planned_memory(model.path().display().to_string())
+        .await
+        .unwrap();
+    // Two requests of 4096 tokens at 24 layers x 2 buffers x 2 heads x 64 x 2 bytes.
+    let pool = memory::kv_pool_claim_bytes(2 * 4096, 24 * 2 * 2 * 64 * 2).unwrap() as usize;
+    assert_eq!(
+        report.allocations[2].allocation_id,
+        "managed-sglang:7:0:kv-pool:0"
+    );
+    assert_eq!(report.allocations[2].bytes, pool);
+    assert_eq!(backend.batching_policy().max_requests, 2);
+    assert_eq!(backend.batching_policy().mode, BatchingMode::Delegated);
+
+    let missing = backend
+        .planned_memory(model.path().join("no-model").display().to_string())
+        .await
+        .unwrap_err();
+    assert!(missing.message.contains("does not exist"), "{missing:?}");
+}
+
+#[tokio::test]
+async fn a_load_needing_more_than_admitted_is_refused() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let backend = new_backend(PathBuf::from("python"), runtime.path());
+    backend
+        .initialize(owner(), initialize(serde_json::json!({})))
+        .await
+        .unwrap();
+    let failure = backend
+        .load(model.path().display().to_string(), admission(1024))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::ResourceExhausted, "{failure:?}");
+}
+
+#[tokio::test]
+async fn an_sglang_that_cannot_start_leaves_nothing_loaded() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let backend = new_backend(runtime.path().join("no-such-python"), runtime.path());
+    backend
+        .initialize(owner(), initialize(serde_json::json!({})))
+        .await
+        .unwrap();
+    let failure = backend
+        .load(model.path().display().to_string(), admission(64 * GIB))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::BackendError, "{failure:?}");
+    assert!(failure.message.contains("start SGLang"), "{failure:?}");
+    assert_eq!(
+        backend.actual_memory().await.unwrap(),
+        MemoryReport::default()
+    );
+}
+
+/// A stand-in for the pack's Python that records its arguments and its KV
+/// participant configuration, then exits.
+#[cfg(unix)]
+fn stub_python(directory: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = directory.join("python");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"$KAPSL_KV_PARTICIPANT_CONFIG\" > '{}'\necho 'stub SGLang stops' >&2\nexit 3\n",
+            directory.join("sglang-args").display(),
+            directory.join("participant.json").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_load_starts_the_launcher_with_the_pool_and_an_opaque_participant() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let python = stub_python(runtime.path());
+    let backend = new_backend(python, runtime.path());
+    backend
+        .initialize(
+            owner(),
+            initialize(serde_json::json!({"max_total_tokens": 6000, "context_length": 2048})),
+        )
+        .await
+        .unwrap();
+    let failure = backend
+        .load(model.path().display().to_string(), admission(64 * GIB))
+        .await
+        .unwrap_err();
+    assert!(failure.message.contains("SGLang"), "{failure:?}");
+
+    let arguments = std::fs::read_to_string(runtime.path().join("sglang-args")).unwrap();
+    let arguments: Vec<&str> = arguments.lines().collect();
+    assert_eq!(arguments[..2], ["-m", "kapsl_sglang_adapter.launch"]);
+    for pair in [
+        ["--max-total-tokens", "6000"],
+        ["--context-length", "2048"],
+        ["--served-model-name", "chat"],
+    ] {
+        assert!(
+            arguments.windows(2).any(|window| window == pair),
+            "{pair:?}"
+        );
+    }
+    let participant: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(runtime.path().join("participant.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(participant["kapsl_kv_mode"], "opaque");
+    assert_eq!(participant["kapsl_participant_id"], "kapsl-chat-7-0");
+    assert_eq!(
+        participant["kapsl_model_fingerprint"],
+        model_fingerprint(&manifest(), model.path()).unwrap()
+    );
+    assert!(std::fs::read_to_string(runtime.path().join("sglang.log"))
+        .unwrap()
+        .contains("stub SGLang stops"));
+    assert_eq!(
+        backend.actual_memory().await.unwrap(),
+        MemoryReport::default()
+    );
+}

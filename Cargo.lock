@@ -1063,6 +1063,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kapsl-sglang-managed"
+version = "0.1.0"
+dependencies = [
+ "kapsl-kv-abi",
+ "kapsl-managed-adapter",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "kapsl-vllm-adapter"
 version = "0.1.0"
 dependencies = [

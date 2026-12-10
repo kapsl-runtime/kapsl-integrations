@@ -35,8 +35,9 @@ use crate::settings::{KvCachePolicy, VllmSettings};
 
 /// The pack id.
 pub const BACKEND: &str = "vllm";
-/// The only profile the pack serves.
-pub const PACK_PROFILE: &str = "cuda";
+/// The only profile the pack serves: CUDA 13.0 with FlashAttention, named as
+/// the engine's backend index names the vLLM pack.
+pub const PACK_PROFILE: &str = "cu130-flash-attn";
 /// The pack version; the packager writes the same value.
 pub const PACK_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HEALTH_PATH: &str = "/health";

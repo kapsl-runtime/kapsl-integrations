@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""A stand-in for the vLLM pack's Python, for the conformance run.
+"""A stand-in for a managed pack's Python (vLLM or SGLang), for the
+conformance run.
 
-The adapter runs its Python three ways, and this script answers each:
+The adapters run their Python these ways, and this script answers each:
 
   python -c <probe>                       prints the certified environment
-  python -m kapsl_vllm_connector.plan ... not supported: the case uses
+                                          of the pack whose module the probe
+                                          imports
+  python -m kapsl_vllm_connector.plan ... not supported: the vLLM case uses
                                           kv_cache.mode legacy_fraction
   python -m vllm.entrypoints.openai.api_server --port N ...
-                                          serves /health, /v1/completions
+  python -m kapsl_sglang_adapter.launch --port N ...
+                                          serve /health, /v1/completions
                                           and /v1/chat/completions on
-                                          127.0.0.1:N
+                                          127.0.0.1:N; the SGLang launcher
+                                          first checks its KV participant
+                                          configuration, as the real one does
 
 Completions echo the prompt. A streamed completion sends one event per
 token, `max_tokens` of them, STUB_CHUNK_DELAY seconds apart, so a stream
@@ -17,15 +23,16 @@ can be cancelled after its first chunk.
 """
 
 import json
+import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STUB_CHUNK_DELAY = 0.02
 
-# What a certified environment reports. Must match the constants in
-# integrations/vllm/adapter/src/environment.rs, or initialize fails.
-PROBE_REPORT = {
+# What certified environments report. Must match the constants in each
+# adapter's src/environment.rs, or initialize fails.
+VLLM_PROBE_REPORT = {
     "python": "3.12.3",
     "torch": "2.13.0+cu130",
     "torchvision": "0.28.0+cu130",
@@ -48,12 +55,27 @@ PROBE_REPORT = {
     "live_resize_drains_tail": False,
 }
 
+SGLANG_PROBE_REPORT = {
+    "sglang": "0.5.23",
+    "adapter_distribution": "0.3.0",
+    "adapter": "0.3.0",
+    "pinned_sglang": ["0.5.23"],
+    "kv_abi_major": 1,
+    "kv_abi_minor": 5,
+    "participant_config_env": "KAPSL_KV_PARTICIPANT_CONFIG",
+    "shared_pool_profile_id": "sglang-v1-striped-cuda-vmm/mha-nhd-token",
+    "shared_pool_abi_major": 1,
+    "shared_pool_abi_minor": 6,
+}
+SERVER_MODULES = ("vllm.entrypoints.openai.api_server", "kapsl_sglang_adapter.launch")
+EXIT_CONFIG = 78
+
 
 class Handler(BaseHTTPRequestHandler):
     served_model_name = "model"
 
     def log_message(self, format, *args):  # noqa: A002 - BaseHTTPRequestHandler's name
-        sys.stderr.write("stub vLLM: " + (format % args) + "\n")
+        sys.stderr.write("stub server: " + (format % args) + "\n")
 
     def do_GET(self):
         if self.path == "/health":
@@ -123,15 +145,46 @@ def option(arguments, name):
     return arguments[index + 1]
 
 
+def probe_report(code):
+    if "kapsl_sglang_adapter" in code:
+        return SGLANG_PROBE_REPORT
+    if "kapsl_vllm_connector" in code:
+        return VLLM_PROBE_REPORT
+    return None
+
+
+def participant_problem(environ):
+    """Why the SGLang launcher would refuse its KV participant configuration."""
+    raw = environ.get(SGLANG_PROBE_REPORT["participant_config_env"])
+    if not raw:
+        return "no KV participant configuration"
+    try:
+        config = json.loads(raw)
+    except ValueError:
+        return "the KV participant configuration is not JSON"
+    if config.get("kapsl_kv_mode") != "opaque" or not config.get("kapsl_participant_id"):
+        return f"unexpected KV participant configuration {config!r}"
+    return None
+
+
 def main(arguments):
     if arguments[:1] == ["-c"]:
-        print(json.dumps(PROBE_REPORT, sort_keys=True))
+        report = probe_report(arguments[1] if len(arguments) > 1 else "")
+        if report is None:
+            print("stub python: the probe imports no known pack module", file=sys.stderr)
+            return 1
+        print(json.dumps(report, sort_keys=True))
         return 0
-    if arguments[:2] == ["-m", "vllm.entrypoints.openai.api_server"]:
+    if arguments[:1] == ["-m"] and arguments[1:2] and arguments[1] in SERVER_MODULES:
+        if arguments[1] == "kapsl_sglang_adapter.launch":
+            problem = participant_problem(os.environ)
+            if problem:
+                print(f"kapsl-sglang-serve: refusing to start SGLang ungoverned: {problem}", file=sys.stderr)
+                return EXIT_CONFIG
         Handler.served_model_name = option(arguments, "--served-model-name")
         server = ThreadingHTTPServer(("127.0.0.1", int(option(arguments, "--port"))), Handler)
         server.daemon_threads = True
-        print("stub vLLM serving", flush=True)
+        print("stub server serving", flush=True)
         server.serve_forever()
         return 0
     print(f"stub python: unsupported arguments {arguments[:2]}", file=sys.stderr)

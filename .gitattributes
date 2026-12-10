@@ -3,4 +3,4 @@
 integrations/ort/runtime/patches/*.patch whitespace=-blank-at-eol
 
 # Run directly as a pack's bin/python, so a CRLF checkout breaks its shebang.
-integrations/*/adapter/tests/conformance/stub_python.py text eol=lf
+integrations/managed-adapter/tests/conformance/stub_python.py text eol=lf
