@@ -30,6 +30,10 @@ pub struct Case {
     /// The model package's manifest, as the engine passes it.
     #[serde(default = "empty_object")]
     pub model_manifest: Value,
+    /// The KV connection a managed pack gets at initialize, for packs that
+    /// share the engine's KV memory. Native packs ignore it.
+    #[serde(default)]
+    pub kv_connection: Option<Value>,
     /// A request the model serves.
     pub request: InferenceRequest,
     /// A request that streams at least two chunks, slowly enough to cancel

@@ -358,6 +358,7 @@ pub struct ManagedPack {
     manifest: PackManifest,
     devices: Vec<DeviceAssignment>,
     model_manifest: Value,
+    kv_connection: Option<Value>,
     starts: AtomicU64,
 }
 
@@ -396,6 +397,7 @@ pub fn open(
             })
             .collect(),
         model_manifest: case.model_manifest.clone(),
+        kv_connection: case.kv_connection.clone(),
         starts: AtomicU64::new(0),
     };
     let outcome = pack.spawn().and_then(|client| {
@@ -428,7 +430,7 @@ impl Pack for ManagedPack {
                 devices: self.devices.clone(),
                 manifest: self.model_manifest.clone(),
                 options: settings.clone().into_iter().collect::<BTreeMap<_, _>>(),
-                kv_connection: None,
+                kv_connection: self.kv_connection.clone(),
             },
         })?;
         Ok(Box::new(ManagedInstance { client, grants: 0 }))
