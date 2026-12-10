@@ -36,6 +36,12 @@ pub fn planned_memory(
     if device_ids.is_empty() {
         return Err("a vLLM launch needs at least one CUDA device".to_string());
     }
+    if !model_path.exists() {
+        return Err(format!(
+            "model path {} does not exist",
+            model_path.display()
+        ));
+    }
     let model_root = model_root(model_path);
     let weight_bytes = safetensors_bytes(model_root)?;
     let cuda_graph_bytes = cuda_graphs.then(|| cuda_graph_bytes(model_root));

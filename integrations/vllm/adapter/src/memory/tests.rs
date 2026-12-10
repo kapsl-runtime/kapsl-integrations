@@ -60,6 +60,18 @@ fn a_directory_without_weights_is_refused() {
 }
 
 #[test]
+fn a_missing_model_path_is_named_in_the_error() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("model.safetensors"), [0_u8; 4]).unwrap();
+    let missing = directory.path().join("no-model");
+    let error = planned_memory(&missing, &[0], &owner(7), false, 0).unwrap_err();
+    assert!(
+        error.contains("no-model") && error.contains("does not exist"),
+        "{error}"
+    );
+}
+
+#[test]
 fn tensor_parallel_ranks_split_the_weights_and_round_up() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("a.safetensors"), vec![0_u8; 100]).unwrap();
