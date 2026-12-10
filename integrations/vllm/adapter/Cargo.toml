@@ -1,0 +1,13 @@
+[package]
+name = "kapsl-vllm-adapter"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kapsl's managed vLLM adapter: runs vLLM behind the kapsl-managed-v1 protocol"
+publish = false
+
+[dependencies]
+kapsl-managed-adapter = { path = "../../managed-adapter" }
+serde_json = "1"

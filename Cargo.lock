@@ -1059,6 +1059,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kapsl-vllm-adapter"
+version = "0.1.0"
+dependencies = [
+ "kapsl-managed-adapter",
+ "serde_json",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
