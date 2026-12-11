@@ -30,6 +30,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 mod model;
+mod pack_settings;
 mod preprocess;
 mod profile;
 mod request_profile;
@@ -48,6 +49,7 @@ mod allocator;
 mod provider_runtime;
 
 use model::{OrtBackend, OrtTuning, SessionPoolStats};
+use pack_settings::decode_init_options;
 use preprocess::InputPreprocessor;
 use profile::COMPILED_PROFILE;
 use task::TaskProcessor;
@@ -248,8 +250,6 @@ struct InitOptions {
     pack_version: String,
     pack_root: PathBuf,
     entrypoint: PathBuf,
-    #[serde(default)]
-    onnx_tuning: Option<OrtTuning>,
 }
 
 #[derive(Serialize)]
@@ -382,19 +382,32 @@ unsafe extern "C" fn initialize(
         let pack_profile = unsafe { required_utf8(config.profile, "profile") }?;
         let manifest: Manifest = unsafe { decode_json(config.manifest_json, "model manifest") }?;
         let task = TaskProcessor::from_manifest(&manifest)?;
-        let options: InitOptions =
-            unsafe { decode_json(config.options_json, "native ORT options") }?;
+        let fields = unsafe { decode_json(config.options_json, "native ORT options") }?;
+        let (options, settings) = decode_init_options(fields)?;
         let host = unsafe { host_services(config.host) }?;
+        let (provider, accelerator_profile) = match &options {
+            Some(options) => {
+                validate_options(options)?;
+                (
+                    options.provider.as_str(),
+                    options.accelerator_profile.as_str(),
+                )
+            }
+            None => (
+                COMPILED_PROFILE.provider(),
+                COMPILED_PROFILE.accelerator_profile(),
+            ),
+        };
         COMPILED_PROFILE.validate_contract(
             &pack_profile,
-            &options.provider,
-            &options.accelerator_profile,
+            provider,
+            accelerator_profile,
             config.require_governed_device_memory,
             host.has_governed_device_callbacks(),
             host.has_scoped_governed_device_callbacks(),
         )?;
-        validate_options(&options)?;
-        validate_tuning(options.onnx_tuning.as_ref())?;
+        settings.validate_provider_preference(COMPILED_PROFILE.provider())?;
+        validate_tuning(settings.onnx_tuning.as_ref())?;
         let logger = host.logger;
         let preprocessor = InputPreprocessor::from_manifest(&manifest)?;
         if task.is_generation() && !preprocessor.is_identity() {
@@ -405,12 +418,10 @@ unsafe extern "C" fn initialize(
         logger.emit(
             KAPSL_LOG_INFO,
             &format!(
-                "initializing ORT {} {} {} adapter with {} input from {}",
-                options.pack_version,
+                "initializing ORT {} {} adapter with {} input",
                 COMPILED_PROFILE.label(),
                 task.label(),
                 preprocessor.label(),
-                options.pack_root.display()
             ),
         );
         let backend = if task.is_generation() {
@@ -430,10 +441,10 @@ unsafe extern "C" fn initialize(
             }
         } else {
             #[cfg(feature = "profile-cpu")]
-            let mut backend = OrtBackend::new_cpu(options.onnx_tuning.unwrap_or_default())?;
+            let mut backend = OrtBackend::new_cpu(settings.onnx_tuning.unwrap_or_default())?;
             #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
             let mut backend = OrtBackend::new_accelerator(
-                options.onnx_tuning.unwrap_or_default(),
+                settings.onnx_tuning.unwrap_or_default(),
                 config.device_id,
                 config.model_id,
                 config.replica_id,
@@ -569,64 +580,74 @@ unsafe extern "C" fn infer(
             let tensor = unsafe { backend.infer(request) }?;
             return unsafe { write_result(result_out, tensor) };
         }
-        let backend = state.stateless_backend()?;
-        let mut timing = backend.request_profile.start("adapter.infer", 0);
-        let (request_id, tensors) = unsafe { request_tensors(request) }?;
-        timing.request_id(request_id);
-        timing.mark("request_conversion");
-        let registration = backend.register_requests(&[request_id])?;
-        if unsafe { request_is_cancelled(request, request_id) } || registration.is_cancelled()? {
-            return Err(cancelled_error(
-                "native ORT request was cancelled before execution",
-            ));
+        unsafe {
+            infer_stateless(state, request, |_, tensor, _| {
+                write_result(result_out, tensor)
+            })
         }
-        timing.mark("cancellation_registration");
-        let started = Instant::now();
-        let result = (|| {
-            let prepared = state.preprocessor.prepare(&tensors)?;
-            if unsafe { request_is_cancelled(request, request_id) }
-                || registration.is_cancelled()?
-            {
-                return Err(cancelled_error(
-                    "native ORT request was cancelled during preprocessing",
-                ));
-            }
-            let image = prepared
-                .as_ref()
-                .and_then(|prepared| prepared.image_placement());
-            let effective_tensors = prepared
-                .as_ref()
-                .map_or_else(|| tensors.clone(), |prepared| prepared.views(&tensors));
-            timing.mark("preprocessing");
-            let output = backend.infer(&effective_tensors, &registration);
-            timing.mark("backend_infer");
-            let output = output.and_then(|output| {
-                state
-                    .task
-                    .postprocess(output, &effective_tensors, image.as_ref())
-            });
-            timing.mark("postprocessing");
-            output
-        })();
-        let elapsed = started.elapsed().as_secs_f64();
-        let loaded_bytes = state.stateless_resident_memory_usage()?;
-        let pool = backend.session_pool_stats();
-        state
-            .metrics
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record(elapsed, 1, result.is_ok(), loaded_bytes, pool);
-        timing.mark("metrics");
-        let tensor = result?;
-        if unsafe { request_is_cancelled(request, request_id) } || registration.is_cancelled()? {
-            return Err(cancelled_error(
-                "native ORT request was cancelled during execution",
-            ));
-        }
-        let result = unsafe { write_result(result_out, tensor) };
-        timing.mark("result_conversion");
-        result
     })
+}
+
+unsafe fn infer_stateless(
+    state: &PackState,
+    request: *const KapslInferenceRequestV1,
+    deliver: impl FnOnce(u64, OwnedTensor, &model::RequestRegistration<'_>) -> FfiResult<()>,
+) -> FfiResult<()> {
+    let backend = state.stateless_backend()?;
+    let mut timing = backend.request_profile.start("adapter.infer", 0);
+    let (request_id, tensors) = unsafe { request_tensors(request) }?;
+    timing.request_id(request_id);
+    timing.mark("request_conversion");
+    let registration = backend.register_requests(&[request_id])?;
+    if unsafe { request_is_cancelled(request, request_id) } || registration.is_cancelled()? {
+        return Err(cancelled_error(
+            "native ORT request was cancelled before execution",
+        ));
+    }
+    timing.mark("cancellation_registration");
+    let started = Instant::now();
+    let result = (|| {
+        let prepared = state.preprocessor.prepare(&tensors)?;
+        if unsafe { request_is_cancelled(request, request_id) } || registration.is_cancelled()? {
+            return Err(cancelled_error(
+                "native ORT request was cancelled during preprocessing",
+            ));
+        }
+        let image = prepared
+            .as_ref()
+            .and_then(|prepared| prepared.image_placement());
+        let effective_tensors = prepared
+            .as_ref()
+            .map_or_else(|| tensors.clone(), |prepared| prepared.views(&tensors));
+        timing.mark("preprocessing");
+        let output = backend.infer(&effective_tensors, &registration);
+        timing.mark("backend_infer");
+        let output = output.and_then(|output| {
+            state
+                .task
+                .postprocess(output, &effective_tensors, image.as_ref())
+        });
+        timing.mark("postprocessing");
+        output
+    })();
+    let elapsed = started.elapsed().as_secs_f64();
+    let loaded_bytes = state.stateless_resident_memory_usage()?;
+    let pool = backend.session_pool_stats();
+    state
+        .metrics
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .record(elapsed, 1, result.is_ok(), loaded_bytes, pool);
+    timing.mark("metrics");
+    let tensor = result?;
+    if unsafe { request_is_cancelled(request, request_id) } || registration.is_cancelled()? {
+        return Err(cancelled_error(
+            "native ORT request was cancelled during execution",
+        ));
+    }
+    let result = deliver(request_id, tensor, &registration);
+    timing.mark("result_conversion");
+    result
 }
 
 unsafe extern "C" fn infer_stream(
@@ -636,73 +657,48 @@ unsafe extern "C" fn infer_stream(
     on_chunk: Option<KapslBackendStreamChunkFn>,
     error_out: *mut KapslOwnedBuffer,
 ) -> i32 {
-    unsafe { clear_buffer(error_out) };
-    let Some(on_chunk) = on_chunk else {
-        return with_ffi_error(error_out, || {
-            Err(invalid_argument(
-                "native ORT streaming requires a chunk callback",
-            ))
-        });
-    };
+    with_ffi_error(error_out, || {
+        let on_chunk = on_chunk
+            .ok_or_else(|| invalid_argument("native ORT streaming requires a chunk callback"))?;
+        let state = unsafe { state(handle) }?;
+        if let PackBackend::Generation(backend) = &state.backend {
+            return unsafe { backend.infer_stream(request, user_data, on_chunk) };
+        }
+        // The registered request and the chunk's storage outlive the synchronous callback.
+        unsafe {
+            infer_stateless(state, request, |request_id, tensor, registration| {
+                let owner = result_owner(tensor)?;
+                let result = KapslInferenceResultV1 {
+                    struct_size: std::mem::size_of::<KapslInferenceResultV1>() as u32,
+                    output_count: 1,
+                    outputs: &owner.output,
+                    metadata_json: KapslSlice::empty(),
+                    owner_context: std::ptr::null_mut(),
+                };
+                let status = on_chunk(user_data, request_id, &result);
+                if status != KAPSL_STATUS_OK {
+                    return Err(callback_error(status));
+                }
+                if registration.is_cancelled()? || request_is_cancelled(request, request_id) {
+                    return Err(cancelled_error(
+                        "native ORT request was cancelled during streaming",
+                    ));
+                }
+                Ok(())
+            })
+        }
+    })
+}
 
-    if unsafe { state(handle) }
-        .is_ok_and(|state| matches!(&state.backend, PackBackend::Generation(_)))
-    {
-        return with_ffi_error(error_out, || {
-            let state = unsafe { state(handle) }?;
-            let PackBackend::Generation(backend) = &state.backend else {
-                return Err(backend_error(
-                    "native ORT generation dispatch changed during streaming",
-                ));
-            };
-            unsafe { backend.infer_stream(request, user_data, on_chunk) }
-        });
-    }
-
-    let mut result = KapslInferenceResultV1::empty();
-    // SAFETY: the stream call retains the request and result slots through the
-    // synchronous inference operation.
-    let status = unsafe { infer(handle, request, &mut result, error_out) };
-    if status != KAPSL_STATUS_OK {
-        return status;
-    }
-
-    // The stateless profiles produce one borrowed chunk. The generation
-    // profile will drive the same callback repeatedly from its decode loop.
-    let request_id = if request.is_null() {
-        0
-    } else {
-        // SAFETY: successful inference already validated the full request.
-        unsafe { (*request).request_id }
-    };
-    let callback_status = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: result storage remains adapter-owned until release below.
-        unsafe { on_chunk(user_data, request_id, &result) }
-    }))
-    .unwrap_or(KAPSL_STATUS_PANIC);
-    // SAFETY: infer returned this result from the same adapter table and it is
-    // released exactly once after the borrowed callback returns.
-    unsafe { release_result(handle, &mut result) };
-    if callback_status == KAPSL_STATUS_OK {
-        return KAPSL_STATUS_OK;
-    }
-
-    let status = match callback_status {
-        KAPSL_STATUS_CANCELLED => KAPSL_STATUS_CANCELLED,
-        KAPSL_STATUS_INVALID_ARGUMENT => KAPSL_STATUS_INVALID_ARGUMENT,
-        KAPSL_STATUS_PANIC => KAPSL_STATUS_PANIC,
+fn callback_error(status: i32) -> FfiError {
+    let mapped = match status {
+        KAPSL_STATUS_CANCELLED | KAPSL_STATUS_INVALID_ARGUMENT | KAPSL_STATUS_PANIC => status,
         _ => KAPSL_STATUS_BACKEND_ERROR,
     };
-    if !error_out.is_null() {
-        // SAFETY: the host supplied a writable error slot for this call.
-        unsafe {
-            *error_out = into_owned_buffer(
-                format!("native ORT stream consumer returned status {callback_status}")
-                    .into_bytes(),
-            )
-        };
-    }
-    status
+    (
+        mapped,
+        format!("native ORT stream consumer returned status {status}"),
+    )
 }
 
 unsafe extern "C" fn infer_batch(
@@ -755,12 +751,9 @@ unsafe extern "C" fn infer_batch(
         }
 
         let state = unsafe { state(handle) }?;
-        if matches!(&state.backend, PackBackend::Generation(_)) {
-            return Err((
-                KAPSL_STATUS_UNSUPPORTED,
-                "ONNX generation owns continuous token batching; request-level infer_batch is unsupported"
-                    .to_string(),
-            ));
+        if let PackBackend::Generation(backend) = &state.backend {
+            let outputs = unsafe { backend.infer_batch(&request_pointers, &request_ids) }?;
+            return unsafe { write_batch_result(result_out, outputs) };
         }
         let backend = state.stateless_backend()?;
         let registration = backend.register_requests(&request_ids)?;
@@ -899,13 +892,16 @@ unsafe extern "C" fn model_info(
     unsafe { clear_buffer(report_out) };
     with_ffi_error(error_out, || {
         let state = unsafe { state(handle) }?;
-        let mut info = match &state.backend {
-            PackBackend::Stateless(backend) => backend.model_info()?,
-            PackBackend::Generation(backend) => backend.model_info()?,
+        let info = match &state.backend {
+            PackBackend::Stateless(backend) => {
+                let mut info = backend.model_info()?;
+                if !info.output_names.is_empty() {
+                    state.task.adjust_model_info(&mut info);
+                }
+                info
+            }
+            PackBackend::Generation(backend) => backend.model_info(),
         };
-        if !state.task.is_generation() {
-            state.task.adjust_model_info(&mut info);
-        }
         write_json(report_out, &info)
     })
 }
@@ -949,14 +945,10 @@ unsafe extern "C" fn batching_policy(
 unsafe extern "C" fn health_check(handle: *mut c_void, error_out: *mut KapslOwnedBuffer) -> i32 {
     with_ffi_error(error_out, || {
         let state = unsafe { state(handle) }?;
-        let loaded = match &state.backend {
-            PackBackend::Stateless(backend) => backend.is_loaded()?,
-            PackBackend::Generation(backend) => backend.is_loaded()?,
-        };
-        if loaded {
-            Ok(())
-        } else {
-            Err(backend_error("ORT model is not loaded"))
+        // An initialized instance is healthy while it is waiting for a model.
+        match &state.backend {
+            PackBackend::Stateless(backend) => backend.is_loaded().map(|_| ()),
+            PackBackend::Generation(backend) => backend.is_loaded().map(|_| ()),
         }
     })
 }
@@ -1083,9 +1075,18 @@ fn validate_tuning(tuning: Option<&OrtTuning>) -> FfiResult<()> {
         || tuning.bucket_dim_granularity == Some(0)
         || tuning.bucket_max_dims == Some(0)
         || tuning.peak_concurrency_hint == Some(0)
+        || tuning.intra_op_threads == Some(0)
     {
         return Err(invalid_argument(
             "native ORT tuning values must be positive when supplied",
+        ));
+    }
+    if tuning
+        .intra_op_threads
+        .is_some_and(|count| count > i32::MAX as usize)
+    {
+        return Err(invalid_argument(
+            "native ORT intra_op_threads exceeds the ORT thread count limit",
         ));
     }
     if tuning

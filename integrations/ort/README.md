@@ -126,9 +126,9 @@ The engine host calls the adapter's `cancel(request_id)` hook when its request
 token fires. The adapter keeps each request registered from preprocessing
 through postprocessing and attaches a private, non-preallocated ORT
 `RunOptions` handle during graph execution. Cancellation before attachment is
-remembered; cancellation during a run invokes ORT termination immediately;
-unknown or already-completed IDs are treated idempotently to make completion
-races harmless. Cancelling one request in a coalesced ABI batch cancels the
+remembered, and cancellation during a run invokes ORT termination immediately.
+Cancelling a completed request succeeds. An unknown request ID returns
+`KAPSL_STATUS_INVALID_ARGUMENT`. Cancelling one request in a coalesced ABI batch cancels the
 whole all-or-nothing batch result.
 
 ## TensorRT generation shape profiles
@@ -230,6 +230,11 @@ the C boundary until the engine host consumes each borrowed delta callback.
 Generation packages require `tokenizer.json` beside the ONNX model or at the
 package root; normal `generation_config.json`, `config.json`, and manifest LLM
 metadata remain owned by the published LLM implementation.
+
+The [CPU generation case](tests/fixtures/generation/case.json) exercises the packaged
+native adapter with the [conformance kit](../../contract/conformance/README.md).
+It uses a small ONNX graph that repeats the prompt token, so the kit can check the
+exact output and cancel a longer stream after its first chunk.
 
 Input preprocessing is optional. With no `metadata.preprocess`, the first ABI
 tensor is sent directly to ORT. `kind: vision` accepts a uint8 packet containing
