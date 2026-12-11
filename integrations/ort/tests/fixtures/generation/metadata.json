@@ -1,0 +1,11 @@
+{
+  "metadata": {
+    "llm": {
+      "disable_kv_cache": true,
+      "max_sequence_length": 32,
+      "scheduler": {
+        "max_num_seqs": 4
+      }
+    }
+  }
+}

@@ -16,10 +16,10 @@ import tempfile
 import urllib.error
 import urllib.request
 import zlib
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterator, Mapping, Protocol, Sequence
-
+from typing import BinaryIO, Protocol
 
 TENSORRT_VERSION = "10.9.0.34"
 WHEEL_NAME = "tensorrt_cu12_libs-10.9.0.34-py2.py3-none-manylinux_2_28_x86_64.whl"
@@ -92,7 +92,7 @@ class RangeSource(Protocol):
     size: int
 
     @contextlib.contextmanager
-    def open_range(self, start: int, end: int) -> Iterator[BinaryIO]: ...
+    def open_range(self, start: int, end: int) -> Generator[BinaryIO, None, None]: ...
 
 
 @dataclass(frozen=True)
@@ -129,7 +129,7 @@ class HttpRangeSource:
         self.size = observed
 
     @contextlib.contextmanager
-    def open_range(self, start: int, end: int) -> Iterator[BinaryIO]:
+    def open_range(self, start: int, end: int) -> Generator[BinaryIO, None, None]:
         if start < 0 or end < start or end >= self.size:
             raise TensorRtFetchError(f"invalid TensorRT byte range {start}-{end}")
         request = urllib.request.Request(
@@ -168,7 +168,7 @@ class MemoryRangeSource:
         self.size = len(payload)
 
     @contextlib.contextmanager
-    def open_range(self, start: int, end: int) -> Iterator[BinaryIO]:
+    def open_range(self, start: int, end: int) -> Generator[BinaryIO, None, None]:
         if start < 0 or end < start or end >= self.size:
             raise TensorRtFetchError(f"invalid fixture byte range {start}-{end}")
         with io.BytesIO(self.payload[start : end + 1]) as stream:

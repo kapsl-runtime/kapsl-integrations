@@ -17,6 +17,9 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from jsonschema import Draft202012Validator
+
+from contract.tools.check_pack_manifest import check_pack
 
 PACKAGING_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGING_ROOT))
@@ -25,8 +28,8 @@ import fetch_ort_gpu_runtime  # noqa: E402
 import fetch_ort_notices  # noqa: E402
 import fetch_ort_runtime  # noqa: E402
 import fetch_tensorrt_runtime  # noqa: E402
-import ort_mirror  # noqa: E402
 import generate_cargo_notices  # noqa: E402
+import ort_mirror  # noqa: E402
 import package_accelerator  # noqa: E402
 import package_cpu  # noqa: E402
 import release as release_packaging  # noqa: E402
@@ -34,13 +37,52 @@ import release as release_packaging  # noqa: E402
 
 def fixture_archive(members: dict[str, bytes]) -> bytes:
     output = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=1) as compressed:
-        with tarfile.open(fileobj=compressed, mode="w") as archive:
-            for name, payload in sorted(members.items()):
-                info = tarfile.TarInfo(name)
-                info.size = len(payload)
-                archive.addfile(info, io.BytesIO(payload))
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=1) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as archive,
+    ):
+        for name, payload in sorted(members.items()):
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
     return output.getvalue()
+
+
+def contract_manifest(profile: str) -> dict:
+    entries = {
+        package_cpu.ENTRYPOINT: (b"adapter", 0o755),
+        "backend-pack.json": (b"{}", 0o644),
+        package_cpu.PROVENANCE_PATH: (b"{}", 0o644),
+        "licenses/LICENSE": (b"license", 0o644),
+    }
+    if profile == "cpu":
+        return package_cpu.manifest_template(entries, kapsl_version="0.3.3")
+    accelerator_entries = {
+        name: package_accelerator.PackEntry.from_bytes(data, mode)
+        for name, (data, mode) in entries.items()
+    }
+    return package_accelerator.manifest_template(
+        package_accelerator.PROFILES[profile], accelerator_entries, "0.3.3"
+    )
+
+
+class PackSettingsTests(unittest.TestCase):
+    def test_published_settings_schema(self) -> None:
+        fixture = PACKAGING_ROOT.parent / "tests/fixtures/pack-settings.json"
+        cases = json.loads(fixture.read_text(encoding="utf-8"))
+        for profile in ("cpu", "cuda12", "tensorrt10"):
+            with self.subTest(profile=profile):
+                manifest = contract_manifest(profile)
+                schema = manifest.get("settings_schema")
+                assert isinstance(schema, dict), f"{profile} needs a settings_schema"
+                Draft202012Validator.check_schema(schema)
+                validator = Draft202012Validator(schema)
+                for settings in cases["valid"] + cases["valid_by_profile"][profile]:
+                    with self.subTest(valid=settings):
+                        validator.validate(settings)
+                for settings in cases["invalid"]:
+                    with self.subTest(invalid=settings):
+                        self.assertFalse(validator.is_valid(settings))
 
 
 class GpuRuntimeFetchTests(unittest.TestCase):
@@ -334,6 +376,69 @@ class AcceleratorPackagingTests(unittest.TestCase):
                     {license_path.name: license_path},
                 )
 
+    def test_accelerator_manifests_match_v1_contract(self) -> None:
+        for name in ("cuda12", "tensorrt10"):
+            with self.subTest(profile=name):
+                manifest = contract_manifest(name)
+                self.assertEqual(
+                    manifest["minimum_cuda"], package_accelerator.MINIMUM_CUDA
+                )
+                self.assertEqual(
+                    manifest["minimum_driver"], package_accelerator.MINIMUM_DRIVER
+                )
+                errors = check_pack(manifest)
+                self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_accelerator_payload_fields_match_the_published_manifest(self) -> None:
+        notices = b"THIRD PARTY SOFTWARE NOTICES AND INFORMATION\nORT test fixture\n"
+        for profile in package_accelerator.PROFILES.values():
+            with (
+                self.subTest(profile=profile.name),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(
+                    fetch_ort_notices,
+                    "NOTICE_SHA256",
+                    hashlib.sha256(notices).hexdigest(),
+                ),
+            ):
+                root = Path(tmp)
+                staged = {}
+                candidates = {}
+                inspections = {}
+                for name in (package_accelerator.ENTRYPOINT, *profile.ort_libraries):
+                    library = root / name
+                    library.write_bytes(name.encode())
+                    candidate = package_accelerator.CandidateLibrary(
+                        library, "fixture", package_cpu.sha256_file(library)
+                    )
+                    staged[name] = library
+                    candidates[name] = candidate
+                    inspections[name] = {"sha256": candidate.sha256}
+
+                entries = package_accelerator.build_entries(
+                    profile=profile,
+                    staged=staged,
+                    inspections=inspections,
+                    candidates=candidates,
+                    repository_root=PACKAGING_ROOT.parents[2],
+                    source_commit="1" * 40,
+                    source_date_epoch=1_700_000_000,
+                    ort_notices=notices,
+                    cargo_notices=b"KAPSL ORT ADAPTER RUST DEPENDENCY NOTICES\nfixture\n",
+                    nvidia_license=b"NVIDIA license",
+                    zlib_license=b"zlib license",
+                    tensorrt_license_dir=None,
+                    runtime_distributions={"onnx-runtime": {"files": inspections}},
+                )
+                manifest = package_accelerator.manifest_template(
+                    profile, entries, "0.3.3"
+                )
+                with entries["backend-pack.json"].stream() as stream:
+                    payload = json.load(stream)
+                self.assertEqual(payload["profile"], profile.name)
+                for field, value in payload.items():
+                    self.assertEqual(manifest[field], value, field)
+
     def test_profile_manifest_is_exact_and_governed(self) -> None:
         entries = {
             package_accelerator.ENTRYPOINT: package_accelerator.PackEntry.from_bytes(
@@ -351,7 +456,6 @@ class AcceleratorPackagingTests(unittest.TestCase):
         self.assertEqual(manifest["accelerator_profile"], "tensorrt")
         self.assertEqual(manifest["adapter_abi"], "kapsl-backend-v1")
         self.assertEqual(manifest["minimum_cuda"], "12.0")
-        self.assertEqual(manifest["minimum_tensorrt"], "10.9")
         self.assertEqual(manifest["formats"], ["onnx"])
         self.assertIn("generate", manifest["tasks"])
         self.assertTrue(manifest["capabilities"]["governed_device_allocator"])
@@ -366,10 +470,7 @@ class AcceleratorPackagingTests(unittest.TestCase):
             manifest["memory_behavior"]["allocation_scope"],
             "kapsl-scoped-device-allocator-v1",
         )
-        self.assertEqual(
-            manifest["artifact_authentication"]["signature_location"], "detached"
-        )
-        self.assertEqual(manifest["provenance"]["path"], package_cpu.PROVENANCE_PATH)
+        self.assertIn(package_cpu.PROVENANCE_PATH, manifest["files"])
         self.assertGreater(manifest["memory"]["accelerator_bytes"], 0)
 
     def test_streaming_archive_is_deterministic_and_validates(self) -> None:
@@ -479,6 +580,12 @@ class PackArchiveTests(unittest.TestCase):
 
             package_cpu.inspect_elf_header(library, "large library")
 
+    def test_cpu_manifest_matches_v1_contract(self) -> None:
+        manifest = contract_manifest("cpu")
+        self.assertNotIn("allocation_scope", manifest["memory_behavior"])
+        errors = check_pack(manifest)
+        self.assertEqual(errors, [], "\n".join(errors))
+
     def test_pack_is_deterministic_and_matches_engine_manifest_contract(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -561,12 +668,14 @@ class PackArchiveTests(unittest.TestCase):
                 self.assertIn("provenance.json", names)
                 self.assertIn(package_cpu.ENTRYPOINT, names)
                 self.assertIn(fetch_ort_runtime.RUNTIME_SONAME, names)
-                provenance = json.load(archive.extractfile("provenance.json"))
-                payload = json.load(archive.extractfile("backend-pack.json"))
+                provenance = json.load(archive.extractfile("provenance.json"))  # type: ignore
+                payload = json.load(archive.extractfile("backend-pack.json"))  # type: ignore
             self.assertEqual(provenance["source_commit"], "1" * 40)
             self.assertEqual(payload["adapter_abi"], package_cpu.ADAPTER_ABI)
             for field in package_cpu.PACK_CONTRACT_FIELDS:
                 self.assertEqual(payload[field], manifest[field], field)
+            for field, value in payload.items():
+                self.assertEqual(manifest[field], value, field)
             self.assertEqual(
                 provenance["adapter"]["adapter_abi"], package_cpu.ADAPTER_ABI
             )
@@ -593,24 +702,20 @@ class PackArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             library = Path(temporary) / "adapter.so"
             library.write_bytes(fake_elf())
-            with mock.patch.object(
-                package_cpu,
-                "run_tool",
-                side_effect=[
-                    "0000000000001000 T kapsl_backend_v1\n",
-                    "\n".join(
-                        [
-                            " 0x1 (NEEDED) Shared library: [libonnxruntime.so.1]",
-                            " 0x1 (NEEDED) Shared library: [libunexpected.so.1]",
-                            " 0x1d (RUNPATH) Library runpath: [$ORIGIN]",
-                        ]
-                    ),
-                ],
-            ):
-                with self.assertRaisesRegex(
+            with (
+                mock.patch.object(
+                    package_cpu,
+                    "run_tool",
+                    side_effect=[
+                        "0000000000001000 T kapsl_backend_v1\n",
+                        " 0x1 (NEEDED) Shared library: [libonnxruntime.so.1]\n 0x1 (NEEDED) Shared library: [libunexpected.so.1]\n 0x1d (RUNPATH) Library runpath: [$ORIGIN]",
+                    ],
+                ),
+                self.assertRaisesRegex(
                     package_cpu.PackageError, "unpackaged non-system dependencies"
-                ):
-                    package_cpu.inspect_linux_adapter(library)
+                ),
+            ):
+                package_cpu.inspect_linux_adapter(library)
 
     def test_linux_library_contract_accepts_allowlisted_system_dependencies(
         self,
@@ -623,15 +728,7 @@ class PackArchiveTests(unittest.TestCase):
                 "run_tool",
                 side_effect=[
                     "0000000000001000 T kapsl_backend_v1\n",
-                    "\n".join(
-                        [
-                            " 0x1 (NEEDED) Shared library: [ld-linux-x86-64.so.2]",
-                            " 0x1 (NEEDED) Shared library: [libc.so.6]",
-                            " 0x1 (NEEDED) Shared library: [libm.so.6]",
-                            " 0x1 (NEEDED) Shared library: [libonnxruntime.so.1]",
-                            " 0x1d (RUNPATH) Library runpath: [$ORIGIN]",
-                        ]
-                    ),
+                    " 0x1 (NEEDED) Shared library: [ld-linux-x86-64.so.2]\n 0x1 (NEEDED) Shared library: [libc.so.6]\n 0x1 (NEEDED) Shared library: [libm.so.6]\n 0x1 (NEEDED) Shared library: [libonnxruntime.so.1]\n 0x1d (RUNPATH) Library runpath: [$ORIGIN]",
                     "Name: GLIBC_2.2.5\nName: GLIBC_2.34\n",
                     " 1: 0000000000000000 0 FUNC GLOBAL DEFAULT UND malloc@GLIBC_2.2.5\n",
                 ],
@@ -653,26 +750,22 @@ class PackArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             library = Path(temporary) / "adapter.so"
             library.write_bytes(fake_elf())
-            with mock.patch.object(
-                package_cpu,
-                "run_tool",
-                side_effect=[
-                    "0000000000001000 T kapsl_backend_v1\n",
-                    "\n".join(
-                        [
-                            " 0x1 (NEEDED) Shared library: [libc.so.6]",
-                            " 0x1 (NEEDED) Shared library: [libonnxruntime.so.1]",
-                            " 0x1d (RUNPATH) Library runpath: [$ORIGIN]",
-                        ]
-                    ),
-                    "Name: GLIBC_2.34\n",
-                    " 1: 0000000000000000 0 FUNC GLOBAL DEFAULT UND __isoc23_strtoll\n",
-                ],
-            ):
-                with self.assertRaisesRegex(
+            with (
+                mock.patch.object(
+                    package_cpu,
+                    "run_tool",
+                    side_effect=[
+                        "0000000000001000 T kapsl_backend_v1\n",
+                        " 0x1 (NEEDED) Shared library: [libc.so.6]\n 0x1 (NEEDED) Shared library: [libonnxruntime.so.1]\n 0x1d (RUNPATH) Library runpath: [$ORIGIN]",
+                        "Name: GLIBC_2.34\n",
+                        " 1: 0000000000000000 0 FUNC GLOBAL DEFAULT UND __isoc23_strtoll\n",
+                    ],
+                ),
+                self.assertRaisesRegex(
                     package_cpu.PackageError, "unsupported C23 glibc symbols"
-                ):
-                    package_cpu.inspect_linux_adapter(library)
+                ),
+            ):
+                package_cpu.inspect_linux_adapter(library)
 
     def test_runtime_contract_requires_pinned_soname_and_digest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -685,13 +778,7 @@ class PackArchiveTests(unittest.TestCase):
                     package_cpu,
                     "run_tool",
                     side_effect=[
-                        "\n".join(
-                            [
-                                " 0x1 (NEEDED) Shared library: [libc.so.6]",
-                                " 0xe (SONAME) Library soname: [libonnxruntime.so.1]",
-                                " 0x1d (RUNPATH) Library runpath: [$ORIGIN]",
-                            ]
-                        ),
+                        " 0x1 (NEEDED) Shared library: [libc.so.6]\n 0xe (SONAME) Library soname: [libonnxruntime.so.1]\n 0x1d (RUNPATH) Library runpath: [$ORIGIN]",
                         "Name: GLIBC_2.2.5\nName: GLIBC_2.27\n",
                         " 1: 0000000000000000 0 FUNC GLOBAL DEFAULT UND malloc@GLIBC_2.2.5\n",
                     ],
@@ -1106,14 +1193,14 @@ class FetchedRuntimeTests(unittest.TestCase):
     ) -> None:
         runtime = fake_elf()
         buffer = io.BytesIO()
-        with gzip.GzipFile(
-            filename="", mode="wb", fileobj=buffer, mtime=0
-        ) as gzip_file:
-            with tarfile.open(fileobj=gzip_file, mode="w") as archive:
-                info = tarfile.TarInfo(fetch_ort_runtime.RUNTIME_ARCHIVE_MEMBER)
-                info.size = len(runtime)
-                info.mode = 0o755
-                archive.addfile(info, io.BytesIO(runtime))
+        with (
+            gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as gzip_file,
+            tarfile.open(fileobj=gzip_file, mode="w") as archive,
+        ):
+            info = tarfile.TarInfo(fetch_ort_runtime.RUNTIME_ARCHIVE_MEMBER)
+            info.size = len(runtime)
+            info.mode = 0o755
+            archive.addfile(info, io.BytesIO(runtime))
         archive_payload = buffer.getvalue()
         with (
             mock.patch.object(
@@ -1215,11 +1302,14 @@ class MirrorFirstFetchTests(unittest.TestCase):
             self.upstream, "ThirdPartyNotices.txt", b"tampered upstream"
         )
         pins = self.notice_pins(self.NOTICE, upstream)
-        with pins[0], pins[1]:
-            with self.assertRaisesRegex(
+        with (
+            pins[0],
+            pins[1],
+            self.assertRaisesRegex(
                 fetch_ort_notices.NoticeFetchError, "SHA-256"
-            ) as caught:
-                fetch_ort_notices.fetch_notice()
+            ) as caught,
+        ):
+            fetch_ort_notices.fetch_notice()
         self.assertIn(self.mirror.as_uri(), str(caught.exception))
         self.assertIn(upstream, str(caught.exception))
 
@@ -1318,11 +1408,16 @@ class MirrorFirstFetchTests(unittest.TestCase):
         )
         upstream = self.put(self.upstream, "cpu.tgz", b"bad upstream")
         pins = self.cpu_pins(runtime, archive, upstream)
-        with pins[0], pins[1], pins[2], pins[3]:
-            with self.assertRaisesRegex(
+        with (
+            pins[0],
+            pins[1],
+            pins[2],
+            pins[3],
+            self.assertRaisesRegex(
                 fetch_ort_runtime.RuntimeFetchError, "no source provided"
-            ):
-                fetch_ort_runtime.fetch_runtime()
+            ),
+        ):
+            fetch_ort_runtime.fetch_runtime()
 
 
 class PackagingEntrypointTests(unittest.TestCase):

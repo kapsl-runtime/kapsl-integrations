@@ -15,17 +15,19 @@ import shutil
 import sys
 import tarfile
 import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
-from governed_runtime import runtime_names, verify as verify_governed_runtime
 from fetch_ort_notices import (
     NOTICE_SHA256,
     ORT_RUNTIME_VERSION,
     NoticeFetchError,
     validate_notice,
 )
+from governed_runtime import runtime_names
+from governed_runtime import verify as verify_governed_runtime
 from package_cpu import (
     ADAPTER_ABI,
     ADAPTER_VERSION,
@@ -57,10 +59,8 @@ from package_cpu import (
     validate_source_contract,
 )
 
-
 MINIMUM_CUDA = "12.0"
 MINIMUM_DRIVER = "560.28.03"
-MINIMUM_TENSORRT = "10.9"
 RUNPATH = "$ORIGIN"
 DRIVER_LIBRARY = re.compile(r"(?:libcuda\.so(?:\..*)?|libnvidia-[^/]+\.so(?:\..*)?)")
 
@@ -95,12 +95,9 @@ def accelerator_requirements(profile: AcceleratorProfile) -> dict[str, Any]:
         "execution_providers": providers,
         "implicit_cpu_fallback": False,
         "kind": profile.accelerator,
-        "minimum_cuda": MINIMUM_CUDA,
-        "minimum_driver": MINIMUM_DRIVER,
     }
     if profile.name == "tensorrt10":
         requirements["execution_providers"] = ["tensorrt", "cuda"]
-        requirements["minimum_tensorrt"] = MINIMUM_TENSORRT
     return requirements
 
 
@@ -606,8 +603,6 @@ def manifest_template(
         "licenses": licenses,
         "priority": 200,
     }
-    if profile.name == "tensorrt10":
-        template["minimum_tensorrt"] = MINIMUM_TENSORRT
     return template
 
 
@@ -631,40 +626,42 @@ def write_streaming_archive(
     os.close(descriptor)
     temporary_path = Path(temporary)
     try:
-        with temporary_path.open("wb") as output:
-            with gzip.GzipFile(
+        with (
+            temporary_path.open("wb") as output,
+            gzip.GzipFile(
                 filename="",
                 mode="wb",
                 compresslevel=9,
                 fileobj=output,
                 mtime=source_date_epoch,
-            ) as compressed:
-                with tarfile.open(
-                    fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
-                ) as archive:
-                    for directory in directories:
-                        info = tarfile.TarInfo(directory)
-                        info.type = tarfile.DIRTYPE
-                        info.mode = 0o755
-                        info.uid = 0
-                        info.gid = 0
-                        info.uname = "root"
-                        info.gname = "root"
-                        info.mtime = source_date_epoch
-                        archive.addfile(info)
-                    for name, entry in sorted(entries.items()):
-                        info = tarfile.TarInfo(name)
-                        info.size = entry.size
-                        info.mode = entry.mode
-                        info.uid = 0
-                        info.gid = 0
-                        info.uname = "root"
-                        info.gname = "root"
-                        info.mtime = source_date_epoch
-                        with entry.stream() as stream:
-                            archive.addfile(info, stream)
-                        if consume_paths and entry.path is not None:
-                            entry.path.unlink()
+            ) as compressed,
+            tarfile.open(
+                fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
+            ) as archive,
+        ):
+            for directory in directories:
+                info = tarfile.TarInfo(directory)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = source_date_epoch
+                archive.addfile(info)
+            for name, entry in sorted(entries.items()):
+                info = tarfile.TarInfo(name)
+                info.size = entry.size
+                info.mode = entry.mode
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = source_date_epoch
+                with entry.stream() as stream:
+                    archive.addfile(info, stream)
+                if consume_paths and entry.path is not None:
+                    entry.path.unlink()
         os.replace(temporary_path, path)
     finally:
         if temporary_path.exists():
