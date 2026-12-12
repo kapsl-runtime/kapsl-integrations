@@ -1,0 +1,1064 @@
+{
+  "about": "Frames of kapsl-managed-v1 exactly as kapsl-managed-abi writes them. The Rust test tests/wire.rs proves each one round-trips through the ABI crate; the Python test python/tests/test_wire.py proves kapsl_managed_adapter reads the commands and writes the responses the same way.",
+  "owner": {
+    "instance_id": "wire-1",
+    "model_id": 7,
+    "replica_id": 2
+  },
+  "commands": [
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 1,
+      "body": {
+        "method": "describe"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 2,
+      "body": {
+        "method": "initialize",
+        "config": {
+          "backend": "fake-python",
+          "profile": "cpu",
+          "pack_version": "0.1.0",
+          "devices": [
+            {
+              "kind": "cuda",
+              "device_id": 0
+            },
+            {
+              "kind": "cuda",
+              "device_id": 1
+            }
+          ],
+          "manifest": {
+            "project_name": "chat"
+          },
+          "options": {
+            "chunk_delay_ms": 20,
+            "nested": {
+              "a": [
+                1,
+                2.5,
+                null,
+                true
+              ]
+            }
+          },
+          "kv_connection": {
+            "kapsl_control_endpoint": "unix:///tmp/kv.sock",
+            "lease_ttl_ms": 30000
+          }
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 3,
+      "body": {
+        "method": "initialize",
+        "config": {
+          "backend": "fake-python",
+          "profile": "cpu",
+          "pack_version": "0.1.0",
+          "devices": [
+            {
+              "kind": "cpu",
+              "device_id": 0
+            }
+          ],
+          "manifest": {
+            "project_name": "chat"
+          },
+          "options": {},
+          "kv_connection": null
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 4,
+      "body": {
+        "method": "planned_memory",
+        "model_path": "/models/a"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 5,
+      "body": {
+        "method": "load",
+        "model_path": "/models/a",
+        "admission": {
+          "grant_id": "g-1",
+          "request_ids": [],
+          "limits": {
+            "allocations": [
+              {
+                "allocation_id": "w",
+                "domain": {
+                  "kind": "cuda",
+                  "device_id": 0
+                },
+                "class": "persistent-weights",
+                "source": "backend-managed",
+                "bytes": 1048576
+              },
+              {
+                "allocation_id": "p",
+                "domain": {
+                  "kind": "host-pinned",
+                  "provider": "cuda",
+                  "device_id": 0
+                },
+                "class": "transient-workspace",
+                "source": "runtime-managed",
+                "bytes": 4096
+              },
+              {
+                "allocation_id": "m",
+                "domain": {
+                  "kind": "host-mapped",
+                  "provider": "vmm"
+                },
+                "class": "kv-cache",
+                "source": "backend-managed",
+                "bytes": 1
+              },
+              {
+                "allocation_id": "h",
+                "domain": {
+                  "kind": "host"
+                },
+                "class": "model-session",
+                "source": "backend-managed",
+                "bytes": 0
+              },
+              {
+                "allocation_id": "x",
+                "domain": {
+                  "kind": "provider",
+                  "provider": "trt",
+                  "device_id": 1
+                },
+                "class": "externally-owned",
+                "source": "backend-managed",
+                "bytes": 2
+              },
+              {
+                "allocation_id": "b",
+                "domain": {
+                  "kind": "host"
+                },
+                "class": "block-table",
+                "source": "backend-managed",
+                "bytes": 3
+              },
+              {
+                "allocation_id": "r",
+                "domain": {
+                  "kind": "host"
+                },
+                "class": "request-transient",
+                "source": "backend-managed",
+                "bytes": 5
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 6,
+      "body": {
+        "method": "planned_request_memory",
+        "request": {
+          "request_id": 11,
+          "input": {
+            "kind": "tensors",
+            "request": {
+              "input": {
+                "shape": [
+                  5
+                ],
+                "dtype": "string",
+                "data": null,
+                "data_base64": "aGVsbG8="
+              },
+              "additional_inputs": [
+                {
+                  "name": "mask",
+                  "tensor": {
+                    "shape": [
+                      2,
+                      2
+                    ],
+                    "dtype": "uint8",
+                    "data": null,
+                    "data_base64": "AQIDBA=="
+                  }
+                }
+              ],
+              "session_id": "s-1",
+              "metadata": {
+                "request_id": "r-1",
+                "timeout_ms": 1000,
+                "priority": 3,
+                "force_cpu": false,
+                "model_version": "v1",
+                "auth_token": null,
+                "max_new_tokens": 8,
+                "min_new_tokens": 1,
+                "temperature": 0.5,
+                "top_p": 0.25,
+                "top_k": 40,
+                "repetition_penalty": 1.5,
+                "seed": 18446744073709551615,
+                "stop_token_ids": [
+                  1,
+                  2
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 7,
+      "body": {
+        "method": "infer",
+        "request": {
+          "request_id": 12,
+          "input": {
+            "kind": "tensors",
+            "request": {
+              "input": {
+                "shape": [],
+                "dtype": "float32",
+                "data": null,
+                "data_base64": "AACAPw=="
+              },
+              "additional_inputs": [],
+              "session_id": null,
+              "metadata": null
+            }
+          }
+        },
+        "admission": {
+          "grant_id": "g-2",
+          "request_ids": [
+            12
+          ],
+          "limits": {
+            "allocations": []
+          }
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 8,
+      "body": {
+        "method": "infer_batch",
+        "requests": [
+          {
+            "request_id": 13,
+            "input": {
+              "kind": "tensors",
+              "request": {
+                "input": {
+                  "shape": [
+                    5
+                  ],
+                  "dtype": "string",
+                  "data": null,
+                  "data_base64": "aGVsbG8="
+                },
+                "additional_inputs": [],
+                "session_id": null,
+                "metadata": null
+              }
+            }
+          },
+          {
+            "request_id": 14,
+            "input": {
+              "kind": "tensors",
+              "request": {
+                "input": {
+                  "shape": [
+                    5
+                  ],
+                  "dtype": "string",
+                  "data": null,
+                  "data_base64": "aGVsbG8="
+                },
+                "additional_inputs": [],
+                "session_id": null,
+                "metadata": null
+              }
+            }
+          }
+        ],
+        "admission": {
+          "grant_id": "g-3",
+          "request_ids": [
+            13,
+            14
+          ],
+          "limits": {
+            "allocations": [
+              {
+                "allocation_id": "r",
+                "domain": {
+                  "kind": "host"
+                },
+                "class": "request-transient",
+                "source": "backend-managed",
+                "bytes": 10
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 9,
+      "body": {
+        "method": "infer_stream",
+        "request": {
+          "request_id": 15,
+          "input": {
+            "kind": "openai_wire",
+            "request": {
+              "version": 1,
+              "endpoint": "ChatCompletions",
+              "format": "ServerSentEvents",
+              "body": [
+                123,
+                125
+              ],
+              "session_id": null,
+              "metadata": {
+                "request_id": "c-1",
+                "timeout_ms": null,
+                "priority": null
+              }
+            }
+          }
+        },
+        "admission": {
+          "grant_id": "g-4",
+          "request_ids": [
+            15
+          ],
+          "limits": {
+            "allocations": []
+          }
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 10,
+      "body": {
+        "method": "infer",
+        "request": {
+          "request_id": 16,
+          "input": {
+            "kind": "openai_wire",
+            "request": {
+              "version": 1,
+              "endpoint": "Completions",
+              "format": "Json",
+              "body": [
+                123,
+                125
+              ],
+              "session_id": "s-2",
+              "metadata": null
+            }
+          }
+        },
+        "admission": {
+          "grant_id": "g-5",
+          "request_ids": [
+            16
+          ],
+          "limits": {
+            "allocations": []
+          }
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 11,
+      "body": {
+        "method": "cancel",
+        "request_ids": [
+          13,
+          15
+        ]
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 12,
+      "body": {
+        "method": "actual_memory"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 13,
+      "body": {
+        "method": "metrics"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 14,
+      "body": {
+        "method": "model_info"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 15,
+      "body": {
+        "method": "batching_policy"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 16,
+      "body": {
+        "method": "kv_capabilities"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 17,
+      "body": {
+        "method": "kv_topology"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 18,
+      "body": {
+        "method": "health"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 19,
+      "body": {
+        "method": "unload"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 18446744073709551615,
+      "body": {
+        "method": "shutdown"
+      }
+    }
+  ],
+  "responses": {
+    "descriptor": {
+      "kind": "descriptor",
+      "descriptor": {
+        "schema_version": 1,
+        "protocol_version": 1,
+        "execution_mode": "managed",
+        "backend": "fake-python",
+        "profile": "cpu",
+        "pack_version": "0.1.0",
+        "formats": [
+          "kapsl-fake"
+        ],
+        "model_types": [
+          "fake-echo"
+        ],
+        "tasks": [
+          "generate"
+        ],
+        "capabilities": {
+          "batching": true,
+          "streaming": true,
+          "cancellation": true,
+          "memory_reporting": true,
+          "concurrent_inference": true,
+          "openai_wire": false,
+          "kv_participation": false
+        },
+        "methods": [
+          "describe",
+          "initialize",
+          "planned_memory",
+          "load",
+          "planned_request_memory",
+          "infer",
+          "infer_batch",
+          "infer_stream",
+          "cancel",
+          "actual_memory",
+          "metrics",
+          "model_info",
+          "batching_policy",
+          "health",
+          "unload",
+          "shutdown"
+        ]
+      }
+    },
+    "descriptor_kv": {
+      "kind": "descriptor",
+      "descriptor": {
+        "schema_version": 1,
+        "protocol_version": 1,
+        "execution_mode": "managed",
+        "backend": "wire",
+        "profile": "cu130",
+        "pack_version": "1.2.3",
+        "formats": [
+          "safetensors"
+        ],
+        "model_types": [],
+        "tasks": [
+          "generate",
+          "embed"
+        ],
+        "capabilities": {
+          "batching": false,
+          "streaming": false,
+          "cancellation": false,
+          "memory_reporting": true,
+          "concurrent_inference": false,
+          "openai_wire": true,
+          "kv_participation": true
+        },
+        "methods": [
+          "describe",
+          "initialize",
+          "planned_memory",
+          "load",
+          "planned_request_memory",
+          "infer",
+          "actual_memory",
+          "metrics",
+          "model_info",
+          "batching_policy",
+          "kv_capabilities",
+          "kv_topology",
+          "health",
+          "unload",
+          "shutdown"
+        ]
+      }
+    },
+    "ack": {
+      "kind": "ack"
+    },
+    "memory": {
+      "kind": "memory",
+      "report": {
+        "allocations": [
+          {
+            "allocation_id": "fake-python:7:2:weights",
+            "domain": {
+              "kind": "host"
+            },
+            "class": "persistent-weights",
+            "source": "backend-managed",
+            "bytes": 1048576
+          },
+          {
+            "allocation_id": "kv",
+            "domain": {
+              "kind": "cuda",
+              "device_id": 1
+            },
+            "class": "kv-cache",
+            "source": "runtime-managed",
+            "bytes": 4096
+          }
+        ]
+      }
+    },
+    "memory_empty": {
+      "kind": "memory",
+      "report": {
+        "allocations": []
+      }
+    },
+    "metrics": {
+      "kind": "metrics",
+      "metrics": {
+        "inference_time": 0.5,
+        "memory_usage": 1048576,
+        "gpu_utilization": 0.0,
+        "throughput": 12.25,
+        "batch_size": 2,
+        "queue_depth": 1,
+        "error_rate": 0.125,
+        "collected_at_ms": 1765324800000,
+        "kv_cache_bytes_used": 1,
+        "kv_cache_bytes_capacity": 2,
+        "kv_cache_blocks_total": 3,
+        "kv_cache_blocks_free": 4,
+        "kv_cache_sequences": 5,
+        "kv_cache_evicted_blocks": 6,
+        "kv_cache_evicted_sequences": 7,
+        "kv_cache_packed_layers": 8,
+        "kv_cache_cpu_offloaded_blocks": 9,
+        "prompt_tokens_total": 10,
+        "generated_tokens_total": 11,
+        "decode_steps_total": 12,
+        "decode_tokens_evaluated_total": 13,
+        "kv_partial_reuse_hits_total": 14,
+        "kv_partial_reuse_tokens_saved_total": 15,
+        "engine_health": 1,
+        "onnx_session_pool_total": 16,
+        "onnx_session_pool_idle": 17,
+        "onnx_session_pool_waits_total": 18,
+        "onnx_session_pool_wait_seconds_total": 0.75
+      }
+    },
+    "model_info": {
+      "kind": "model_info",
+      "model_info": {
+        "input_names": [
+          "input"
+        ],
+        "output_names": [
+          "echo"
+        ],
+        "input_shapes": [
+          [
+            -1
+          ]
+        ],
+        "output_shapes": [
+          [
+            -1
+          ]
+        ],
+        "framework": "kapsl-fake",
+        "model_version": "0.1.0",
+        "peak_concurrency": 8
+      }
+    },
+    "model_info_typed": {
+      "kind": "model_info",
+      "model_info": {
+        "input_names": [
+          "ids",
+          "mask"
+        ],
+        "output_names": [
+          "logits"
+        ],
+        "input_shapes": [
+          [
+            -1,
+            128
+          ],
+          [
+            -1,
+            128
+          ]
+        ],
+        "output_shapes": [
+          [
+            -1,
+            2
+          ]
+        ],
+        "input_dtypes": [
+          "int64",
+          "int64"
+        ],
+        "output_dtypes": [
+          "float32"
+        ]
+      }
+    },
+    "batching_policy": {
+      "kind": "batching_policy",
+      "policy": {
+        "mode": "request_coalescing",
+        "max_requests": 8,
+        "queue_delay_ms": null,
+        "max_batched_tokens": null,
+        "supports_priority": false
+      }
+    },
+    "batching_policy_delegated": {
+      "kind": "batching_policy",
+      "policy": {
+        "mode": "delegated",
+        "max_requests": 4,
+        "queue_delay_ms": 2,
+        "max_batched_tokens": 4096,
+        "supports_priority": true
+      }
+    },
+    "kv_capabilities": {
+      "kind": "kv_capabilities",
+      "capabilities": {
+        "abi_version": {
+          "major": 1,
+          "minor": 5
+        },
+        "tier": "kv_connected",
+        "metadata_mode": "opaque",
+        "ownership": "backend",
+        "features": [
+          "capacity_leasing"
+        ],
+        "transports": [
+          {
+            "kind": "backend_opaque"
+          }
+        ]
+      }
+    },
+    "health": {
+      "kind": "health",
+      "healthy": false,
+      "details": "the server exited"
+    },
+    "result": {
+      "kind": "result",
+      "result": {
+        "request_id": 12,
+        "output": {
+          "kind": "tensor",
+          "value": {
+            "shape": [
+              5
+            ],
+            "dtype": "string",
+            "data": null,
+            "data_base64": "aGVsbG8="
+          }
+        }
+      }
+    },
+    "result_openai": {
+      "kind": "result",
+      "result": {
+        "request_id": 16,
+        "output": {
+          "kind": "openai_wire",
+          "value": {
+            "head": {
+              "version": 1,
+              "status": 200,
+              "headers": [
+                {
+                  "name": "ContentType",
+                  "value": [
+                    97,
+                    112,
+                    112
+                  ]
+                },
+                {
+                  "name": "RequestId",
+                  "value": [
+                    120
+                  ]
+                }
+              ]
+            },
+            "body": [
+              123,
+              125
+            ]
+          }
+        }
+      }
+    },
+    "batch_result": {
+      "kind": "batch_result",
+      "results": [
+        {
+          "request_id": 13,
+          "output": {
+            "kind": "tensor",
+            "value": {
+              "shape": [
+                5
+              ],
+              "dtype": "string",
+              "data": null,
+              "data_base64": "aGVsbG8="
+            }
+          }
+        },
+        {
+          "request_id": 14,
+          "output": {
+            "kind": "tensor",
+            "value": {
+              "shape": [
+                1
+              ],
+              "dtype": "int64",
+              "data": null,
+              "data_base64": "KgAAAAAAAAA="
+            }
+          }
+        }
+      ]
+    },
+    "stream_chunk_head": {
+      "kind": "stream_chunk",
+      "request_id": 15,
+      "sequence": 0,
+      "output": {
+        "kind": "openai_head",
+        "value": {
+          "version": 1,
+          "status": 200,
+          "headers": [
+            {
+              "name": "ContentType",
+              "value": [
+                116
+              ]
+            },
+            {
+              "name": "CacheControl",
+              "value": [
+                110
+              ]
+            },
+            {
+              "name": "RetryAfter",
+              "value": [
+                49
+              ]
+            },
+            {
+              "name": "ProcessingMilliseconds",
+              "value": [
+                53
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "stream_chunk_bytes": {
+      "kind": "stream_chunk",
+      "request_id": 15,
+      "sequence": 1,
+      "output": {
+        "kind": "openai_chunk",
+        "value": [
+          100,
+          97,
+          116,
+          97
+        ]
+      }
+    },
+    "stream_chunk_tensor": {
+      "kind": "stream_chunk",
+      "request_id": 12,
+      "sequence": 18446744073709551614,
+      "output": {
+        "kind": "tensor",
+        "value": {
+          "shape": [
+            5
+          ],
+          "dtype": "string",
+          "data": null,
+          "data_base64": "aGVsbG8="
+        }
+      }
+    },
+    "stream_end": {
+      "kind": "stream_end",
+      "request_id": 15,
+      "next_sequence": 2,
+      "error": null
+    },
+    "stream_end_failed": {
+      "kind": "stream_end",
+      "request_id": 15,
+      "next_sequence": 1,
+      "error": {
+        "code": "cancelled",
+        "message": "request cancelled"
+      }
+    },
+    "cancelled": {
+      "kind": "cancelled",
+      "request_ids": [
+        13,
+        15
+      ]
+    },
+    "error_invalid_argument": {
+      "kind": "error",
+      "error": {
+        "code": "invalid_argument",
+        "message": "a invalid_argument failure — café"
+      }
+    },
+    "error_incompatible_protocol": {
+      "kind": "error",
+      "error": {
+        "code": "incompatible_protocol",
+        "message": "a incompatible_protocol failure — café"
+      }
+    },
+    "error_unsupported": {
+      "kind": "error",
+      "error": {
+        "code": "unsupported",
+        "message": "a unsupported failure — café"
+      }
+    },
+    "error_not_ready": {
+      "kind": "error",
+      "error": {
+        "code": "not_ready",
+        "message": "a not_ready failure — café"
+      }
+    },
+    "error_resource_exhausted": {
+      "kind": "error",
+      "error": {
+        "code": "resource_exhausted",
+        "message": "a resource_exhausted failure — café"
+      }
+    },
+    "error_cancelled": {
+      "kind": "error",
+      "error": {
+        "code": "cancelled",
+        "message": "a cancelled failure — café"
+      }
+    },
+    "error_backend_error": {
+      "kind": "error",
+      "error": {
+        "code": "backend_error",
+        "message": "a backend_error failure — café"
+      }
+    }
+  }
+}

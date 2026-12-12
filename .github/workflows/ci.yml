@@ -59,6 +59,9 @@ jobs:
           python -m unittest discover -s contract/tests -v
           # Skipped off Linux.
           python -m unittest discover -s integrations/managed-adapter/tests/conformance -v
+          # The Python base package; its conformance run is skipped on Windows.
+          PYTHONPATH=integrations/managed-adapter/python/src \
+            python -m unittest discover -s integrations/managed-adapter/python/tests -v
 
   ort-cpu:
     name: ORT native adapter (CPU)
