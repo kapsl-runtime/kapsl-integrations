@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vLLM pack settings (metadata.serving.vllm)",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "gpu_memory_utilization": {
+      "description": "Deprecated: legacy fraction sizing. Conflicts with kv_cache.",
+      "deprecated": true,
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 0.9
+    },
+    "kv_cache": {
+      "oneOf": [
+        { "$ref": "#/$defs/kv_auto" },
+        { "$ref": "#/$defs/kv_fixed" },
+        { "$ref": "#/$defs/kv_legacy_fraction" }
+      ]
+    },
+    "max_model_len": { "type": "integer", "minimum": 1 },
+    "enforce_eager": {
+      "description": "Launch with --enforce-eager: no torch.compile and no CUDA graphs.",
+      "type": "boolean"
+    },
+    "startup_timeout_seconds": { "type": "integer", "minimum": 30, "maximum": 1800 },
+    "process_overhead_bytes": {
+      "description": "Per-device memory one vLLM process holds besides weights, KV cache and CUDA graphs. Default 805306368 (768 MiB).",
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "not": { "required": ["gpu_memory_utilization", "kv_cache"] },
+  "$defs": {
+    "kv_auto": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "const": "auto" },
+        "target_concurrency": { "type": "integer", "minimum": 1 },
+        "headroom_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "min_bytes": { "type": "integer", "minimum": 1 },
+        "max_bytes": { "type": "integer", "minimum": 1 },
+        "strict": { "type": "boolean" },
+        "live_resize": { "$ref": "#/$defs/live_resize" }
+      }
+    },
+    "kv_fixed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "bytes"],
+      "properties": {
+        "mode": { "const": "fixed" },
+        "bytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "kv_legacy_fraction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "const": "legacy_fraction" },
+        "gpu_memory_utilization": { "type": "number", "minimum": 0.1, "maximum": 0.9 }
+      }
+    },
+    "live_resize": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maximum_concurrency": { "type": "integer", "minimum": 1 },
+        "grow_utilization_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "shrink_utilization_percent": { "type": "integer", "minimum": 0, "maximum": 99 },
+        "shrink_idle_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+      },
+      "if": { "required": ["enabled"], "properties": { "enabled": { "const": false } } },
+      "then": { "maxProperties": 1 },
+      "else": { "required": ["maximum_concurrency"] }
+    }
+  }
+}

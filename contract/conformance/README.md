@@ -63,7 +63,9 @@ streaming, cancellation) are not run.
 }
 ```
 
-Paths are relative to the case file. `stream_request` is needed when the pack
+Paths are relative to the case file. `kv_connection` (optional) is passed to a
+managed pack at initialize, for packs that share the engine's KV memory and
+need its KV control connection. `stream_request` is needed when the pack
 declares streaming and cancellation; it must stream at least two chunks, slowly
 enough to cancel after the first. `expect_output` is optional.
 [`../fakes/case.json`](../fakes/case.json) is the case the fake packs run with.

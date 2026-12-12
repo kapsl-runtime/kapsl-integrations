@@ -5,7 +5,9 @@ members = [
     "contract/fakes/model",
     "contract/fakes/native",
     "integrations/llama-cpp",
+    "integrations/managed-adapter",
     "integrations/ort",
+    "integrations/vllm/adapter",
 ]
 resolver = "2"
 
