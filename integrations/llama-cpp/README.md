@@ -63,13 +63,17 @@ Only published crates from crates.io are used:
 
 - `kapsl-backend-abi = "=0.2.0"`: the C ABI shared with the engine host;
 - `kapsl-engine-api = "=0.3.0"`;
-- `kapsl-llm = "=0.4.1"` with `gguf`, which provides the GGUF backends for
-  generation and for the pooled tasks;
-- `kapsl-llama-cpp-sys-2 = "=0.1.146-kapsl.2"`, Kapsl's llama.cpp fork
-  bindings, which carry the external KV pool hooks.
+- `kapsl-llm = "=0.5.0"` with `gguf`, which provides the GGUF backends for
+  generation and for the pooled tasks. Default features stay off: they include
+  `gguf-metal`, and the macOS pack is CPU-only;
+- `kapsl-llama-cpp-sys-2 = "=0.1.146-kapsl.3"`, Kapsl's llama.cpp fork
+  bindings, which carry the external KV pool hooks. It must match the version
+  that `kapsl-llm` itself pins.
 
-Cargo resolves one `kapsl-llm` for the whole workspace. This pack and the ORT
-adapter therefore move to a new `kapsl-llm` release together.
+The ORT adapter pins `kapsl-llm = "=0.4.1"` without `gguf`. Cargo keeps the
+two releases side by side because 0.4 and 0.5 are not semver-compatible. Only
+one `kapsl-llama-cpp-sys-2` can be in the graph (it links `llama`), so the ORT
+adapter must not enable `gguf` while the two pins differ.
 
 llama.cpp is compiled from the sources bundled in `kapsl-llama-cpp-sys-2` by
 its build script. Building requires CMake, a C/C++ toolchain, and libclang for
