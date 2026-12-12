@@ -767,9 +767,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-backend-abi"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f85d199a812ee32c69fdee932f57ddd25677bab5ddbf82b12535af2544091338"
+checksum = "c4aa2d8fb6905c6ad62672b36aef35ac536087ae2a0af6a2722802a74eb827c5"
 
 [[package]]
 name = "kapsl-backend-conformance"
@@ -791,6 +791,7 @@ dependencies = [
  "futures",
  "kapsl-backend-abi",
  "kapsl-engine-api",
+ "kapsl-kv-abi",
  "kapsl-llama-cpp-sys-2",
  "kapsl-llm 0.5.0",
  "serde",

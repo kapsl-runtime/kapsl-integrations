@@ -13,7 +13,7 @@ name = "kapsl-conformance"
 path = "src/main.rs"
 
 [dependencies]
-kapsl-backend-abi = "=0.2.0"
+kapsl-backend-abi = "=0.2.1"
 kapsl-engine-api = "=0.3.0"
 kapsl-managed-abi = "=0.1.1"
 libloading = "=0.8.9"

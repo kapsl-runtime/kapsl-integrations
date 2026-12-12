@@ -2,10 +2,7 @@
 //! panic containment, and decoding of borrowed handle, request and path
 //! arguments.
 
-use crate::pack::PackState;
 use kapsl_backend_abi::*;
-use kapsl_engine_api::InferenceRequest;
-use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
@@ -76,49 +73,6 @@ pub(crate) unsafe fn with_ffi_error(
     }
 }
 
-pub(crate) unsafe fn state<'a>(handle: *mut c_void) -> Result<&'a PackState, (i32, String)> {
-    if handle.is_null() {
-        return Err((
-            KAPSL_STATUS_INVALID_ARGUMENT,
-            "null pack handle".to_string(),
-        ));
-    }
-    // SAFETY: handles originate from `initialize` and live until `shutdown`.
-    Ok(unsafe { &*(handle as *mut PackState) })
-}
-
-pub(crate) unsafe fn request_from_wire(
-    request: *const KapslLlamaRequestV1,
-) -> Result<(KapslLlamaRequestV1, InferenceRequest), (i32, String)> {
-    if request.is_null() {
-        return Err((KAPSL_STATUS_INVALID_ARGUMENT, "null request".to_string()));
-    }
-    // SAFETY: checked non-null; the ABI requires a full v1 request.
-    let wire = unsafe { *request };
-    if wire.struct_size < std::mem::size_of::<KapslLlamaRequestV1>() as u32
-        || wire.wire_format != KAPSL_LLAMA_CPP_WIRE_FORMAT_JSON_V1
-    {
-        return Err((
-            KAPSL_STATUS_INCOMPATIBLE_ABI,
-            "unsupported request struct or wire format".to_string(),
-        ));
-    }
-    // SAFETY: request bytes are borrowed for the duration of this call.
-    let bytes = unsafe { wire.request_json.as_bytes() }.ok_or_else(|| {
-        (
-            KAPSL_STATUS_INVALID_ARGUMENT,
-            "request JSON has a null pointer".to_string(),
-        )
-    })?;
-    let parsed = serde_json::from_slice(bytes).map_err(|error| {
-        (
-            KAPSL_STATUS_INVALID_ARGUMENT,
-            format!("decode inference request JSON: {error}"),
-        )
-    })?;
-    Ok((wire, parsed))
-}
-
 pub(crate) unsafe fn path_from_slice(path: KapslSlice) -> Result<PathBuf, (i32, String)> {
     // SAFETY: path is borrowed for the current ABI call.
     let bytes = unsafe { path.as_bytes() }.ok_or_else(|| {
@@ -134,15 +88,6 @@ pub(crate) unsafe fn path_from_slice(path: KapslSlice) -> Result<PathBuf, (i32, 
         )
     })?;
     Ok(Path::new(text).to_path_buf())
-}
-
-pub(crate) fn engine_error(error: kapsl_engine_api::EngineError) -> (i32, String) {
-    let status = if matches!(error, kapsl_engine_api::EngineError::Cancelled { .. }) {
-        KAPSL_STATUS_CANCELLED
-    } else {
-        KAPSL_STATUS_BACKEND_ERROR
-    };
-    (status, error.to_string())
 }
 
 pub(crate) fn json_error(error: serde_json::Error) -> (i32, String) {

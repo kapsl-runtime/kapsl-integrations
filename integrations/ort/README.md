@@ -2,7 +2,7 @@
 
 This crate is the out-of-tree, in-process ONNX Runtime backend pack for Kapsl.
 It exports the backend-neutral `kapsl_backend_v1` C function table from the
-published `kapsl-backend-abi = "=0.2.0"` crate. It does not depend on a sibling
+published `kapsl-backend-abi = "=0.2.1"` crate. It does not depend on a sibling
 SDK checkout, a Cargo path patch, or the legacy `kapsl-backends` ORT module.
 
 ## Implemented phase
