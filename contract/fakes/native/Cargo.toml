@@ -12,7 +12,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-kapsl-backend-abi = "=0.2.0"
+kapsl-backend-abi = "=0.2.1"
 kapsl-engine-api = "=0.3.0"
 kapsl-fake-backend = { path = "../model" }
 serde = { version = "1", features = ["derive"] }

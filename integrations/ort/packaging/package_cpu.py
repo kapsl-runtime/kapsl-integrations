@@ -429,7 +429,7 @@ def validate_source_contract(
     required_literals = (
         f'version = "{ADAPTER_VERSION}"',
         f'ort = {{ version = "={ORT_BINDING_VERSION}"',
-        'kapsl-backend-abi = "=0.2.0"',
+        'kapsl-backend-abi = "=0.2.1"',
         'kapsl-core = "=0.4.0"',
         'kapsl-engine-api = "=0.3.0"',
         'kapsl-llm = { version = "=0.4.1"',
