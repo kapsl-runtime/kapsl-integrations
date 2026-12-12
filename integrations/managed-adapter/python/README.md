@@ -75,7 +75,9 @@ what the backend itself does:
 - stream chunks are numbered from zero and followed by exactly one end event;
 - `unload` waits for running inference;
 - `shutdown`, or the engine closing stdin, cancels running requests and then
-  calls the backend's `shutdown`.
+  calls the backend's `shutdown`. A command still running after that (a
+  `load`, a request that ignored its cancellation) is stopped and answered
+  `cancelled`, so the acknowledgment of `shutdown` is the last frame.
 
 [`tests/wire/frames.json`](../tests/wire/frames.json) holds frames exactly as
 the Rust ABI crate `kapsl-managed-abi` writes them. A Rust test proves that,

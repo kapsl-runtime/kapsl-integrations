@@ -3,6 +3,7 @@
 import json
 import time
 import unittest
+from unittest import mock
 
 from harness import INITIALIZE, LOAD, OWNER, Adapter, TestBackend, grant, infer, request, tensor
 
@@ -344,6 +345,41 @@ class Endings(AdapterCase):
         # The acknowledgment is the last frame.
         self.assertEqual(adapter.frames()[-1]["id"], shutdown)
         self.assertEqual(backend.calls[-1], "shutdown")
+
+    def test_a_command_just_before_shutdown_is_answered_before_the_acknowledgment(self):
+        adapter = self.start()
+        refused = dict(INITIALIZE, config=dict(INITIALIZE["config"], options={"fail": True}))
+        # One write, so the loop finds shutdown waiting behind initialize.
+        adapter.write(self.frame(refused, id=1) + self.frame({"method": "shutdown"}, id=2))
+        self.assertEqual(adapter.join().kind, ServeEndKind.SHUTDOWN)
+        self.assertEqual([frame["id"] for frame in adapter.frames()], [1, 2])
+        self.assertEqual(code(adapter.receive(1)[0]), "invalid_argument")
+        self.assertEqual(adapter.receive(2)[0], ACK)
+
+    def test_shutdown_stops_a_running_load_and_answers_it_first(self):
+        backend = TestBackend()
+        adapter = self.start(backend)
+        self.assertEqual(adapter.call(INITIALIZE), ACK)
+        loading = adapter.send(dict(LOAD, model_path="slow"))
+        self.assertTrue(backend.loading.wait(10))
+        shutdown = adapter.send({"method": "shutdown"})
+        self.assertEqual(adapter.receive(shutdown)[0], ACK)
+        self.assertEqual(adapter.join().kind, ServeEndKind.SHUTDOWN)
+        self.assertEqual(code(adapter.receive(loading)[0]), "cancelled")
+        self.assertFalse(backend.loaded)
+        self.assertEqual(adapter.frames()[-1]["id"], shutdown)
+
+    def test_a_request_that_ignores_its_cancellation_is_stopped_and_answered(self):
+        adapter = self.start().ready()
+        stuck = adapter.send(infer(1, "stuck"))
+        cancel = adapter.send({"method": "cancel", "request_ids": [1]})
+        with mock.patch("kapsl_managed_adapter.server.SHUTDOWN_DRAIN_SECONDS", 0.2):
+            shutdown = adapter.send({"method": "shutdown"})
+            self.assertEqual(adapter.receive(shutdown)[0], ACK)
+        self.assertEqual(adapter.join().kind, ServeEndKind.SHUTDOWN)
+        self.assertEqual(code(adapter.receive(stuck)[0]), "cancelled")
+        self.assertEqual(code(adapter.receive(cancel)[0]), "cancelled")
+        self.assertEqual(adapter.frames()[-1]["id"], shutdown)
 
     def test_the_engine_closing_stdin_shuts_the_backend_down(self):
         backend = TestBackend()

@@ -1,7 +1,8 @@
 """Runs `serve` on a thread and talks to it over pipes, as the engine does.
 
 Also a small backend whose behaviour a test picks through the request's
-text: `hello` echoes, `wait` runs until cancelled, and so on.
+text: `hello` echoes, `wait` runs until cancelled, and so on. Loading the
+model `slow` never finishes by itself.
 """
 
 import asyncio
@@ -82,6 +83,7 @@ class TestBackend(ManagedBackend):
         self.loaded = False
         self.sinks = {}
         self.release = threading.Event()
+        self.loading = threading.Event()
 
     def descriptor(self):
         return Descriptor.for_pack(
@@ -114,6 +116,10 @@ class TestBackend(ManagedBackend):
         self.calls.append("load")
         if model_path == "missing":
             raise Failure.invalid_argument("no such model")
+        if model_path == "slow":
+            # Until the loop stops it.
+            self.loading.set()
+            await asyncio.Event().wait()
         self.loaded = True
 
     async def _run(self, request, cancel):
@@ -125,6 +131,9 @@ class TestBackend(ManagedBackend):
         if text == "held":
             # Until the test releases it; ignores cancellation.
             await asyncio.get_running_loop().run_in_executor(None, self.release.wait)
+        if text == "stuck":
+            # Ignores cancellation and the backend's shutdown.
+            await asyncio.Event().wait()
         if text == "boom":
             raise RuntimeError("the model exploded")
         if text == "wrong-type":

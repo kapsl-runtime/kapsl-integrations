@@ -65,6 +65,9 @@ PROTOCOL_ARGUMENT = "--kapsl-managed-protocol=1"
 # How long shutdown waits for cancelled requests to send their terminal
 # responses after the backend shut down.
 SHUTDOWN_DRAIN_SECONDS = 5.0
+# How long a command that is still running after that has to answer once it
+# was stopped.
+SETTLE_SECONDS = 1.0
 # How long the process may take to exit once the loop has ended.
 EXIT_GRACE_SECONDS = 5.0
 
@@ -418,9 +421,14 @@ class _Loop:
 
     async def stop(self) -> None:
         """Cancels running requests, shuts the backend down and gives the
-        cancelled requests a bounded time to send their terminal responses."""
+        cancelled requests a bounded time to send their terminal responses.
+        Every command read before this point is answered before it returns,
+        so the loop's last response is the last frame."""
         self.lifecycle.shut_down()
         self.requests.cancel_all()
+        # A command read just before this one may not have started: let it,
+        # so a call that returns at once answers with its own result.
+        await asyncio.sleep(0)
         try:
             await self.call("shutdown", self.backend.shutdown)
         except Failure as failure:
@@ -429,6 +437,20 @@ class _Loop:
             await asyncio.wait_for(self.requests.idle.wait(), SHUTDOWN_DRAIN_SECONDS)
         except asyncio.TimeoutError:
             log("requests were still running when the loop ended")
+        await self.settle()
+
+    async def settle(self) -> None:
+        """Stops what is still running (a load, a report, a request that
+        ignored its cancellation) and waits a moment for its answer, which
+        is `cancelled`."""
+        tasks = [task for task in self.tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if not tasks:
+            return
+        _, running = await asyncio.wait(tasks, timeout=SETTLE_SECONDS)
+        if running:
+            log(f"{len(running)} commands did not stop when the loop ended; they are not answered")
 
     def dispatch(self, owner: InstanceIdentity, command_id: int, command: Command) -> None:
         method = command.method
@@ -641,8 +663,12 @@ class _Loop:
             return
 
         async def work() -> None:
-            for done in waiting:
-                await done.wait()
+            try:
+                for done in waiting:
+                    await done.wait()
+            except asyncio.CancelledError:
+                self.fail(command_id, Failure.cancelled("the loop ended before the requests stopped"))
+                return
             self.out.reply(command_id, Response.cancelled(request_ids))
 
         self.spawn(work())
