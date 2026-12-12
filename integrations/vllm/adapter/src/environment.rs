@@ -6,10 +6,10 @@
 //! adapter's executable first. Every version is pinned exactly: the pack is
 //! certified as a whole.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use kapsl_managed_adapter::python;
 use serde::Deserialize;
 
 pub const CONNECTOR_ID: &str = "kapsl-vllm-connector";
@@ -80,46 +80,21 @@ pub struct CertifiedPython {
     pub capabilities: ConnectorCapabilities,
 }
 
-/// Where Python is looked for: the operator's override alone, or the pack's
-/// own environment next to the adapter and then `python3` on `PATH`.
-pub fn python_candidates(explicit: Option<PathBuf>, adapter_dir: Option<&Path>) -> Vec<PathBuf> {
-    if let Some(python) = explicit {
-        return vec![python];
-    }
-    let mut candidates = Vec::new();
-    if let Some(dir) = adapter_dir {
-        candidates.push(dir.join("python"));
-        candidates.push(dir.join("python3"));
-        candidates.push(dir.join("../bin/python"));
-    }
-    candidates.push(PathBuf::from("python3"));
-    let mut seen = HashSet::new();
-    candidates
-        .into_iter()
-        .filter(|candidate| seen.insert(candidate.clone()))
-        .collect()
-}
-
 /// Finds the first candidate that passes the certification probe. Runs
 /// Python; call it from a blocking task.
 pub fn find_certified_python() -> Result<CertifiedPython, String> {
     let explicit = std::env::var_os(PYTHON_ENV).map(PathBuf::from);
-    let adapter_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let explicit_set = explicit.is_some();
-    let mut failures = Vec::new();
-    for candidate in python_candidates(explicit, adapter_dir.as_deref()) {
-        match probe(&candidate) {
-            Ok(capabilities) => {
-                return Ok(CertifiedPython {
-                    python: candidate,
-                    capabilities,
-                })
-            }
-            Err(error) => failures.push(format!("{}: {error}", candidate.display())),
+    let candidates = python::candidates(explicit, python::adapter_dir().as_deref());
+    let failures = match python::first_passing(candidates, probe) {
+        Ok((python, capabilities)) => {
+            return Ok(CertifiedPython {
+                python,
+                capabilities,
+            })
         }
-    }
+        Err(failures) => failures,
+    };
     let note = if explicit_set {
         format!(" Fix or remove {PYTHON_ENV}.")
     } else {
@@ -330,16 +305,5 @@ mod tests {
             .remove("live_resize_drains_tail");
         assert!(parse_probe(&missing.to_string()).is_err());
         assert!(parse_probe("not json").is_err());
-    }
-
-    #[test]
-    fn candidates_prefer_the_override_then_the_pack() {
-        assert_eq!(
-            python_candidates(Some(PathBuf::from("/opt/py")), Some(Path::new("/pack/bin"))),
-            vec![PathBuf::from("/opt/py")]
-        );
-        let candidates = python_candidates(None, Some(Path::new("/pack/bin")));
-        assert_eq!(candidates[0], Path::new("/pack/bin").join("python"));
-        assert_eq!(candidates.last().unwrap(), &PathBuf::from("python3"));
     }
 }

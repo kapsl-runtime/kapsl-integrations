@@ -1,0 +1,55 @@
+# kapsl-sglang-managed
+
+The SGLang backend as a managed pack (`kapsl-managed-v1`). The engine starts
+`bin/kapsl-sglang-managed` as a child process and talks to it in JSON lines;
+the adapter starts SGLang through the `kapsl_sglang_adapter.launch` launcher
+of the pack's Python on a loopback port and forwards requests to SGLang's
+OpenAI server. SGLang stays in the adapter's process group, so stopping the
+adapter stops it too. Linux only, one CUDA device per instance.
+
+The crate is not called `kapsl-sglang-adapter`: that is the Python plugin
+([`../src/kapsl_sglang_adapter`](../src/kapsl_sglang_adapter)) that runs
+inside SGLang and governs its KV pool.
+
+| Piece | Where |
+|---|---|
+| Settings (`metadata.serving.sglang`) | [`settings-schema.json`](settings-schema.json), checked strictly at initialize |
+| Certified Python environment | [`src/environment.rs`](src/environment.rs); override with `KAPSL_SGLANG_PYTHON` |
+| Memory plan (weights, workspace, KV pool) | [`src/memory.rs`](src/memory.rs) |
+| Launcher command line and KV participant configuration | [`src/launch.rs`](src/launch.rs) |
+
+SGLang allocates its own KV pool at startup (`--max-total-tokens`, from
+`max_total_tokens` or 4096 tokens per request of the engine's target
+concurrency), so the pool is part of the memory the engine admits at load,
+sized from `config.json` or `kv_pool_bytes`. The plugin registers that pool
+with the engine's KV control socket as an opaque participant. The elastic
+tier (`live_resize`) needs a KV provisioning grant the contract does not
+carry yet; until it does, initialize refuses it as `unsupported`.
+
+## Package
+
+```bash
+cargo build --release --locked -p kapsl-sglang-managed
+python3 integrations/sglang/adapter/pack/package.py \
+    --adapter target/release/kapsl-sglang-managed --out OUT [--python PYTHON]
+```
+
+The pack is `sglang`/`cu130`, the names the engine's backend index uses.
+This writes `OUT/root/` (the pack's files and its `backend-pack.json`) and
+`OUT/manifest.json`, the pack manifest with every file's SHA-256. A release
+lays the certified Python environment out as `bin/python` before packaging.
+
+## Test
+
+```bash
+cargo test --locked -p kapsl-managed-adapter -p kapsl-sglang-managed
+cargo build --locked -p kapsl-backend-conformance -p kapsl-vllm-adapter -p kapsl-sglang-managed
+KAPSL_CONFORMANCE_TARGET_DIR=target/debug \
+    python3 -m unittest discover -s integrations/managed-adapter/tests/conformance -v
+```
+
+The last command runs the [conformance kit](../../../contract/conformance/README.md)
+on this pack and the vLLM one, each with a stub Python and its
+[`tests/conformance/case.json`](tests/conformance/case.json); see the
+[vLLM adapter's README](../../vllm/adapter/README.md#test). No GPU or SGLang
+needed.

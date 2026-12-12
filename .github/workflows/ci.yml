@@ -40,17 +40,17 @@ jobs:
           cargo test --locked -p kapsl-fake-backend -p kapsl-backend-conformance -p kapsl-fake-native-pack -p kapsl-fake-managed-pack
           # The managed adapters track their children through /proc.
           if [ "$RUNNER_OS" = Linux ]; then
-            cargo build --locked -p kapsl-vllm-adapter
-            cargo test --locked -p kapsl-managed-adapter -p kapsl-vllm-adapter
+            cargo build --locked -p kapsl-vllm-adapter -p kapsl-sglang-managed
+            cargo test --locked -p kapsl-managed-adapter -p kapsl-vllm-adapter -p kapsl-sglang-managed
           fi
       - name: Lint the conformance kit, fake packs and managed adapters
         if: runner.os == 'Linux'
         run: >-
           cargo clippy --locked --all-targets
           -p kapsl-fake-backend -p kapsl-backend-conformance -p kapsl-fake-native-pack -p kapsl-fake-managed-pack
-          -p kapsl-managed-adapter -p kapsl-vllm-adapter
+          -p kapsl-managed-adapter -p kapsl-vllm-adapter -p kapsl-sglang-managed
           -- -D warnings
-      - name: Check the backend contract's schema, examples, conformance kit, and vLLM pack
+      - name: Check the backend contract's schema, examples, conformance kit, and managed packs
         shell: bash
         env:
           KAPSL_CONFORMANCE_TARGET_DIR: target/debug
@@ -58,7 +58,7 @@ jobs:
           python -m pip install --disable-pip-version-check "jsonschema==4.23.0"
           python -m unittest discover -s contract/tests -v
           # Skipped off Linux.
-          python -m unittest discover -s integrations/vllm/adapter/tests/conformance -v
+          python -m unittest discover -s integrations/managed-adapter/tests/conformance -v
 
   ort-cpu:
     name: ORT native adapter (CPU)

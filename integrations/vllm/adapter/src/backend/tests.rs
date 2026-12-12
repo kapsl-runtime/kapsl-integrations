@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use kapsl_managed_adapter::kapsl_engine_api::{
-    MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource,
+    MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource, MemoryDomain,
 };
 use kapsl_managed_adapter::kapsl_managed_abi::DeviceAssignment;
 
@@ -142,7 +142,9 @@ async fn initialize_refuses_what_vllm_cannot_serve() {
 
     let mut other = initialize(auto.clone());
     other.backend = "sglang".to_string();
-    assert!(refused(other).await.contains("this adapter is vllm/cuda"));
+    assert!(refused(other)
+        .await
+        .contains("this adapter is vllm/cu130-flash-attn"));
 
     let mut cpu = initialize(auto.clone());
     cpu.devices[0].kind = "cpu".to_string();

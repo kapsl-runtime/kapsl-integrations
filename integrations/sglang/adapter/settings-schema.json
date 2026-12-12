@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SGLang pack settings (metadata.serving.sglang)",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_total_tokens": {
+      "description": "SGLang's KV pool in tokens (--max-total-tokens). Default: 4096 per request of the engine's target concurrency.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "context_length": {
+      "description": "The longest context a request may use (--context-length).",
+      "type": "integer",
+      "minimum": 1
+    },
+    "kv_pool_bytes": {
+      "description": "Bytes to plan for the KV pool instead of the estimate from config.json. Conflicts with live_resize.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "startup_timeout_seconds": {
+      "type": "integer",
+      "minimum": 30,
+      "maximum": 1800
+    },
+    "live_resize": {
+      "description": "The elastic shared-pool tier: the engine owns the KV pool and grows or shrinks it.",
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/live_resize"
+        }
+      ]
+    }
+  },
+  "not": {
+    "required": [
+      "live_resize",
+      "kv_pool_bytes"
+    ],
+    "properties": {
+      "live_resize": {
+        "not": {
+          "anyOf": [
+            {
+              "const": false
+            },
+            {
+              "type": "object",
+              "required": [
+                "enabled"
+              ],
+              "properties": {
+                "enabled": {
+                  "const": false
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "$defs": {
+    "live_resize": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "grow_utilization_percent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "shrink_utilization_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 99
+        },
+        "shrink_idle_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        }
+      },
+      "if": {
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "maxProperties": 1
+      }
+    }
+  }
+}

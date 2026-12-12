@@ -55,34 +55,6 @@ fn launch<'a>(settings: &'a VllmSettings, model_root: &'a Path) -> Launch<'a> {
 }
 
 #[test]
-fn the_kv_connection_comes_from_initialize() {
-    let value = serde_json::json!({
-        "kapsl_control_endpoint": "unix:///run/kapsl/kv.sock",
-        "kapsl_participant_id": "kapsl-chat-7-0",
-        "lease_ttl_ms": 30_000,
-        "a_later_field": true,
-    });
-    assert_eq!(
-        KvConnection::from_initialize(Some(&value)).unwrap(),
-        KvConnection {
-            control_endpoint: "unix:///run/kapsl/kv.sock".to_string(),
-            participant_base: "kapsl-chat-7-0".to_string(),
-            lease_ttl_ms: 30_000,
-            target_concurrency: None,
-        }
-    );
-    assert!(KvConnection::from_initialize(None)
-        .unwrap_err()
-        .contains("needs the KV connection"));
-    let mut empty = value.clone();
-    empty["kapsl_participant_id"] = serde_json::json!(" ");
-    assert!(KvConnection::from_initialize(Some(&empty)).is_err());
-    let mut no_lease = value;
-    no_lease["lease_ttl_ms"] = serde_json::json!(0);
-    assert!(KvConnection::from_initialize(Some(&no_lease)).is_err());
-}
-
-#[test]
 fn the_kv_config_uses_tagged_cuda_domains_and_a_rank_map() {
     let encoded =
         kv_transfer_config(&connection(), "sha256:model", &[0, 2], None, false, false).unwrap();
@@ -129,41 +101,6 @@ fn an_exact_kv_config_carries_the_single_use_authority_proof() {
     assert_eq!(
         live["kv_connector_extra_config"]["kapsl_vmm_conformance"],
         true
-    );
-}
-
-#[test]
-fn cuda_visibility_maps_through_the_inherited_devices() {
-    assert_eq!(cuda_visibility(&[0, 2], None).unwrap(), "0,2");
-    assert_eq!(cuda_visibility(&[0, 2], Some(" ")).unwrap(), "0,2");
-    assert_eq!(cuda_visibility(&[1], Some("3, 5")).unwrap(), "5");
-    assert!(cuda_visibility(&[2], Some("3,5"))
-        .unwrap_err()
-        .contains("outside CUDA_VISIBLE_DEVICES=3,5"));
-}
-
-#[test]
-fn the_model_fingerprint_follows_the_manifest_and_the_files() {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("config.json"), "{}").unwrap();
-    std::fs::create_dir(directory.path().join("subdir")).unwrap();
-    let manifest = serde_json::json!({"project_name": "chat"});
-    let first = model_fingerprint(&manifest, directory.path()).unwrap();
-    assert!(first.starts_with("sha256:"));
-    assert_eq!(
-        model_fingerprint(&manifest, directory.path()).unwrap(),
-        first
-    );
-
-    let other_manifest = serde_json::json!({"project_name": "chat2"});
-    assert_ne!(
-        model_fingerprint(&other_manifest, directory.path()).unwrap(),
-        first
-    );
-    std::fs::write(directory.path().join("config.json"), "{ }").unwrap();
-    assert_ne!(
-        model_fingerprint(&manifest, directory.path()).unwrap(),
-        first
     );
 }
 
@@ -318,9 +255,4 @@ fn tensor_parallel_launches_name_their_size_and_the_python_goes_first_on_path() 
     assert!(arguments(&launch(&settings, &model_root))
         .iter()
         .all(|argument| argument != "--tensor-parallel-size"));
-}
-
-#[test]
-fn a_loopback_port_is_reserved() {
-    assert_ne!(reserve_loopback_port().unwrap(), 0);
 }

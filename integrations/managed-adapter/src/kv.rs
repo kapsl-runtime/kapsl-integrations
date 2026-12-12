@@ -1,0 +1,147 @@
+//! The engine's KV control connection and the KV ABI participant
+//! configuration a server's Kapsl plugin registers with.
+
+use std::collections::BTreeMap;
+
+use kapsl_kv_abi::{KvMemoryDomain, KvParticipantConfig, KvParticipantMode};
+use serde::Deserialize;
+
+/// The engine's KV control connection, from `Initialize.kv_connection`.
+/// Field names follow the KV ABI participant configuration; other fields
+/// are ignored, as participants ignore fields they do not know.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct KvConnection {
+    /// For example `unix:///run/kapsl/kv-control.sock`.
+    #[serde(rename = "kapsl_control_endpoint")]
+    pub control_endpoint: String,
+    /// The base identity the server's participant registers as.
+    #[serde(rename = "kapsl_participant_id")]
+    pub participant_base: String,
+    pub lease_ttl_ms: u64,
+    /// The engine's concurrency target for this replica, which KV sizing
+    /// uses when the package sets none.
+    #[serde(default)]
+    pub target_concurrency: Option<usize>,
+}
+
+impl KvConnection {
+    /// The connection a backend that shares the engine's KV memory needs;
+    /// `backend` names it in the error when the engine sent none.
+    pub fn from_initialize(
+        value: Option<&serde_json::Value>,
+        backend: &str,
+    ) -> Result<Self, String> {
+        let value = value.ok_or_else(|| {
+            format!(
+                "{backend} shares the engine's KV memory and needs the KV connection at initialize"
+            )
+        })?;
+        let connection: Self = serde_json::from_value(value.clone())
+            .map_err(|error| format!("kv_connection: {error}"))?;
+        if connection.control_endpoint.trim().is_empty() {
+            return Err("kv_connection.kapsl_control_endpoint is empty".to_string());
+        }
+        if connection.participant_base.trim().is_empty() {
+            return Err("kv_connection.kapsl_participant_id is empty".to_string());
+        }
+        if connection.lease_ttl_ms == 0 {
+            return Err("kv_connection.lease_ttl_ms must be positive".to_string());
+        }
+        if connection.target_concurrency == Some(0) {
+            return Err("kv_connection.target_concurrency must be positive".to_string());
+        }
+        Ok(connection)
+    }
+
+    /// The participant configuration for a server whose ranks run on
+    /// `device_ids`, rank `n` on the `n`th: CUDA memory domains, the rank
+    /// map, no live resize and no grant. Callers set those and validate.
+    pub fn participant_config(
+        &self,
+        model_fingerprint: &str,
+        mode: KvParticipantMode,
+        device_ids: &[usize],
+    ) -> Result<KvParticipantConfig, String> {
+        let mut memory_domains = Vec::with_capacity(device_ids.len());
+        let mut rank_device_map = BTreeMap::new();
+        for (rank, device_id) in device_ids.iter().enumerate() {
+            let device_id = u32::try_from(*device_id)
+                .map_err(|_| format!("CUDA device {device_id} does not fit the KV contract"))?;
+            memory_domains.push(KvMemoryDomain::Cuda { device_id });
+            rank_device_map.insert(rank.to_string(), device_id);
+        }
+        Ok(KvParticipantConfig {
+            control_endpoint: self.control_endpoint.clone(),
+            participant_id: self.participant_base.clone(),
+            model_fingerprint: model_fingerprint.to_string(),
+            mode,
+            memory_domains,
+            rank_device_map,
+            lease_ttl_ms: self.lease_ttl_ms,
+            timeout_ms: None,
+            live_resize: false,
+            vmm_conformance: false,
+            provisioning_grant: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value() -> serde_json::Value {
+        serde_json::json!({
+            "kapsl_control_endpoint": "unix:///run/kapsl/kv.sock",
+            "kapsl_participant_id": "kapsl-chat-7-0",
+            "lease_ttl_ms": 30_000,
+            "a_later_field": true,
+        })
+    }
+
+    #[test]
+    fn the_kv_connection_comes_from_initialize() {
+        assert_eq!(
+            KvConnection::from_initialize(Some(&value()), "vLLM").unwrap(),
+            KvConnection {
+                control_endpoint: "unix:///run/kapsl/kv.sock".to_string(),
+                participant_base: "kapsl-chat-7-0".to_string(),
+                lease_ttl_ms: 30_000,
+                target_concurrency: None,
+            }
+        );
+        assert!(KvConnection::from_initialize(None, "SGLang")
+            .unwrap_err()
+            .starts_with("SGLang shares the engine's KV memory and needs the KV connection"));
+        let mut empty = value();
+        empty["kapsl_participant_id"] = serde_json::json!(" ");
+        assert!(KvConnection::from_initialize(Some(&empty), "vLLM").is_err());
+        let mut no_lease = value();
+        no_lease["lease_ttl_ms"] = serde_json::json!(0);
+        assert!(KvConnection::from_initialize(Some(&no_lease), "vLLM").is_err());
+        let mut no_concurrency = value();
+        no_concurrency["target_concurrency"] = serde_json::json!(0);
+        assert!(KvConnection::from_initialize(Some(&no_concurrency), "vLLM").is_err());
+    }
+
+    #[test]
+    fn the_participant_config_maps_ranks_to_cuda_domains() {
+        let connection = KvConnection::from_initialize(Some(&value()), "SGLang").unwrap();
+        let config = connection
+            .participant_config("sha256:model", KvParticipantMode::Opaque, &[3, 1])
+            .unwrap();
+        config.validate().unwrap();
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            encoded["kapsl_control_endpoint"],
+            "unix:///run/kapsl/kv.sock"
+        );
+        assert_eq!(encoded["kapsl_participant_id"], "kapsl-chat-7-0");
+        assert_eq!(encoded["kapsl_kv_mode"], "opaque");
+        assert_eq!(encoded["kapsl_memory_domains"][0]["kind"], "cuda");
+        assert_eq!(encoded["kapsl_memory_domains"][0]["device_id"], 3);
+        assert_eq!(encoded["kapsl_rank_device_map"]["1"], 1);
+        assert_eq!(encoded["kapsl_live_resize"], false);
+        assert!(config.provisioning_grant.is_none());
+    }
+}

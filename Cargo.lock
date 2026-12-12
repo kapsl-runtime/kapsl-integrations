@@ -1079,9 +1079,25 @@ dependencies = [
  "futures",
  "hyper",
  "kapsl-engine-api",
+ "kapsl-kv-abi",
  "kapsl-managed-abi",
  "libc",
+ "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "kapsl-sglang-managed"
+version = "0.1.0"
+dependencies = [
+ "kapsl-kv-abi",
+ "kapsl-managed-adapter",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 

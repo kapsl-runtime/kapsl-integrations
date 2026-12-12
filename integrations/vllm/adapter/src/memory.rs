@@ -9,6 +9,7 @@ use kapsl_managed_adapter::kapsl_engine_api::{
     MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource, MemoryDomain, MemoryReport,
 };
 use kapsl_managed_adapter::kapsl_managed_abi::InstanceIdentity;
+use kapsl_managed_adapter::model::{model_root, safetensors_bytes};
 
 /// CUDA graph memory per decoder layer for a compiled launch. Measured on
 /// Qwen2.5 0.5B and 1.5B (24 and 28 layers, 0.40 and 0.48 GiB captured).
@@ -108,52 +109,6 @@ pub fn memory_report(
         }
     }
     report
-}
-
-/// The directory vLLM loads: `model_path` itself, or the directory holding
-/// the package's primary model file.
-pub fn model_root(model_path: &Path) -> &Path {
-    if model_path.is_dir() {
-        model_path
-    } else {
-        model_path.parent().unwrap_or(model_path)
-    }
-}
-
-fn safetensors_bytes(model_root: &Path) -> Result<usize, String> {
-    let entries = std::fs::read_dir(model_root)
-        .map_err(|error| format!("read model directory {}: {error}", model_root.display()))?;
-    let mut total = 0usize;
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            format!(
-                "read an entry in model directory {}: {error}",
-                model_root.display()
-            )
-        })?;
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("safetensors") {
-            continue;
-        }
-        let metadata = entry
-            .metadata()
-            .map_err(|error| format!("stat model shard {}: {error}", path.display()))?;
-        let bytes = usize::try_from(metadata.len())
-            .map_err(|_| format!("model shard {} is too large for this host", path.display()))?;
-        total = total.checked_add(bytes).ok_or_else(|| {
-            format!(
-                "SafeTensors weight bytes overflowed for model directory {}",
-                model_root.display()
-            )
-        })?;
-    }
-    if total == 0 {
-        return Err(format!(
-            "model directory {} contains no .safetensors weights",
-            model_root.display()
-        ));
-    }
-    Ok(total)
 }
 
 /// CUDA graph memory to charge on each device of a compiled launch, from the

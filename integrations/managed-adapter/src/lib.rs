@@ -24,7 +24,11 @@
 pub mod bridge;
 mod cancel;
 pub mod child;
+pub mod kv;
+pub mod model;
 pub mod openai;
+pub mod placement;
+pub mod python;
 mod server;
 mod state;
 #[cfg(test)]
