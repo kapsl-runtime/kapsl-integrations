@@ -161,6 +161,11 @@ async fn initialize_refuses_what_vllm_cannot_serve() {
     let unknown = initialize(serde_json::json!({"tensor_parallel": 2}));
     assert!(refused(unknown).await.contains("tensor_parallel"));
 
+    // Elastic KV from the engine is checked like the package's own.
+    let mut elastic = initialize(auto.clone());
+    elastic.kv_connection.as_mut().unwrap()["live_resize"] = serde_json::json!({});
+    assert!(refused(elastic).await.contains("maximum_concurrency"));
+
     // Automatic sizing needs a target from the package or the engine.
     let no_target = initialize(serde_json::json!({}));
     assert!(refused(no_target).await.contains("target concurrency"));

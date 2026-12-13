@@ -26,7 +26,8 @@
       "maximum": 1800
     },
     "live_resize": {
-      "description": "The elastic shared-pool tier: the engine owns the KV pool and grows or shrinks it.",
+      "description": "Deprecated: the 0.3.2 spelling of elastic KV (the engine owns the KV pool and grows or shrinks it). Use metadata.serving.kv.live_resize, which the engine passes to the adapter.",
+      "deprecated": true,
       "oneOf": [
         {
           "type": "boolean"

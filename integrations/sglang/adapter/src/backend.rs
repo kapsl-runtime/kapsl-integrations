@@ -41,7 +41,7 @@ const HEALTH_PATH: &str = "/health";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long SGLang gets to exit after SIGTERM before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(10);
-const NO_SHARED_POOL: &str = "metadata.serving.sglang.live_resize needs a KV provisioning grant from the engine, which a managed SGLang adapter cannot receive yet; remove live_resize to run SGLang with its own KV pool";
+const NO_SHARED_POOL: &str = "elastic KV (metadata.serving.kv.live_resize, or live_resize in the SGLang settings) needs a KV provisioning grant from the engine, which a managed SGLang adapter cannot receive yet; turn it off to run SGLang with its own KV pool";
 
 /// Finds the certified Python at initialize; replaced in tests.
 pub type FindPython = dyn Fn() -> Result<PathBuf, String> + Send + Sync;
@@ -237,11 +237,13 @@ impl Backend for SglangBackend {
             )));
         };
         let settings = SglangSettings::from_options(&config.options).map_err(invalid)?;
-        if settings.live_resize.is_some() {
-            return Err(failure(ErrorCode::Unsupported, NO_SHARED_POOL));
-        }
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "SGLang")
             .map_err(invalid)?;
+        // The engine's switch and the 0.3.2 spelling in the settings ask
+        // for the same thing.
+        if settings.live_resize.is_some() || kv.live_resize.is_some() {
+            return Err(failure(ErrorCode::Unsupported, NO_SHARED_POOL));
+        }
         let pool_tokens = settings
             .pool_tokens(kv.target_concurrency)
             .map_err(invalid)?;

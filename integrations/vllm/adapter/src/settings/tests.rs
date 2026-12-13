@@ -83,6 +83,62 @@ fn auto_policy_with_live_resize() {
 }
 
 #[test]
+fn elastic_kv_is_taken_from_the_engine() {
+    use kapsl_managed_adapter::kv::KvLiveResize;
+
+    let engine = KvLiveResize {
+        maximum_concurrency: Some(16),
+        grow_utilization_percent: Some(70),
+        shrink_utilization_percent: None,
+        shrink_idle_seconds: Some(30),
+    };
+    let taken = LiveResizeSettings {
+        maximum_concurrency: 16,
+        grow_utilization_percent: 70,
+        shrink_utilization_percent: DEFAULT_KV_SHRINK_UTILIZATION_PERCENT,
+        shrink_idle: Duration::from_secs(30),
+    };
+
+    // A package that sets no vLLM setting at all gets an elastic pool.
+    let mut settings = parse(json!({})).unwrap().settings;
+    settings.take_engine_live_resize(&engine).unwrap();
+    assert_eq!(settings.live_resize, Some(taken.clone()));
+
+    // The engine's value stands over the 0.3.2 spelling, which warns.
+    let parsed = parse(json!({"kv_cache": {"mode": "auto",
+        "live_resize": {"maximum_concurrency": 4}}}))
+    .unwrap();
+    assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
+    assert!(parsed.warnings[0].contains("metadata.serving.kv.live_resize"));
+    let mut settings = parsed.settings;
+    settings.take_engine_live_resize(&engine).unwrap();
+    assert_eq!(settings.live_resize, Some(taken));
+
+    // vLLM reserves the pool's range at launch and needs its size.
+    let mut settings = parse(json!({})).unwrap().settings;
+    let error = settings
+        .take_engine_live_resize(&KvLiveResize::default())
+        .unwrap_err();
+    assert!(error.contains("maximum_concurrency"), "{error}");
+
+    // The launch rules of an elastic pool hold for the engine's switch.
+    let mut fixed = parse(json!({"kv_cache": {"mode": "fixed", "bytes": 1073741824}}))
+        .unwrap()
+        .settings;
+    assert!(fixed
+        .take_engine_live_resize(&engine)
+        .unwrap_err()
+        .contains("kv_cache.mode: auto"));
+    let mut above = parse(json!({"kv_cache": {"mode": "auto", "target_concurrency": 32}}))
+        .unwrap()
+        .settings;
+    assert!(above
+        .take_engine_live_resize(&engine)
+        .unwrap_err()
+        .contains("cannot be below target_concurrency"));
+}
+
+#[test]
 fn launch_policy_conflicts_are_refused() {
     assert!(parse(json!({"gpu_memory_utilization": 0.5, "kv_cache": {"mode": "auto"}})).is_err());
     assert!(

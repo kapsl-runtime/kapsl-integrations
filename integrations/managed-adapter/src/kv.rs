@@ -6,6 +6,25 @@ use std::collections::BTreeMap;
 use kapsl_kv_abi::{KvMemoryDomain, KvParticipantConfig, KvParticipantMode};
 use serde::Deserialize;
 
+/// Elastic KV as the engine set it for one model, from the model package's
+/// `metadata.serving.kv.live_resize`. The backend registers a KV pool the
+/// engine can resize, or refuses initialize as unsupported.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct KvLiveResize {
+    /// The most requests at once the pool may grow to hold. Without it the
+    /// size of the pool's range is the backend's to choose.
+    #[serde(default)]
+    pub maximum_concurrency: Option<usize>,
+    /// The engine's thresholds. The engine resizes the pool, so it acts on
+    /// them; a backend only reports them.
+    #[serde(default)]
+    pub grow_utilization_percent: Option<u64>,
+    #[serde(default)]
+    pub shrink_utilization_percent: Option<u64>,
+    #[serde(default)]
+    pub shrink_idle_seconds: Option<u64>,
+}
+
 /// The engine's KV control connection, from `Initialize.kv_connection`.
 /// Field names follow the KV ABI participant configuration; other fields
 /// are ignored, as participants ignore fields they do not know.
@@ -22,6 +41,10 @@ pub struct KvConnection {
     /// uses when the package sets none.
     #[serde(default)]
     pub target_concurrency: Option<usize>,
+    /// Elastic KV, when the model package turns it on. `None` for a pool
+    /// of a fixed size.
+    #[serde(default)]
+    pub live_resize: Option<KvLiveResize>,
 }
 
 impl KvConnection {
@@ -49,6 +72,12 @@ impl KvConnection {
         }
         if connection.target_concurrency == Some(0) {
             return Err("kv_connection.target_concurrency must be positive".to_string());
+        }
+        let live_resize = connection.live_resize.as_ref();
+        if live_resize.is_some_and(|resize| resize.maximum_concurrency == Some(0)) {
+            return Err(
+                "kv_connection.live_resize.maximum_concurrency must be positive".to_string(),
+            );
         }
         Ok(connection)
     }
@@ -108,6 +137,7 @@ mod tests {
                 participant_base: "kapsl-chat-7-0".to_string(),
                 lease_ttl_ms: 30_000,
                 target_concurrency: None,
+                live_resize: None,
             }
         );
         assert!(KvConnection::from_initialize(None, "SGLang")
@@ -122,6 +152,42 @@ mod tests {
         let mut no_concurrency = value();
         no_concurrency["target_concurrency"] = serde_json::json!(0);
         assert!(KvConnection::from_initialize(Some(&no_concurrency), "vLLM").is_err());
+    }
+
+    #[test]
+    fn elastic_kv_comes_with_the_connection_when_the_package_turns_it_on() {
+        let with = |live_resize: serde_json::Value| {
+            let mut value = value();
+            value["live_resize"] = live_resize;
+            KvConnection::from_initialize(Some(&value), "vLLM")
+        };
+        assert_eq!(
+            with(serde_json::json!({
+                "maximum_concurrency": 16,
+                "grow_utilization_percent": 70,
+                "shrink_utilization_percent": 10,
+                "shrink_idle_seconds": 15,
+                "a_later_field": 1,
+            }))
+            .unwrap()
+            .live_resize,
+            Some(KvLiveResize {
+                maximum_concurrency: Some(16),
+                grow_utilization_percent: Some(70),
+                shrink_utilization_percent: Some(10),
+                shrink_idle_seconds: Some(15),
+            })
+        );
+        // The switch alone: the backend chooses the size of the range.
+        assert_eq!(
+            with(serde_json::json!({})).unwrap().live_resize,
+            Some(KvLiveResize::default())
+        );
+        assert_eq!(with(serde_json::Value::Null).unwrap().live_resize, None);
+        assert!(with(serde_json::json!({"maximum_concurrency": 0}))
+            .unwrap_err()
+            .contains("live_resize.maximum_concurrency"));
+        assert!(with(serde_json::json!(true)).is_err());
     }
 
     #[test]
