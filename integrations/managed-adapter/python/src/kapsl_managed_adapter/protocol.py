@@ -310,7 +310,10 @@ class Initialize:
 
     `options` holds the pack settings. A backend must refuse a key it does
     not declare in its manifest's settings schema. `kv_connection` is the
-    engine's endpoint for the separate KV contract, or None.
+    engine's endpoint for the separate KV contract, or None. When it has a
+    `live_resize` entry, the model package turned elastic KV on: the
+    backend registers a KV pool the engine can resize, or answers
+    `unsupported`.
     """
 
     backend: str

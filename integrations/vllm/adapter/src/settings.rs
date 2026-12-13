@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use kapsl_managed_adapter::kv::KvLiveResize;
 use serde_json::Value;
 
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
@@ -136,6 +137,11 @@ impl VllmSettings {
         } else if let Some(raw) = kv_cache {
             let (policy, fraction, live_resize) = parse_kv_cache_policy(raw)?;
             settings.kv_cache_policy = policy;
+            if live_resize.is_some() {
+                warnings.push(format!(
+                    "{PATH}.kv_cache.live_resize is the 0.3.2 spelling of elastic KV and a later release stops reading it; use metadata.serving.kv.live_resize"
+                ));
+            }
             settings.live_resize = live_resize;
             if let Some(utilization) = fraction {
                 settings.gpu_memory_utilization = utilization;
@@ -219,6 +225,42 @@ impl VllmSettings {
             }
         }
         Ok(true)
+    }
+
+    /// Take elastic KV as the engine set it for this model: the package's
+    /// `metadata.serving.kv.live_resize`, which arrives with the KV
+    /// connection. It stands over `kv_cache.live_resize`, the 0.3.2
+    /// spelling, which the engine reads too and passes on the same way.
+    ///
+    /// vLLM reserves the address range of its KV pool at launch, so it
+    /// needs `maximum_concurrency`.
+    pub fn take_engine_live_resize(&mut self, engine: &KvLiveResize) -> Result<(), String> {
+        let maximum_concurrency = engine.maximum_concurrency.ok_or_else(|| {
+            "vLLM needs metadata.serving.kv.live_resize.maximum_concurrency: the most requests at once its KV pool may grow to hold"
+                .to_string()
+        })?;
+        let percent = |value: Option<u64>, default: usize| {
+            value.map_or(default, |value| {
+                usize::try_from(value).unwrap_or(usize::MAX)
+            })
+        };
+        self.live_resize = Some(LiveResizeSettings {
+            maximum_concurrency,
+            grow_utilization_percent: percent(
+                engine.grow_utilization_percent,
+                DEFAULT_KV_GROW_UTILIZATION_PERCENT,
+            ),
+            shrink_utilization_percent: percent(
+                engine.shrink_utilization_percent,
+                DEFAULT_KV_SHRINK_UTILIZATION_PERCENT,
+            ),
+            shrink_idle: Duration::from_secs(
+                engine
+                    .shrink_idle_seconds
+                    .unwrap_or(DEFAULT_KV_SHRINK_IDLE_SECONDS),
+            ),
+        });
+        self.validate_launch_policy()
     }
 
     fn validate_launch_policy(&self) -> Result<(), String> {

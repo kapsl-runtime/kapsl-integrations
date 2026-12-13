@@ -136,6 +136,13 @@ async fn initialize_refuses_what_sglang_cannot_serve() {
     .await
     .contains("KV provisioning grant"));
 
+    let mut elastic = initialize(serde_json::json!({}));
+    elastic.kv_connection.as_mut().unwrap()["live_resize"] =
+        serde_json::json!({"maximum_concurrency": 8});
+    assert!(refused(elastic, ErrorCode::Unsupported)
+        .await
+        .contains("metadata.serving.kv.live_resize"));
+
     let mut no_kv = initialize(serde_json::json!({}));
     no_kv.kv_connection = None;
     assert!(refused(no_kv, ErrorCode::InvalidArgument)

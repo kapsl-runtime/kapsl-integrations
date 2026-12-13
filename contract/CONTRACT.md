@@ -226,6 +226,13 @@ implements the KV reports.
 - Out of process, the backend registers as a KV participant over the
   connection the engine passes at initialize (`kv_connection`), and follows the
   registration, lease, resize and detach rules of `kapsl-kv-abi`.
+- When the model package turns elastic KV on
+  (`metadata.serving.kv.live_resize`), `kv_connection` carries `live_resize`:
+  an object with the engine's thresholds and, when the package names it,
+  `maximum_concurrency`, the most requests at once the pool may grow to hold.
+  The backend then registers a pool the engine can resize, and the engine
+  resizes it. A backend that cannot answers initialize with "unsupported".
+  It *must not* ignore the switch.
 - In process, the backend asks the host for the `kapsl-kv-native` extension
   and maps the engine's KV pool through it.
 - KV contents never travel in inference messages.

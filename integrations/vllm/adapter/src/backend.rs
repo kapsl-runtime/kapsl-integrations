@@ -375,9 +375,14 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
         for warning in &parsed.warnings {
             eprintln!("vLLM adapter: {warning}");
         }
-        let settings = parsed.settings;
+        let mut settings = parsed.settings;
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "vLLM")
             .map_err(invalid)?;
+        if let Some(live_resize) = &kv.live_resize {
+            settings
+                .take_engine_live_resize(live_resize)
+                .map_err(invalid)?;
+        }
         if matches!(
             settings.kv_cache_policy,
             KvCachePolicy::Auto {

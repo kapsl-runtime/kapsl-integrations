@@ -42,7 +42,7 @@ New in 0.3.3:
 |---|---|
 | `aliases` | Other ids that name this backend, for example `llama_cpp` for `llama-cpp`, so existing model packages keep loading. |
 | `limits` | `tensor_parallel` and `replicas`: the largest values the pack supports. Replaces per-backend topology rules in the engine. |
-| `settings_schema` | JSON Schema for the pack's settings. The engine passes `metadata.serving.<backend>` and operator overrides to the adapter unread; the adapter checks them against this schema. |
+| `settings_schema` | JSON Schema for the pack's settings. The engine checks `metadata.serving.<backend>` plus operator overrides against it before it starts the backend, then passes them to the adapter, which checks them again. |
 
 Today this schema is private to the engine (`BackendPackManifest` in
 `kapsl-engine/kapsl-runtime/crates/kapsl-backend-host/src/manager/manifest.rs`)

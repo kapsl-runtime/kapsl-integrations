@@ -65,6 +65,8 @@
       }
     },
     "live_resize": {
+      "description": "Deprecated: the 0.3.2 spelling of elastic KV. Use metadata.serving.kv.live_resize, which the engine passes to the adapter.",
+      "deprecated": true,
       "type": "object",
       "additionalProperties": false,
       "properties": {
