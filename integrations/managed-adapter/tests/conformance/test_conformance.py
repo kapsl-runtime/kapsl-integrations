@@ -122,8 +122,9 @@ class ManagedPackConformance(unittest.TestCase):
         self.assertEqual(failed, [], output)
         self.assertEqual(completed.returncode, 0, output)
         ran = {check["id"] for check in checks}
-        for expected in ("describe", "load", "infer", "infer.concurrent", "infer-stream",
-                         "cancel.stream", "admission.foreign-grant-fails", "unload.releases-memory",
+        for expected in ("describe", "load", "kv.capabilities", "kv.topology", "infer",
+                         "infer.concurrent", "infer-stream", "cancel.stream",
+                         "admission.foreign-grant-fails", "unload.releases-memory",
                          "reload", "shutdown", "protocol.clean"):
             self.assertIn(expected, ran)
         self.assertFalse(NOT_DECLARED & ran)

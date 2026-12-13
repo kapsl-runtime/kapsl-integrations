@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kapsl_managed_adapter::child::{reserve_loopback_port, ServerProcess};
-use kapsl_managed_adapter::kapsl_engine_api::{EngineMetrics, EngineModelInfo, MemoryReport};
+use kapsl_managed_adapter::kapsl_engine_api::{
+    EngineMetrics, EngineModelInfo, KvBackendCapabilities, MemoryReport,
+};
 use kapsl_managed_adapter::kapsl_managed_abi::{
     Admission, BatchingMode, BatchingPolicy, Capabilities, Descriptor, ErrorCode, Failure,
     Initialize, InstanceIdentity, Method, Output, Request, MANAGED_BACKEND_PROTOCOL_VERSION,
@@ -194,7 +196,7 @@ impl Backend for SglangBackend {
                 memory_reporting: true,
                 concurrent_inference: true,
                 openai_wire: true,
-                kv_participation: false,
+                kv_participation: true,
             },
             methods: [
                 Describe,
@@ -209,6 +211,8 @@ impl Backend for SglangBackend {
                 Metrics,
                 ModelInfo,
                 BatchingPolicy,
+                KvCapabilities,
+                KvTopology,
                 Health,
                 Unload,
                 Shutdown,
@@ -376,6 +380,13 @@ impl Backend for SglangBackend {
             model_version: None,
             peak_concurrency: None,
         })
+    }
+
+    /// SGLang allocates and lays out its own pool. The engine sees how
+    /// large the pool is and how long it lives, not its layout, so
+    /// `kv_topology` has none to give (CONTRACT.md section 7).
+    async fn kv_capabilities(&self) -> Result<KvBackendCapabilities, Failure> {
+        Ok(KvBackendCapabilities::opaque_connected())
     }
 
     fn batching_policy(&self) -> BatchingPolicy {

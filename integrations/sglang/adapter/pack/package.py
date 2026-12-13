@@ -37,7 +37,7 @@ FIELDS = {
         "memory_reporting": True,
         "governed_device_allocator": False,
         "scoped_device_allocator": False,
-        "kv_participation": False,
+        "kv_participation": True,
         "concurrent_inference": True,
         "openai_wire": True,
     },

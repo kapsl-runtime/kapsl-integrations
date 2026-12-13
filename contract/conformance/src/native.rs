@@ -9,7 +9,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use kapsl_backend_abi::*;
-use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest, MemoryReport, TensorDtype};
+use kapsl_engine_api::{
+    BinaryTensorPacket, InferenceRequest, KvBackendCapabilities, KvTopology, MemoryReport,
+    TensorDtype,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
@@ -592,6 +595,21 @@ impl NativeInstance {
         parse_json(&bytes?, label)
     }
 
+    /// A KV report. The table may leave these functions out; a pack that
+    /// declares `kv_participation` has both.
+    fn kv_report<T: DeserializeOwned>(
+        &self,
+        label: &str,
+        function: Option<KapslBackendJsonReportFn>,
+    ) -> CallResult<T> {
+        if function.is_none() {
+            return Err(CallError::protocol(format!(
+                "the pack declares kv_participation and its table has no {label}"
+            )));
+        }
+        self.report(label, function)
+    }
+
     fn simple(
         &self,
         label: &str,
@@ -921,6 +939,15 @@ impl Instance for NativeInstance {
                     Err(CallError::protocol("the batching policy has no mode"))
                 }
             })
+    }
+
+    fn kv_capabilities(&mut self) -> CallResult<KvBackendCapabilities> {
+        self.kv_report("kv_capabilities", self.api.kv_capabilities)
+    }
+
+    fn kv_topology(&mut self) -> CallResult<Option<KvTopology>> {
+        // `null` is how an in-process pack says it has no layout.
+        self.kv_report("kv_topology", self.api.kv_topology)
     }
 
     fn health(&mut self) -> CallResult<()> {

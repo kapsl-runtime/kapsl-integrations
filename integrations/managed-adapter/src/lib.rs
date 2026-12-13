@@ -136,12 +136,17 @@ pub trait Backend: Send + Sync + 'static {
 
     fn batching_policy(&self) -> BatchingPolicy;
 
+    /// How the backend takes part in the engine's KV memory. Asked only of
+    /// a backend that declares `kv_participation`.
     fn kv_capabilities(
         &self,
     ) -> impl Future<Output = Result<KvBackendCapabilities, Failure>> + Send {
         async { Err(unsupported("kv_capabilities")) }
     }
 
+    /// The layout of the loaded model's KV cache. Keep this answer,
+    /// "unsupported", for a pool that is opaque to the engine and for a
+    /// backend whose KV participant registers the layout itself.
     fn kv_topology(&self) -> impl Future<Output = Result<KvTopology, Failure>> + Send {
         async { Err(unsupported("kv_topology")) }
     }

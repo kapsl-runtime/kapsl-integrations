@@ -6,7 +6,10 @@
 use std::fmt;
 use std::path::Path;
 
-use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest, MemoryDomain, MemoryReport};
+use kapsl_engine_api::{
+    BinaryTensorPacket, InferenceRequest, KvBackendCapabilities, KvMetadataMode, KvTopology,
+    MemoryDomain, MemoryReport,
+};
 use serde_json::{Map, Value};
 
 use crate::case::Case;
@@ -116,6 +119,13 @@ pub trait Instance {
     fn metrics(&mut self) -> CallResult<()>;
     fn model_info(&mut self) -> CallResult<()>;
     fn batching_policy(&mut self) -> CallResult<()>;
+    /// How the pack takes part in the engine's KV memory. Called only for a
+    /// pack that declares `kv_participation`.
+    fn kv_capabilities(&mut self) -> CallResult<KvBackendCapabilities>;
+    /// The layout of the loaded model's KV cache, `None` when an in-process
+    /// pack reports `null`. Called only for a pack that declares
+    /// `kv_participation`.
+    fn kv_topology(&mut self) -> CallResult<Option<KvTopology>>;
     fn health(&mut self) -> CallResult<()>;
     fn unload(&mut self) -> CallResult<()>;
     /// Checks only one transport has, run while a model is loaded.
@@ -202,6 +212,28 @@ fn describe_packet(packet: &BinaryTensorPacket) -> String {
 
 fn ok<T>(outcome: CallResult<T>) -> Result<T, String> {
     outcome.map_err(|error| error.to_string())
+}
+
+/// The verdict on a `kv_topology` answer. "No layout" is the error
+/// "unsupported", or the report `null` from an in-process pack; it passes
+/// only where CONTRACT.md section 7 allows it.
+fn kv_layout_check(
+    answer: CallResult<Option<KvTopology>>,
+    layout_optional: bool,
+) -> Result<String, String> {
+    let topology = match answer {
+        Ok(topology) => topology,
+        Err(error) if error.kind == Kind::Unsupported => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    match topology {
+        Some(topology) => {
+            topology.validate().map_err(|error| error.to_string())?;
+            Ok(format!("{} cache group(s)", topology.cache_groups.len()))
+        }
+        None if layout_optional => Ok("no layout reported".to_string()),
+        None => Err("a pack with a structured pool gave no layout".to_string()),
+    }
 }
 
 /// Drive the pack through the contract.
@@ -326,6 +358,26 @@ pub fn run(pack: &dyn Pack, manifest: &PackManifest, case: &Case, report: &mut R
                 Ok(format!("live memory {memory}"))
             }),
     );
+    if capabilities.kv_participation {
+        let kv = instance.kv_capabilities();
+        // CONTRACT.md section 7: a pack with an opaque pool has no layout to
+        // give, and a managed pack's KV participant may register it itself.
+        let layout_optional = manifest.is_managed()
+            || kv
+                .as_ref()
+                .is_ok_and(|kv| kv.metadata_mode != KvMetadataMode::Structured);
+        report.record(
+            "kv.capabilities",
+            ok(kv).and_then(|kv| {
+                kv.validate().map_err(|error| error.to_string())?;
+                Ok(format!("{:?}, {:?} metadata", kv.tier, kv.metadata_mode))
+            }),
+        );
+        report.record(
+            "kv.topology",
+            kv_layout_check(instance.kv_topology(), layout_optional),
+        );
+    }
     let estimate_id = ids.next();
     report.record(
         "request-memory",
@@ -480,5 +532,60 @@ fn cancelled_stream(run: &StreamRun) -> Result<String, String> {
             "the stream ran to completion ({} chunks) after cancel",
             run.chunks
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn topology(cache_groups: Value) -> KvTopology {
+        serde_json::from_value(json!({
+            "abi_version": {"major": 1, "minor": 0},
+            "model_fingerprint": "sha256:model",
+            "cache_groups": cache_groups,
+        }))
+        .unwrap()
+    }
+
+    fn one_group() -> Value {
+        json!([{
+            "group_id": "attention",
+            "layers": [{"index": 0}],
+            "geometry": {
+                "kind": "opaque",
+                "layout_id": "test",
+                "block_size_tokens": null,
+                "bytes_per_block": null,
+            },
+            "policy": {"kind": "full_attention"},
+        }])
+    }
+
+    #[test]
+    fn a_valid_layout_passes_and_an_invalid_one_fails() {
+        for layout_optional in [false, true] {
+            assert_eq!(
+                kv_layout_check(Ok(Some(topology(one_group()))), layout_optional),
+                Ok("1 cache group(s)".to_string())
+            );
+            assert!(kv_layout_check(Ok(Some(topology(json!([])))), layout_optional).is_err());
+        }
+    }
+
+    #[test]
+    fn no_layout_passes_only_where_the_contract_allows_it() {
+        let unsupported = || Err(CallError::new(Kind::Unsupported, "no layout"));
+        assert!(kv_layout_check(unsupported(), true).is_ok());
+        assert!(kv_layout_check(Ok(None), true).is_ok());
+        assert!(kv_layout_check(unsupported(), false).is_err());
+        assert!(kv_layout_check(Ok(None), false).is_err());
+    }
+
+    #[test]
+    fn any_other_failure_fails() {
+        let failed = kv_layout_check(Err(CallError::new(Kind::Backend, "it broke")), true);
+        assert!(failed.unwrap_err().contains("it broke"));
     }
 }
