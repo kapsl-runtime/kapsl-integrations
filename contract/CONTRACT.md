@@ -91,7 +91,8 @@ Every backend implements the same methods on either transport.
 
 - A backend *must* implement every method marked "always", and *must*
   implement an optional method exactly when it declares the capability. A
-  declared method that answers "unsupported" fails conformance.
+  declared method that answers "unsupported" fails conformance. The one
+  exception is `kv_topology` (section 7).
 - `streaming` requires `cancellation`.
 - `memory_reporting` is required.
 
@@ -214,6 +215,14 @@ starts it again with a fresh admission.
 A backend that shares the engine's KV memory declares `kv_participation` and
 implements the KV reports.
 
+- `kv_capabilities` says how the backend takes part: its tier, who owns the
+  cache, and whether the engine sees the cache's layout.
+- `kv_topology` gives the layout of the loaded model's cache. A backend whose
+  pool is opaque to the engine (`metadata_mode: opaque`) has no layout to give
+  and answers "unsupported"; in process, the report `null` says the same. So
+  may a managed backend whose KV participant registers the layout itself over
+  the KV connection. An in-process backend with a structured pool answers the
+  layout.
 - Out of process, the backend registers as a KV participant over the
   connection the engine passes at initialize (`kv_connection`), and follows the
   registration, lease, resize and detach rules of `kapsl-kv-abi`.

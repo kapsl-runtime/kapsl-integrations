@@ -10,7 +10,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kapsl_engine_api::{BinaryTensorPacket, InferenceRequest, MemoryReport};
+use kapsl_engine_api::{
+    BinaryTensorPacket, InferenceRequest, KvBackendCapabilities, KvTopology, MemoryReport,
+};
 use kapsl_managed_abi::{
     read_frame, write_frame, Admission, Command, Descriptor, DeviceAssignment, Envelope, ErrorCode,
     Failure, Initialize, Input, InstanceIdentity, Output, Request, Response, StreamProgress,
@@ -690,6 +692,20 @@ impl Instance for ManagedInstance {
     fn batching_policy(&mut self) -> CallResult<()> {
         match self.client.call(Command::BatchingPolicy)? {
             Response::BatchingPolicy { .. } => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn kv_capabilities(&mut self) -> CallResult<KvBackendCapabilities> {
+        match self.client.call(Command::KvCapabilities)? {
+            Response::KvCapabilities { capabilities } => Ok(capabilities),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn kv_topology(&mut self) -> CallResult<Option<KvTopology>> {
+        match self.client.call(Command::KvTopology)? {
+            Response::KvTopology { topology } => Ok(Some(topology)),
             other => Err(unexpected(&other)),
         }
     }

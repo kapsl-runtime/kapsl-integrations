@@ -35,6 +35,7 @@ The kit prints one line per check: `PASS` or `FAIL`, the check id, and a detail.
 | `reports.before-load`, `infer.before-load-fails` | Reports work before load; inference does not. |
 | `planned-memory`, `planned-memory.allocates-nothing` | Planning reports memory without allocating it. |
 | `load`, `load.twice-fails`, `reports.loaded` | Load works once; model info, metrics and memory reports are valid afterwards. |
+| `kv.capabilities`, `kv.topology` | With `kv_participation`: the pack says how it takes part in the engine's KV memory and gives the layout of its cache. Both reports are validated. "unsupported" (in process also the report `null`) is accepted for the layout from a pack with an opaque pool and from a managed pack (CONTRACT.md section 7). |
 | `request-memory` | Per-request memory estimates are valid. |
 | `infer`, `infer.concurrent` | Inference returns the expected output, also with concurrent requests when declared. |
 | `infer-batch` | A batch returns one result per request (when declared). |

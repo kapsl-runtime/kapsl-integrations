@@ -178,7 +178,9 @@ class ManagedBackend(abc.ABC):
 
     async def kv_topology(self) -> Mapping[str, Any]:
         """The loaded model's KV topology, as kapsl-kv-abi's JSON. Needs the
-        `kv_participation` capability."""
+        `kv_participation` capability. Keep this answer, unsupported, for a
+        pool that is opaque to the engine and for a backend whose KV
+        participant registers the layout itself."""
         raise Failure.unsupported("this backend does not implement kv_topology")
 
     @abc.abstractmethod

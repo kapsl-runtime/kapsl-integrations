@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use kapsl_kv_abi::{KvMemoryDomain, KvProvisioningGrant};
 use kapsl_managed_adapter::child::{reserve_loopback_port, ServerProcess};
-use kapsl_managed_adapter::kapsl_engine_api::{EngineMetrics, EngineModelInfo, MemoryReport};
+use kapsl_managed_adapter::kapsl_engine_api::{
+    EngineMetrics, EngineModelInfo, KvBackendCapabilities, MemoryReport,
+};
 use kapsl_managed_adapter::kapsl_managed_abi::{
     Admission, BatchingMode, BatchingPolicy, Capabilities, Descriptor, ErrorCode, Failure,
     Initialize, InstanceIdentity, Method, Output, Request, MANAGED_BACKEND_PROTOCOL_VERSION,
@@ -333,7 +335,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
                 memory_reporting: true,
                 concurrent_inference: true,
                 openai_wire: true,
-                kv_participation: false,
+                kv_participation: true,
             },
             methods: [
                 Describe,
@@ -348,6 +350,8 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
                 Metrics,
                 ModelInfo,
                 BatchingPolicy,
+                KvCapabilities,
+                KvTopology,
                 Health,
                 Unload,
                 Shutdown,
@@ -515,6 +519,22 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
             framework: Some(BACKEND.to_string()),
             model_version: None,
             peak_concurrency: None,
+        })
+    }
+
+    /// vLLM's cache is a pool the engine owns. With `live_resize` the pool
+    /// is mapped in pieces, so that it can grow and shrink while it serves.
+    /// The layout is what vLLM's connector registers with the KV control
+    /// plane when the server starts, so `kv_topology` has none to give
+    /// (CONTRACT.md section 7).
+    async fn kv_capabilities(&self) -> Result<KvBackendCapabilities, Failure> {
+        let live_resize = lock(&self.configured)
+            .as_ref()
+            .is_some_and(|config| config.settings.live_resize.is_some());
+        Ok(if live_resize {
+            KvBackendCapabilities::cuda_vmm_shared_pool()
+        } else {
+            KvBackendCapabilities::cuda_ipc_shared_pool()
         })
     }
 
