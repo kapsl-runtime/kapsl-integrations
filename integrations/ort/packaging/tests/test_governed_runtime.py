@@ -168,6 +168,30 @@ class GovernedRuntimeTests(unittest.TestCase):
                     governed_runtime.compatible_recipe(recorded, current, value)
                 )
 
+    def test_the_committed_adapter_manifest_is_covered_by_the_lock(self) -> None:
+        # A change to the adapter's Cargo.toml makes every governed pack
+        # refuse to package until the lock reviews the new manifest. The
+        # lock does not hold the manifest the runtime was built with, but
+        # each reviewed transition starts from it.
+        locks = json.loads(
+            (
+                governed_runtime.ORT_ROOT / "runtime/governed-runtimes.lock.json"
+            ).read_text()
+        )
+        transitions = locks.get("adapter_manifest_compatibility", [])
+        if not transitions:
+            self.skipTest("no reviewed transition names the build manifest")
+        builds = {entry["build_sha256"] for entry in transitions}
+        self.assertEqual(len(builds), 1, "one governed runtime build per lock")
+        reviewed = builds | {entry["packaging_sha256"] for entry in transitions}
+        current = governed_runtime.recipe_identity()["adapter.Cargo.toml"]
+        self.assertIn(
+            current,
+            reviewed,
+            "integrations/ort/Cargo.toml changed: add a reviewed adapter_manifest_compatibility "
+            "entry to runtime/governed-runtimes.lock.json for it",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

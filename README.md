@@ -55,17 +55,22 @@ does not introduce RPC, CUDA IPC, Base64 tensors, or an additional copy.
 
 ## llama.cpp topology
 
-The llama.cpp pack also moved without changing its runtime process boundary.
-It stays loaded in the Kapsl process behind the llama.cpp-specific ABI v1
-table:
+The llama.cpp pack stays loaded in the Kapsl process and exports the native
+backend contract, the `kapsl_backend_v1` table, as the ORT pack does. Its
+shared-pool profile takes the engine's KV pool through the `kapsl-kv-native`
+host extension:
 
 ```text
 Kapsl GpuDevicePool
         |
-        | KapslLlamaCppApiV1 host callbacks (shared-pool profile)
+        | kapsl-kv-native v1 (host extension of kapsl_backend_v1)
         v
 in-process llama.cpp pack -> Kapsl llama.cpp fork external KV pool
 ```
+
+The engine releases up to 0.3.2 load the older llama.cpp-only table,
+`kapsl_llama_cpp_backend_v1`, which this pack no longer exports. Their packs
+are built from the commit the engine pins.
 
 The engine still packages and signs the llama.cpp packs. Its release workflow
 builds this crate from an exact commit pinned in the engine's

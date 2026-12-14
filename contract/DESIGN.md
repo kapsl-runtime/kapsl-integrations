@@ -138,7 +138,7 @@ refused.
 | Backend | Transport today | What changes |
 |---|---|---|
 | ONNX Runtime | native, `kapsl_backend_v1` | Nothing but conformance and the published manifest. Its provider settings become pack settings. |
-| llama.cpp | native, but the older llama-only table `kapsl_llama_cpp_backend_v1` (JSON requests, shared KV through llama-only host callbacks, no `describe` or `infer_batch`) | Move to `kapsl_backend_v1` and take the shared KV pool through `kapsl-kv-native`. |
+| llama.cpp | native, `kapsl_backend_v1`; the shared KV pool through `kapsl-kv-native` (#82). Until then the older llama-only table `kapsl_llama_cpp_backend_v1` (JSON requests, shared KV through llama-only host callbacks, no `describe` or `infer_batch`) | Done. A CUDA pack still has its weights and workspace placed by llama.cpp's own allocator, so it cannot claim governed device allocation yet. |
 | vLLM | none: the engine launches `vllm.entrypoints.openai.api_server` itself, calls the connector's planner, and proxies HTTP | A managed adapter in `integrations/vllm`: planning becomes `planned_memory`, launch becomes `load`, the HTTP proxy becomes `infer` / `infer_stream`. The KV connector inside vLLM stays as it is. |
 | SGLang | none: the engine launches `kapsl_sglang_adapter.launch` with SGLang flags and sizes its KV pool from `config.json` | A managed adapter in `integrations/sglang`, with the sizing moved into `planned_memory`. |
 
