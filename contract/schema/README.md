@@ -21,7 +21,9 @@ The checker runs the schema, then these rules, which a JSON Schema cannot
 express:
 
 - `accelerator_requirements.kind` equals `accelerator_profile`.
-- A native pack for `cuda` or `tensorrt` uses the governed device allocator.
+- A native pack for `cuda` or `tensorrt` uses the governed device allocator,
+  or declares `memory_behavior.device_allocation: "backend"`: it allocates its
+  device memory itself. A pack that uses the governed allocator does not.
 - `memory_behavior.synchronize_before_free` requires the governed device
   allocator; a scoped device allocator requires
   `memory_behavior.allocation_scope`.

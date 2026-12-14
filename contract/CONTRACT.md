@@ -145,6 +145,10 @@ decides whether it gets it.
   `KapslBackendHostV1`, and be returned with the same allocation id and
   pointer. Device work *must* be synchronized before unload or shutdown lets
   that memory be reused.
+- Native: an accelerator pack without `governed_device_allocator` declares
+  `memory_behavior.device_allocation: "backend"`. It allocates its device
+  memory itself, *must* report every such allocation as `backend-managed`, and
+  is held to the admitted amounts like any other pack.
 - Managed: every load and request carries an engine-issued admission grant. The
   adapter *must* refuse work whose grant is missing or does not match, and
   *must not* create, enlarge or transfer grants.

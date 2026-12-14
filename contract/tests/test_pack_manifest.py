@@ -104,6 +104,20 @@ class PackRejected(unittest.TestCase):
             pack["memory_behavior"]["synchronize_before_free"] = False
         self.assert_rejected("native-pack.json", change, "governed device allocator")
 
+    def test_native_accelerator_pack_may_own_its_device_memory(self):
+        pack = example("native-pack.json")
+        pack["capabilities"]["governed_device_allocator"] = False
+        pack["memory_behavior"]["synchronize_before_free"] = False
+        pack["memory_behavior"]["device_allocation"] = "backend"
+        self.assertEqual(checker.check_pack(pack), [])
+
+    def test_governed_pack_does_not_own_its_device_memory(self):
+        self.assert_rejected(
+            "native-pack.json",
+            lambda p: p["memory_behavior"].update(device_allocation="backend"),
+            "does not allocate its device memory itself",
+        )
+
     def test_entrypoint_and_licenses_are_signed(self):
         self.assert_rejected(
             "native-pack.json", lambda p: p["files"].pop("lib/libexample_native.so"), "entrypoint"
