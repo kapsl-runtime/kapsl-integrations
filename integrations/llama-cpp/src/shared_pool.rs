@@ -1,138 +1,135 @@
-//! Adapter that hands Kapsl core's runtime-owned shared KV pool to llama.cpp
-//! as an external KV pool. Compiled only into shared-pool packs.
+//! Adapt the versioned native KV extension to llama.cpp's external pool.
 
 use kapsl_backend_abi::*;
+use kapsl_kv_abi::native::*;
 use kapsl_llm::gguf_backend::{
     GgufExternalKvPool, GgufExternalKvPoolFactory, GgufExternalKvPoolGeometry,
 };
 use llama_cpp_sys_2::{llama_kapsl_kv_pool_desc, LLAMA_KAPSL_KV_DTYPE_F16};
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Copy)]
-pub(crate) struct SharedPoolHost {
-    pub(crate) user_data: usize,
-    pub(crate) create: KapslCreateSharedPoolFn,
-    pub(crate) destroy: KapslDestroySharedPoolFn,
-    pub(crate) bytes: KapslSharedPoolBytesFn,
+struct Host {
+    table: KapslNativeKvHostV1,
+    request: AtomicU64,
+    pending_destroy: Mutex<Vec<u64>>,
 }
 
-struct SharedPoolBridge {
-    descriptor: KapslSharedPoolDescriptorV1,
-    host_user_data: usize,
-    destroy: KapslDestroySharedPoolFn,
-}
+// The extension is immutable and its owner-bound callbacks are valid across
+// worker threads until the synchronous adapter shutdown completes.
+unsafe impl Send for Host {}
+unsafe impl Sync for Host {}
 
-unsafe impl Send for SharedPoolBridge {}
+#[derive(Clone)]
+pub(crate) struct SharedPoolHost(Arc<Host>);
 
-impl Drop for SharedPoolBridge {
+pub(crate) struct RequestScope<'a>(&'a AtomicU64);
+impl Drop for RequestScope<'_> {
     fn drop(&mut self) {
-        // SAFETY: the core callback context remains live through pack shutdown,
-        // and this is the one matching destroy for the successful create call.
-        unsafe {
-            (self.destroy)(
-                self.host_user_data as *mut c_void,
-                self.descriptor.pool_context,
-            );
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+impl SharedPoolHost {
+    pub(crate) unsafe fn query(config: &KapslBackendConfigV1) -> Result<Self, (i32, String)> {
+        let ext = KapslBackendHostExtensionsV1::from_base(config.host).ok_or_else(|| {
+            (
+                KAPSL_STATUS_UNSUPPORTED,
+                "shared KV requires host extension discovery".into(),
+            )
+        })?;
+        let pointer = ext.query_extension.unwrap()(
+            ext.extension_user_data,
+            KapslSlice::from_bytes(KAPSL_NATIVE_KV_EXTENSION_NAME),
+            KAPSL_NATIVE_KV_VERSION,
+        );
+        let table = KapslNativeKvHostV1::from_ptr(pointer).ok_or_else(|| {
+            (
+                KAPSL_STATUS_UNSUPPORTED,
+                "missing or incompatible kapsl-kv-native v1".into(),
+            )
+        })?;
+        if (table.model_id, table.replica_id, table.device_id)
+            != (config.model_id, config.replica_id, config.device_id)
+        {
+            return Err((
+                KAPSL_STATUS_INVALID_ARGUMENT,
+                "native KV host owner differs from adapter configuration".into(),
+            ));
+        }
+        Ok(Self(Arc::new(Host {
+            table: *table,
+            request: AtomicU64::new(0),
+            pending_destroy: Mutex::default(),
+        })))
+    }
+
+    // The fork calls reserve on its worker thread, without passing an ABI
+    // request id. This profile handles one request at a time, including batches.
+    pub(crate) fn enter(&self, id: u64) -> Result<RequestScope<'_>, (i32, String)> {
+        if id == 0
+            || self
+                .0
+                .request
+                .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Err((
+                KAPSL_STATUS_INVALID_ARGUMENT,
+                "native KV requires one active nonzero request ID".into(),
+            ));
+        }
+        Ok(RequestScope(&self.0.request))
+    }
+
+    pub(crate) fn ensure_released(&self) -> Result<(), (i32, String)> {
+        if self
+            .0
+            .pending_destroy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            Ok(())
+        } else {
+            Err((
+                KAPSL_STATUS_BACKEND_ERROR,
+                "native KV pool destruction is still pending".into(),
+            ))
         }
     }
-}
 
-unsafe fn shared_bridge<'a>(user_data: *mut c_void) -> Option<&'a SharedPoolBridge> {
-    if user_data.is_null() {
-        None
-    } else {
-        // SAFETY: the bridge Box is the external pool's drop guard and therefore
-        // outlives the llama context that invokes these callbacks.
-        Some(unsafe { &*(user_data as *const SharedPoolBridge) })
+    pub(crate) fn retry_destroy(&self) -> Result<(), (i32, String)> {
+        let t = &self.0.table;
+        let mut pending = self
+            .0
+            .pending_destroy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.retain(|id| unsafe {
+            t.destroy_pool.unwrap()(t.user_data, *id) != KAPSL_KV_STATUS_OK
+        });
+        if pending.is_empty() {
+            Ok(())
+        } else {
+            Err((
+                KAPSL_STATUS_BACKEND_ERROR,
+                "native KV pool destruction is still pending".into(),
+            ))
+        }
     }
-}
 
-unsafe extern "C" fn bridge_reserve(
-    user_data: *mut c_void,
-    session_id: u64,
-    tokens_needed: u32,
-    block_table_device_out: *mut *mut u32,
-    blocks_out: *mut u32,
-) -> bool {
-    unsafe { shared_bridge(user_data) }
-        .and_then(|bridge| bridge.descriptor.reserve.map(|callback| (bridge, callback)))
-        .is_some_and(|(bridge, callback)| unsafe {
-            callback(
-                bridge.descriptor.pool_context,
-                session_id,
-                tokens_needed,
-                block_table_device_out,
-                blocks_out,
-            ) != 0
-        })
-}
-
-unsafe extern "C" fn bridge_reserve_sequence(
-    user_data: *mut c_void,
-    sequence_id: u64,
-    tokens_needed: u32,
-    block_table_device_out: *mut *mut u32,
-    blocks_out: *mut u32,
-) -> bool {
-    unsafe { shared_bridge(user_data) }
-        .and_then(|bridge| {
-            bridge
-                .descriptor
-                .reserve_sequence
-                .map(|callback| (bridge, callback))
-        })
-        .is_some_and(|(bridge, callback)| unsafe {
-            callback(
-                bridge.descriptor.pool_context,
-                sequence_id,
-                tokens_needed,
-                block_table_device_out,
-                blocks_out,
-            ) != 0
-        })
-}
-
-unsafe extern "C" fn bridge_commit_sequences(
-    user_data: *mut c_void,
-    block_table_device_out: *mut *mut u32,
-) -> bool {
-    unsafe { shared_bridge(user_data) }
-        .and_then(|bridge| {
-            bridge
-                .descriptor
-                .commit_sequences
-                .map(|callback| (bridge, callback))
-        })
-        .is_some_and(|(bridge, callback)| unsafe {
-            callback(bridge.descriptor.pool_context, block_table_device_out) != 0
-        })
-}
-
-unsafe extern "C" fn bridge_release(user_data: *mut c_void, sequence_id: u64) {
-    if let Some((bridge, callback)) = unsafe { shared_bridge(user_data) }
-        .and_then(|bridge| bridge.descriptor.release.map(|callback| (bridge, callback)))
-    {
-        unsafe { callback(bridge.descriptor.pool_context, sequence_id) };
+    pub(crate) fn factory(&self) -> GgufExternalKvPoolFactory {
+        let host = self.clone();
+        Arc::new(move |geometry| host.create(geometry))
     }
-}
 
-unsafe extern "C" fn bridge_touch(user_data: *mut c_void, sequence_id: u64) -> bool {
-    unsafe { shared_bridge(user_data) }
-        .and_then(|bridge| bridge.descriptor.touch.map(|callback| (bridge, callback)))
-        .is_some_and(|(bridge, callback)| unsafe {
-            callback(bridge.descriptor.pool_context, sequence_id) != 0
-        })
-}
-
-fn checked_u32(value: usize, field: &str) -> Result<u32, String> {
-    u32::try_from(value).map_err(|_| format!("{field} exceeds llama.cpp ABI range"))
-}
-
-pub(crate) fn external_pool_factory(host: SharedPoolHost) -> GgufExternalKvPoolFactory {
-    Arc::new(move |geometry: GgufExternalKvPoolGeometry| {
-        let wire_geometry = KapslSharedPoolGeometryV1 {
-            struct_size: std::mem::size_of::<KapslSharedPoolGeometryV1>() as u32,
+    fn create(&self, geometry: GgufExternalKvPoolGeometry) -> Result<GgufExternalKvPool, String> {
+        self.retry_destroy().map_err(|(_, message)| message)?;
+        let wire_geometry = KapslKvGeometryV1 {
+            struct_size: std::mem::size_of::<KapslKvGeometryV1>() as u32,
             device_id: checked_u32(geometry.device_id, "device id")?,
             requested_blocks: u64::try_from(geometry.requested_blocks)
                 .map_err(|_| "requested blocks exceed Kapsl ABI range".to_string())?,
@@ -148,68 +145,40 @@ pub(crate) fn external_pool_factory(host: SharedPoolHost) -> GgufExternalKvPoolF
                 "per-sequence block count",
             )?,
             model_fingerprint: geometry.model_fingerprint,
+            flags: 0,
+            reserved: 0,
         };
-        let mut descriptor = KapslSharedPoolDescriptorV1 {
-            struct_size: 0,
-            pool_context: std::ptr::null_mut(),
-            device_base: std::ptr::null_mut(),
-            addressable_blocks: 0,
-            block_table_device: std::ptr::null_mut(),
-            block_table_layer_stride: 0,
-            block_table_sequence_stride: 0,
-            sequence_slots: 0,
-            reserve: None,
-            reserve_sequence: None,
-            commit_sequences: None,
-            release: None,
-            touch: None,
-        };
-        let mut error = KapslOwnedBuffer::empty();
-        // SAFETY: all arguments are stack-owned for this synchronous host call.
-        let status = unsafe {
-            (host.create)(
-                host.user_data as *mut c_void,
-                &wire_geometry,
-                &mut descriptor,
-                &mut error,
-            )
-        };
-        if !error.ptr.is_null() {
-            return Err(
-                "host create_shared_pool returned an invalid cross-allocator error buffer"
-                    .to_string(),
-            );
+
+        let t = &self.0.table;
+        if !wire_geometry.is_well_formed() || t.device_id != wire_geometry.device_id {
+            return Err("invalid native KV geometry or device".into());
         }
-        if status != KAPSL_STATUS_OK {
-            return Err(format!(
-                "host create_shared_pool failed with status {status}"
-            ));
+        let mut out = std::mem::MaybeUninit::zeroed();
+        let status =
+            unsafe { t.create_pool.unwrap()(t.user_data, &wire_geometry, out.as_mut_ptr()) };
+        if status != KAPSL_KV_STATUS_OK {
+            return Err(format!("native KV pool creation returned {status}"));
         }
-        if descriptor.struct_size < std::mem::size_of::<KapslSharedPoolDescriptorV1>() as u32
-            || descriptor.pool_context.is_null()
-            || descriptor.device_base.is_null()
-        {
-            if !descriptor.pool_context.is_null() {
-                unsafe { (host.destroy)(host.user_data as *mut c_void, descriptor.pool_context) };
-            }
-            return Err("host returned an incomplete shared-pool descriptor".to_string());
-        }
-        let num_blocks = match u32::try_from(descriptor.addressable_blocks) {
-            Ok(blocks) => blocks,
-            Err(_) => {
-                // SAFETY: create succeeded, so its descriptor requires exactly
-                // one matching destroy even though it cannot be represented by
-                // llama.cpp's u32 block-count ABI.
-                unsafe { (host.destroy)(host.user_data as *mut c_void, descriptor.pool_context) };
-                return Err("shared pool has more than u32::MAX addressable blocks".to_string());
-            }
-        };
-        let bridge = Box::new(SharedPoolBridge {
-            descriptor,
-            host_user_data: host.user_data,
-            destroy: host.destroy,
+        let descriptor: KapslKvPoolV1 = unsafe { out.assume_init() };
+        let bridge = Box::new(Bridge {
+            host: self.clone(),
+            pool: descriptor.pool_id,
+            slots: descriptor.sequence_slots,
+            sequences: Mutex::default(),
+            next_sequence: AtomicU64::new(1),
+            release_failed: AtomicBool::new(false),
         });
-        let bridge_pointer = (&*bridge as *const SharedPoolBridge).cast_mut().cast();
+        if !descriptor.is_well_formed() {
+            return Err("host returned invalid native KV pool".into());
+        }
+        let num_blocks = checked_u32(
+            descriptor
+                .addressable_blocks
+                .try_into()
+                .map_err(|_| "KV block count exceeds usize")?,
+            "block count",
+        )?;
+        let bridge_pointer = (&*bridge as *const Bridge).cast_mut().cast();
         let raw = llama_kapsl_kv_pool_desc {
             user_data: bridge_pointer,
             device_id: wire_geometry.device_id,
@@ -227,161 +196,176 @@ pub(crate) fn external_pool_factory(host: SharedPoolHost) -> GgufExternalKvPoolF
             n_seq_slots: descriptor.sequence_slots,
             model_fingerprint: wire_geometry.model_fingerprint,
             reserve: Some(bridge_reserve),
-            reserve_seq: descriptor
-                .reserve_sequence
-                .map(|_| bridge_reserve_sequence as _),
-            commit_seq: descriptor
-                .commit_sequences
-                .map(|_| bridge_commit_sequences as _),
+            reserve_seq: Some(bridge_reserve_sequence),
+            commit_seq: Some(bridge_commit),
             release: Some(bridge_release),
-            touch: descriptor.touch.map(|_| bridge_touch as _),
+            touch: Some(bridge_touch),
             reserve_prefix: None,
             promote_prefix: None,
             needs_restore: None,
         };
-        let bytes_host = host;
-        let pool_context = descriptor.pool_context as usize;
-        let usage_bytes: Arc<dyn Fn() -> usize + Send + Sync> = Arc::new(move || {
-            // SAFETY: Kapsl core retains the host context through pack shutdown.
-            let bytes = unsafe {
-                (bytes_host.bytes)(
-                    bytes_host.user_data as *mut c_void,
-                    pool_context as *mut c_void,
-                )
-            };
-            usize::try_from(bytes).unwrap_or(usize::MAX)
+
+        let pool_id = bridge.pool;
+        let host = self.clone();
+        let usage = Arc::new(move || {
+            let t = &host.0.table;
+            let mut bytes = 0;
+            let status = unsafe { t.pool_bytes.unwrap()(t.user_data, pool_id, &mut bytes) };
+            if status == KAPSL_KV_STATUS_OK {
+                usize::try_from(bytes).unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            }
         });
-        // SAFETY: bridge owns the raw callback context and its Drop invokes the
-        // matching core destroy callback after llama.cpp releases the context.
-        unsafe { GgufExternalKvPool::from_raw(geometry, raw, bridge, usage_bytes) }
-    })
+        unsafe { GgufExternalKvPool::from_raw(geometry, raw, bridge, usage) }
+    }
+}
+
+struct Bridge {
+    host: SharedPoolHost,
+    pool: u64,
+    slots: u32,
+    // llama.cpp reuses sequence slots. The host requires fresh sequence ids.
+    sequences: Mutex<HashMap<u64, u64>>,
+    next_sequence: AtomicU64,
+    release_failed: AtomicBool,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        let t = &self.host.0.table;
+        if self.pool != 0
+            && unsafe { t.destroy_pool.unwrap()(t.user_data, self.pool) } != KAPSL_KV_STATUS_OK
+        {
+            self.host
+                .0
+                .pending_destroy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.pool);
+        }
+    }
+}
+
+fn checked_u32(value: usize, field: &str) -> Result<u32, String> {
+    u32::try_from(value).map_err(|_| format!("{field} exceeds the llama.cpp ABI range"))
+}
+
+impl Bridge {
+    unsafe fn reserve(
+        &self,
+        key: u64,
+        slot: u32,
+        tokens: u32,
+        flags: u32,
+        table_out: *mut *mut u32,
+        blocks: *mut u32,
+    ) -> bool {
+        if self.release_failed.load(Ordering::Acquire)
+            || slot >= self.slots
+            || table_out.is_null()
+            || blocks.is_null()
+        {
+            return false;
+        }
+        let host = &self.host.0;
+        let t = &host.table;
+        let mut seqs = self.sequences.lock().unwrap_or_else(|e| e.into_inner());
+        let sequence = *seqs
+            .entry(key)
+            .or_insert_with(|| self.next_sequence.fetch_add(1, Ordering::Relaxed));
+        let req = KapslKvReserveRequestV1 {
+            struct_size: std::mem::size_of::<KapslKvReserveRequestV1>() as u32,
+            flags,
+            model_id: t.model_id,
+            replica_id: t.replica_id,
+            request_id: host.request.load(Ordering::Acquire),
+            sequence_id: sequence,
+            sequence_slot: slot,
+            tokens_needed: tokens,
+        };
+        if !req.is_well_formed() {
+            return false;
+        }
+        let mut out = std::mem::MaybeUninit::zeroed();
+        if t.reserve.unwrap()(t.user_data, self.pool, &req, out.as_mut_ptr()) != KAPSL_KV_STATUS_OK
+        {
+            return false;
+        }
+        let result = out.assume_init();
+        if result.struct_size < std::mem::size_of::<KapslKvReservationV1>() as u32
+            || result.block_table_device.is_null()
+            || result.logical_blocks == 0
+        {
+            return false;
+        }
+        *table_out = result.block_table_device;
+        *blocks = result.logical_blocks;
+        true
+    }
+}
+
+unsafe extern "C" fn bridge_reserve(
+    ctx: *mut c_void,
+    key: u64,
+    tokens: u32,
+    table: *mut *mut u32,
+    blocks: *mut u32,
+) -> bool {
+    ctx.cast::<Bridge>()
+        .as_ref()
+        .is_some_and(|b| b.reserve(key, 0, tokens, KAPSL_KV_RESERVE_UPLOAD, table, blocks))
+}
+unsafe extern "C" fn bridge_reserve_sequence(
+    ctx: *mut c_void,
+    key: u64,
+    tokens: u32,
+    table: *mut *mut u32,
+    blocks: *mut u32,
+) -> bool {
+    let Ok(slot) = u32::try_from(key) else {
+        return false;
+    };
+    ctx.cast::<Bridge>()
+        .as_ref()
+        .is_some_and(|b| b.reserve(key, slot, tokens, 0, table, blocks))
+}
+unsafe extern "C" fn bridge_commit(ctx: *mut c_void, table: *mut *mut u32) -> bool {
+    let Some(b) = ctx.cast::<Bridge>().as_ref() else {
+        return false;
+    };
+    let t = &b.host.0.table;
+    !b.release_failed.load(Ordering::Acquire)
+        && !table.is_null()
+        && t.commit.unwrap()(t.user_data, b.pool, table) == KAPSL_KV_STATUS_OK
+}
+unsafe extern "C" fn bridge_release(ctx: *mut c_void, key: u64) {
+    let Some(b) = ctx.cast::<Bridge>().as_ref() else {
+        return;
+    };
+    let t = &b.host.0.table;
+    let mut seqs = b.sequences.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&id) = seqs.get(&key) {
+        if t.release.unwrap()(t.user_data, b.pool, id) == KAPSL_KV_STATUS_OK {
+            seqs.remove(&key);
+        } else {
+            // llama.cpp's release callback returns void. Retire this bridge
+            // so that a reused slot cannot inherit the old sequence.
+            b.release_failed.store(true, Ordering::Release);
+        }
+    }
+}
+unsafe extern "C" fn bridge_touch(ctx: *mut c_void, key: u64) -> bool {
+    let Some(b) = ctx.cast::<Bridge>().as_ref() else {
+        return false;
+    };
+    let t = &b.host.0.table;
+    let seqs = b.sequences.lock().unwrap_or_else(|e| e.into_inner());
+    !b.release_failed.load(Ordering::Acquire)
+        && seqs
+            .get(&key)
+            .is_some_and(|id| t.touch.unwrap()(t.user_data, b.pool, *id) == KAPSL_KV_STATUS_OK)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-
-    struct AdapterHostState {
-        creates: AtomicUsize,
-        destroys: AtomicUsize,
-        addressable_blocks: AtomicU64,
-    }
-
-    unsafe extern "C" fn adapter_reserve(
-        _pool_context: *mut c_void,
-        _session_id: u64,
-        _tokens_needed: u32,
-        _block_table_device_out: *mut *mut u32,
-        _blocks_out: *mut u32,
-    ) -> u32 {
-        1
-    }
-
-    unsafe extern "C" fn adapter_commit(
-        _pool_context: *mut c_void,
-        _block_table_device_out: *mut *mut u32,
-    ) -> u32 {
-        1
-    }
-
-    unsafe extern "C" fn adapter_release(_pool_context: *mut c_void, _sequence_id: u64) {}
-
-    unsafe extern "C" fn adapter_create(
-        user_data: *mut c_void,
-        geometry: *const KapslSharedPoolGeometryV1,
-        descriptor_out: *mut KapslSharedPoolDescriptorV1,
-        _error_out: *mut KapslOwnedBuffer,
-    ) -> i32 {
-        let state = unsafe { &*(user_data as *const AdapterHostState) };
-        let geometry = unsafe { &*geometry };
-        state.creates.fetch_add(1, AtomicOrdering::SeqCst);
-        let configured_blocks = state.addressable_blocks.load(AtomicOrdering::SeqCst);
-        let addressable_blocks = if configured_blocks == 0 {
-            geometry.requested_blocks
-        } else {
-            configured_blocks
-        };
-        unsafe {
-            descriptor_out.write(KapslSharedPoolDescriptorV1 {
-                struct_size: std::mem::size_of::<KapslSharedPoolDescriptorV1>() as u32,
-                pool_context: user_data,
-                device_base: std::ptr::dangling_mut::<c_void>(),
-                addressable_blocks,
-                block_table_device: std::ptr::dangling_mut::<u32>(),
-                block_table_layer_stride: geometry.max_blocks_per_sequence,
-                block_table_sequence_stride: geometry
-                    .num_layers
-                    .saturating_mul(geometry.max_blocks_per_sequence),
-                sequence_slots: geometry.max_sequences,
-                reserve: Some(adapter_reserve),
-                reserve_sequence: Some(adapter_reserve),
-                commit_sequences: Some(adapter_commit),
-                release: Some(adapter_release),
-                touch: None,
-            });
-        }
-        KAPSL_STATUS_OK
-    }
-
-    unsafe extern "C" fn adapter_destroy(user_data: *mut c_void, _pool_context: *mut c_void) {
-        let state = unsafe { &*(user_data as *const AdapterHostState) };
-        state.destroys.fetch_add(1, AtomicOrdering::SeqCst);
-    }
-
-    unsafe extern "C" fn adapter_bytes(_user_data: *mut c_void, _pool_context: *mut c_void) -> u64 {
-        4096
-    }
-
-    fn adapter_geometry() -> GgufExternalKvPoolGeometry {
-        GgufExternalKvPoolGeometry {
-            device_id: 0,
-            requested_blocks: 64,
-            block_size_tokens: 16,
-            num_layers: 8,
-            num_kv_heads: 4,
-            key_head_dim: 64,
-            value_head_dim: 64,
-            max_sequences: 2,
-            max_blocks_per_sequence: 32,
-            model_fingerprint: 0xC0DE,
-        }
-    }
-
-    fn adapter_host(state: &AdapterHostState) -> SharedPoolHost {
-        SharedPoolHost {
-            user_data: (state as *const AdapterHostState) as usize,
-            create: adapter_create,
-            destroy: adapter_destroy,
-            bytes: adapter_bytes,
-        }
-    }
-
-    #[test]
-    fn external_pool_adapter_destroys_the_core_pool_with_its_guard() {
-        let state = AdapterHostState {
-            creates: AtomicUsize::new(0),
-            destroys: AtomicUsize::new(0),
-            addressable_blocks: AtomicU64::new(0),
-        };
-        let pool = external_pool_factory(adapter_host(&state))(adapter_geometry())
-            .expect("valid core descriptor");
-        assert_eq!(state.creates.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(state.destroys.load(AtomicOrdering::SeqCst), 0);
-        drop(pool);
-        assert_eq!(state.destroys.load(AtomicOrdering::SeqCst), 1);
-    }
-
-    #[test]
-    fn external_pool_adapter_cleans_up_unrepresentable_block_counts() {
-        let state = AdapterHostState {
-            creates: AtomicUsize::new(0),
-            destroys: AtomicUsize::new(0),
-            addressable_blocks: AtomicU64::new(u64::from(u32::MAX) + 1),
-        };
-        let result = external_pool_factory(adapter_host(&state))(adapter_geometry());
-        assert!(result.is_err());
-        assert_eq!(state.creates.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(state.destroys.load(AtomicOrdering::SeqCst), 1);
-    }
-}
+mod tests;

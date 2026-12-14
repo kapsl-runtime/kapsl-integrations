@@ -20,6 +20,7 @@ cuda12 = ["kapsl-llm/gguf-cuda"]
 # crates. Keeping it distinct preserves the published native-KV rollback pack.
 external-pool-contract = [
     "dep:llama-cpp-sys-2",
+    "dep:kapsl-kv-abi",
     "kapsl-llm/gguf-external-kv",
 ]
 cuda12-shared-pool = [
@@ -29,7 +30,8 @@ cuda12-shared-pool = [
 
 [dependencies]
 futures = "0.3"
-kapsl-backend-abi = "=0.2.0"
+kapsl-backend-abi = "=0.2.1"
+kapsl-kv-abi = { version = "=0.6.2", optional = true }
 kapsl-engine-api = "=0.3.0"
 kapsl-llm = { version = "=0.5.0", default-features = false, features = ["gguf"] }
 llama-cpp-sys-2 = { package = "kapsl-llama-cpp-sys-2", version = "=0.1.146-kapsl.3", optional = true }

@@ -1,29 +1,15 @@
-//! Pooled GGUF tasks (embed, rerank, classify) behind the backend-neutral
-//! `kapsl_backend_v1` function table.
-//!
-//! Generation keeps the legacy `kapsl_llama_cpp_backend_v1` table, which is
-//! built around llama.cpp's KV cache. Pooled tasks have no KV state, so they
-//! use the standard tensor ABI instead: Kapsl core selects this table only
-//! when the signed pack manifest declares the `kapsl-backend-v1` adapter
-//! contract for the model's task. Both tables live in the same library, so a
-//! process that serves a chat model and an embedding model loads llama.cpp
-//! once.
-//!
-//! Only the CPU pack exports this table. Accelerator packs on the standard ABI
-//! must route device memory through the governed allocator, and llama.cpp's
-//! CUDA buffers do not support that yet.
+//! Native tensor ABI for GGUF generation and pooled inference.
 
-use crate::cancellation::{
-    spawn_monitor, ActiveCancellations, CancellationProbe, CancellationRegistration,
-};
+use crate::cancellation::{spawn_monitor, ActiveCancellations, CancellationRegistration};
 use crate::ffi::{clear_output, json_error, path_from_slice, with_ffi_error, write_output};
 use crate::logger::HostLogger;
+use futures::StreamExt;
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{
-    BinaryTensorPacket, CancellationToken, Engine as _, EngineError, InferenceRequest,
-    MemoryDomain, MemoryReport, NamedTensor, RequestMetadata, TensorDtype,
+    BatchingMode, BinaryTensorPacket, Engine, EngineError, InferenceRequest, MemoryDomain,
+    MemoryReport, NamedTensor, RequestMetadata, TensorDtype,
 };
-use kapsl_llm::{GgufPooledBackend, GgufPooledConfig};
+use kapsl_llm::{GgufBackend, GgufPooledBackend, GgufPooledConfig};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,73 +17,66 @@ use std::sync::{Arc, RwLock};
 
 /// Signed backend identity (`backend` in the pack manifest).
 const BACKEND: &str = "llama-cpp";
-/// The only profile that exports this table.
-const PROFILE: &str = "cpu";
-/// Upper bound on tensor rank accepted from the host.
+const ACCELERATOR: bool = cfg!(any(feature = "cuda12", kapsl_llama_external_pool_sdk));
+const PROFILE: &str = if ACCELERATOR { "cuda12" } else { "cpu" };
 const MAX_TENSOR_RANK: usize = 32;
-
-const CAPABILITIES: u64 = KAPSL_BACKEND_CAP_CPU
-    | KAPSL_BACKEND_CAP_STREAMING
+const MAX_BATCH_REQUESTS: usize = 32;
+const CAPABILITIES: u64 = (if ACCELERATOR {
+    KAPSL_BACKEND_CAP_CUDA
+} else {
+    KAPSL_BACKEND_CAP_CPU
+}) | KAPSL_BACKEND_CAP_STREAMING
+    | KAPSL_BACKEND_CAP_BATCHING
     | KAPSL_BACKEND_CAP_CANCELLATION
     | KAPSL_BACKEND_CAP_MEMORY_REPORTING
-    | KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE;
+    | (if cfg!(kapsl_llama_external_pool_sdk) {
+        KAPSL_BACKEND_CAP_KV_PARTICIPANT
+    } else {
+        KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE
+    });
+const FORMATS: [&str; 1] = ["gguf"];
+const TASKS: &[&str] = if ACCELERATOR {
+    &["generate"]
+} else {
+    &["classify", "embed", "generate", "rerank"]
+};
+const MODEL_TYPES: &[&str] = if ACCELERATOR {
+    &["causal-lm"]
+} else {
+    &["causal-lm", "embedding", "seq-classifier"]
+};
 
-/// Formats and tasks this table serves. They must equal the signed pack
-/// manifest's `formats` and `tasks`; the host rejects any difference.
-pub(crate) const FORMATS: [&str; 1] = ["gguf"];
-pub(crate) const TASKS: [&str; 3] = ["classify", "embed", "rerank"];
-
-struct PooledPack {
+struct Pack {
     runtime: tokio::runtime::Runtime,
-    backend: RwLock<GgufPooledBackend>,
-    cancellations: ActiveCancellations,
+    backend: RwLock<Box<dyn Engine>>,
+    #[cfg(kapsl_llama_external_pool_sdk)]
+    pool_host: crate::shared_pool::SharedPoolHost,
+    cancellations: Arc<ActiveCancellations>,
     monitor_stop: Arc<AtomicBool>,
     monitor: Option<std::thread::JoinHandle<()>>,
     logger: HostLogger,
 }
 
-impl PooledPack {
-    fn register_request(
-        &self,
-        request_id: u64,
-        context: *mut c_void,
-        callback: Option<KapslRequestCancelledFn>,
-        request: &mut InferenceRequest,
-    ) -> CancellationRegistration {
-        let token = CancellationToken::new();
-        request.cancellation = Some(token.clone());
-        self.cancellations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                request_id,
-                CancellationProbe {
-                    context: context as usize,
-                    callback,
-                    token,
-                },
-            );
-        CancellationRegistration {
-            request_id,
-            active: Arc::clone(&self.cancellations),
-        }
-    }
-
+impl Pack {
     fn stop(&mut self) {
         self.backend
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .unload();
+        #[cfg(kapsl_llama_external_pool_sdk)]
+        if let Err((_, message)) = self.pool_host.retry_destroy() {
+            self.logger.emit(KAPSL_LOG_ERROR, &message);
+        }
         self.monitor_stop.store(true, Ordering::Release);
         if let Some(monitor) = self.monitor.take() {
             let _ = monitor.join();
         }
         self.logger
-            .emit(KAPSL_LOG_INFO, "shut down pooled llama.cpp backend");
+            .emit(KAPSL_LOG_INFO, "shut down llama.cpp backend");
     }
 }
 
-unsafe fn pooled<'a>(handle: *mut c_void) -> Result<&'a PooledPack, (i32, String)> {
+unsafe fn pack_state<'a>(handle: *mut c_void) -> Result<&'a Pack, (i32, String)> {
     if handle.is_null() {
         return Err((
             KAPSL_STATUS_INVALID_ARGUMENT,
@@ -105,7 +84,7 @@ unsafe fn pooled<'a>(handle: *mut c_void) -> Result<&'a PooledPack, (i32, String
         ));
     }
     // SAFETY: handles originate from `initialize` and live until `shutdown`.
-    Ok(unsafe { &*(handle as *mut PooledPack) })
+    Ok(unsafe { &*(handle as *mut Pack) })
 }
 
 /// Invalid requests map to `INVALID_ARGUMENT` so the host answers them as
@@ -130,10 +109,12 @@ fn write_json<T: serde::Serialize>(
         .map_err(|status| (status, format!("null {label} output")))
 }
 
-/// The CPU pack never owns device memory: report every row on the host.
-fn host_memory(mut report: MemoryReport) -> MemoryReport {
-    for allocation in &mut report.allocations {
-        allocation.domain = MemoryDomain::Host;
+/// The SDK reports GGUF allocations on the device even for CPU builds.
+fn profile_memory(mut report: MemoryReport) -> MemoryReport {
+    if !ACCELERATOR {
+        for allocation in &mut report.allocations {
+            allocation.domain = MemoryDomain::Host;
+        }
     }
     report
 }
@@ -152,7 +133,7 @@ fn dtype_from_abi(dtype: u32) -> Result<TensorDtype, (i32, String)> {
         other => {
             return Err((
                 KAPSL_STATUS_UNSUPPORTED,
-                format!("pooled llama.cpp pack does not accept tensor dtype {other}"),
+                format!("llama.cpp pack does not accept tensor dtype {other}"),
             ))
         }
     })
@@ -331,32 +312,27 @@ fn owned_result(name: &str, packet: BinaryTensorPacket) -> KapslInferenceResultV
     }
 }
 
-/// Run one wire request and return its output tensor and name.
-unsafe fn run_request(
-    pack: &PooledPack,
-    request: *const KapslInferenceRequestV1,
-) -> Result<(String, BinaryTensorPacket), (i32, String)> {
-    // SAFETY: forwarded from the ABI caller.
-    let (wire, mut decoded) = unsafe { request_from_wire(request) }?;
-    let _registration = pack.register_request(
-        wire.request_id,
-        wire.cancellation_context,
-        wire.is_cancelled,
-        &mut decoded,
-    );
-    let backend = pack
-        .backend
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let name = backend
+fn output_name(engine: &dyn Engine) -> String {
+    engine
         .model_info()
         .and_then(|info| info.output_names.into_iter().next())
-        .unwrap_or_else(|| "output".to_string());
-    let packet = backend.infer(&decoded).map_err(engine_status)?;
-    Ok((name, packet))
+        .unwrap_or_else(|| "output".into())
 }
 
-// ─── ABI entry points ─────────────────────────────────────────────────────────
+fn run_request(
+    _pack: &Pack,
+    backend: &dyn Engine,
+    decoded: &InferenceRequest,
+    registration: &CancellationRegistration,
+    _id: u64,
+) -> Result<(String, BinaryTensorPacket), (i32, String)> {
+    registration.check()?;
+    #[cfg(kapsl_llama_external_pool_sdk)]
+    let _scope = _pack.pool_host.enter(_id)?;
+    let packet = backend.infer(decoded).map_err(engine_status)?;
+    registration.check()?;
+    Ok((output_name(backend), packet))
+}
 
 unsafe extern "C" fn describe(
     descriptor_out: *mut KapslOwnedBuffer,
@@ -372,6 +348,7 @@ unsafe extern "C" fn describe(
                     "backend": BACKEND,
                     "profiles": [PROFILE],
                     "formats": FORMATS,
+                    "model_types": MODEL_TYPES,
                     "tasks": TASKS,
                     "backend_abi": KAPSL_BACKEND_ABI_VERSION,
                     "wire_format": KAPSL_BACKEND_WIRE_FORMAT_TENSORS_V1,
@@ -413,7 +390,7 @@ unsafe extern "C" fn initialize(
                 return Err((
                     KAPSL_STATUS_UNSUPPORTED,
                     format!(
-                        "pooled llama.cpp table serves profile `{PROFILE}`, not `{}`",
+                        "llama.cpp table serves profile `{PROFILE}`, not `{}`",
                         String::from_utf8_lossy(profile)
                     ),
                 ));
@@ -421,7 +398,8 @@ unsafe extern "C" fn initialize(
             if config.require_governed_device_memory != 0 {
                 return Err((
                     KAPSL_STATUS_UNSUPPORTED,
-                    "the CPU llama.cpp pack owns no device memory to govern".to_string(),
+                    "this llama.cpp runtime cannot route all device allocations through the host"
+                        .to_string(),
                 ));
             }
             let manifest: serde_json::Value = serde_json::from_slice(
@@ -433,8 +411,56 @@ unsafe extern "C" fn initialize(
                     format!("decode model manifest JSON: {error}"),
                 )
             })?;
-            let pooled_config = GgufPooledConfig::from_manifest_json(&manifest)
-                .map_err(|message| (KAPSL_STATUS_INVALID_ARGUMENT, message))?;
+            let options = config.options_json.as_bytes().unwrap_or_default();
+            if !options.is_empty() {
+                let settings: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_slice(options).map_err(|e| {
+                        (
+                            KAPSL_STATUS_INVALID_ARGUMENT,
+                            format!("invalid pack settings: {e}"),
+                        )
+                    })?;
+                if let Some(key) = settings.keys().next() {
+                    return Err((
+                        KAPSL_STATUS_INVALID_ARGUMENT,
+                        format!("unknown llama.cpp setting: {key}"),
+                    ));
+                }
+            }
+            #[cfg(kapsl_llama_external_pool_sdk)]
+            let pool_host = crate::shared_pool::SharedPoolHost::query(config)?;
+            let device_id = config.device_id as usize;
+            let task = manifest.get("task").and_then(serde_json::Value::as_str);
+            let generate = match task.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(task) => task.eq_ignore_ascii_case("generate"),
+                None => {
+                    manifest
+                        .get("model_type")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("causal-lm")
+                }
+            };
+
+            let (backend, task_name): (Box<dyn Engine>, &str) = if generate {
+                #[cfg(kapsl_llama_external_pool_sdk)]
+                let engine = GgufBackend::new_cuda_external_kv_pool(device_id, pool_host.factory());
+                #[cfg(not(kapsl_llama_external_pool_sdk))]
+                let engine = GgufBackend::new_on_device(device_id);
+                (Box::new(engine), "generate")
+            } else {
+                if ACCELERATOR {
+                    return Err((
+                        KAPSL_STATUS_UNSUPPORTED,
+                        "CUDA GGUF packs serve generation".into(),
+                    ));
+                }
+                let pooled_config = GgufPooledConfig::from_manifest_json(&manifest)
+                    .map_err(|message| (KAPSL_STATUS_INVALID_ARGUMENT, message))?;
+                let task_name = pooled_config.task.as_str();
+                let backend = GgufPooledBackend::new(device_id, pooled_config);
+                (Box::new(backend), task_name)
+            };
+
             let logger = if config.host.is_null() {
                 HostLogger {
                     user_data: 0,
@@ -442,7 +468,9 @@ unsafe extern "C" fn initialize(
                 }
             } else {
                 let host = &*config.host;
-                if host.struct_size < std::mem::size_of::<KapslBackendHostV1>() as u32 {
+                if host.struct_size < std::mem::size_of::<KapslBackendHostV1>() as u32
+                    || host.abi_version != KAPSL_BACKEND_ABI_VERSION
+                {
                     return Err((
                         KAPSL_STATUS_INCOMPATIBLE_ABI,
                         "host callback table is smaller than ABI v1".to_string(),
@@ -461,10 +489,10 @@ unsafe extern "C" fn initialize(
                 .map_err(|error| {
                     (
                         KAPSL_STATUS_BACKEND_ERROR,
-                        format!("create pooled llama.cpp runtime: {error}"),
+                        format!("create llama.cpp runtime: {error}"),
                     )
                 })?;
-            let cancellations = ActiveCancellations::default();
+            let cancellations = Arc::new(ActiveCancellations::default());
             let monitor_stop = Arc::new(AtomicBool::new(false));
             let monitor = spawn_monitor(Arc::clone(&cancellations), Arc::clone(&monitor_stop))
                 .map_err(|error| {
@@ -475,17 +503,13 @@ unsafe extern "C" fn initialize(
                 })?;
             logger.emit(
                 KAPSL_LOG_INFO,
-                &format!(
-                    "initialized pooled llama.cpp backend for GGUF {}",
-                    pooled_config.task.as_str()
-                ),
+                &format!("initialized llama.cpp backend for GGUF {task_name}"),
             );
-            let pack = PooledPack {
+            let pack = Pack {
                 runtime,
-                backend: RwLock::new(GgufPooledBackend::new(
-                    config.device_id as usize,
-                    pooled_config,
-                )),
+                backend: RwLock::new(backend),
+                #[cfg(kapsl_llama_external_pool_sdk)]
+                pool_host,
                 cancellations,
                 monitor_stop,
                 monitor: Some(monitor),
@@ -506,7 +530,7 @@ unsafe extern "C" fn planned_memory(
     unsafe { clear_output(report_out) };
     unsafe {
         with_ffi_error(error_out, || {
-            let pack = pooled(handle)?;
+            let pack = pack_state(handle)?;
             let path = path_from_slice(model_path)?;
             let report = pack
                 .backend
@@ -514,7 +538,7 @@ unsafe extern "C" fn planned_memory(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .planned_memory(&path)
                 .map_err(engine_status)?;
-            write_json(report_out, &host_memory(report), "memory report")
+            write_json(report_out, &profile_memory(report), "memory report")
         })
     }
 }
@@ -526,16 +550,26 @@ unsafe extern "C" fn load_model(
 ) -> i32 {
     unsafe {
         with_ffi_error(error_out, || {
-            let pack = pooled(handle)?;
+            let pack = pack_state(handle)?;
             let path = path_from_slice(model_path)?;
             pack.logger.emit(
                 KAPSL_LOG_INFO,
-                &format!("loading pooled GGUF model {}", path.display()),
+                &format!("loading GGUF model {}", path.display()),
             );
             let mut backend = pack
                 .backend
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match backend.health_check() {
+                Ok(()) => {
+                    return Err((
+                        KAPSL_STATUS_BACKEND_ERROR,
+                        "unload the current GGUF model before loading again".into(),
+                    ))
+                }
+                Err(EngineError::ModelNotLoaded) => {}
+                Err(e) => return Err(engine_status(e)),
+            }
             pack.runtime
                 .block_on(backend.load(&path))
                 .map_err(engine_status)
@@ -552,14 +586,14 @@ unsafe extern "C" fn planned_request_memory(
     unsafe { clear_output(report_out) };
     unsafe {
         with_ffi_error(error_out, || {
-            let pack = pooled(handle)?;
+            let pack = pack_state(handle)?;
             let (_, decoded) = request_from_wire(request)?;
             let report = pack
                 .backend
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .planned_request_memory(&decoded);
-            write_json(report_out, &host_memory(report), "request memory report")
+            write_json(report_out, &profile_memory(report), "request memory report")
         })
     }
 }
@@ -582,11 +616,88 @@ unsafe extern "C" fn infer(
                     "null inference result output".to_string(),
                 ));
             }
-            let pack = pooled(handle)?;
-            let (name, packet) = run_request(pack, request)?;
+            let pack = pack_state(handle)?;
+            let backend = pack.backend.read().unwrap_or_else(|e| e.into_inner());
+            let (wire, mut decoded) = request_from_wire(request)?;
+            let registration = pack
+                .cancellations
+                .register(std::iter::once((&wire, &mut decoded)))?;
+            let (name, packet) =
+                run_request(pack, &**backend, &decoded, &registration, wire.request_id)?;
             *result_out = owned_result(&name, packet);
             Ok(())
         })
+    }
+}
+
+struct BatchResults(Vec<KapslInferenceResultV1>);
+
+impl Drop for BatchResults {
+    fn drop(&mut self) {
+        for item in &mut self.0 {
+            unsafe { release_result(std::ptr::null_mut(), item) };
+        }
+    }
+}
+
+unsafe extern "C" fn infer_batch(
+    handle: *mut c_void,
+    batch: *const KapslInferenceBatchV1,
+    out: *mut KapslInferenceBatchResultV1,
+    error: *mut KapslOwnedBuffer,
+) -> i32 {
+    with_ffi_error(error, || {
+        let out = out
+            .as_mut()
+            .ok_or_else(|| (KAPSL_STATUS_INVALID_ARGUMENT, "null batch result".into()))?;
+        *out = KapslInferenceBatchResultV1::empty();
+        let pack = pack_state(handle)?;
+        let batch = batch
+            .as_ref()
+            .ok_or_else(|| (KAPSL_STATUS_INVALID_ARGUMENT, "null batch".into()))?;
+        if batch.struct_size < std::mem::size_of::<KapslInferenceBatchV1>() as u32
+            || batch.requests.is_null()
+            || !(1..=MAX_BATCH_REQUESTS).contains(&(batch.request_count as usize))
+        {
+            return Err((
+                KAPSL_STATUS_INVALID_ARGUMENT,
+                "invalid GGUF batch header or request count".into(),
+            ));
+        }
+        let backend = pack.backend.read().unwrap_or_else(|e| e.into_inner());
+        let mut requests = std::slice::from_raw_parts(batch.requests, batch.request_count as usize)
+            .iter()
+            .map(|req| request_from_wire(req))
+            .collect::<Result<Vec<_>, _>>()?;
+        let registration = pack
+            .cancellations
+            .register(requests.iter_mut().map(|(wire, request)| (&*wire, request)))?;
+        let mut results = Box::new(BatchResults(Vec::with_capacity(requests.len())));
+        for (wire, req) in &requests {
+            let (name, packet) =
+                run_request(pack, &**backend, req, &registration, wire.request_id)?;
+            results.0.push(owned_result(&name, packet));
+        }
+        registration.check()?;
+        *out = KapslInferenceBatchResultV1 {
+            struct_size: std::mem::size_of::<KapslInferenceBatchResultV1>() as u32,
+            result_count: batch.request_count,
+            results: results.0.as_ptr(),
+            owner_context: Box::into_raw(results).cast(),
+        };
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn release_batch_result(
+    _handle: *mut c_void,
+    out: *mut KapslInferenceBatchResultV1,
+) {
+    if let Some(out) = out.as_mut() {
+        if !out.owner_context.is_null() {
+            drop(Box::from_raw(out.owner_context.cast::<BatchResults>()));
+        }
+        *out = KapslInferenceBatchResultV1::empty();
     }
 }
 
@@ -605,23 +716,37 @@ unsafe extern "C" fn infer_stream(
                     "stream callback is required".to_string(),
                 )
             })?;
-            let pack = pooled(handle)?;
-            let request_id = if request.is_null() {
-                0
-            } else {
-                (*request).request_id
-            };
-            // A pooled task produces its whole output at once: one chunk.
-            let (name, packet) = run_request(pack, request)?;
-            let mut result = owned_result(&name, packet);
-            let status = callback(user_data, request_id, &result);
-            release_result(handle, &mut result);
-            if status != KAPSL_STATUS_OK {
-                return Err((
-                    KAPSL_STATUS_CANCELLED,
-                    "stream consumer cancelled request".to_string(),
-                ));
-            }
+            let pack = pack_state(handle)?;
+            let backend = pack.backend.read().unwrap_or_else(|e| e.into_inner());
+            let (wire, mut decoded) = request_from_wire(request)?;
+            let registration = pack
+                .cancellations
+                .register(std::iter::once((&wire, &mut decoded)))?;
+            registration.check()?;
+            #[cfg(kapsl_llama_external_pool_sdk)]
+            let _scope = pack.pool_host.enter(wire.request_id)?;
+            let name = output_name(&**backend);
+            let token = decoded.cancellation.as_ref().expect("registered");
+            let mut stream = backend.infer_stream(&decoded);
+            pack.runtime.block_on(async {
+                while let Some(item) = stream.next().await {
+                    if token.is_cancelled() {
+                        continue;
+                    }
+                    let mut result = owned_result(&name, item.map_err(engine_status)?);
+                    let status = callback(user_data, wire.request_id, &result);
+                    release_result(handle, &mut result);
+                    if status != KAPSL_STATUS_OK {
+                        token.cancel();
+                        while stream.next().await.is_some() {}
+                        return Err((
+                            status,
+                            format!("GGUF stream consumer returned status {status}"),
+                        ));
+                    }
+                }
+                registration.check()
+            })?;
             Ok(())
         })
     }
@@ -629,19 +754,8 @@ unsafe extern "C" fn infer_stream(
 
 unsafe extern "C" fn cancel(handle: *mut c_void, request_id: u64) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| unsafe {
-        let pack = pooled(handle)?;
-        let active = pack
-            .cancellations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(probe) = active.get(&request_id) else {
-            return Err((
-                KAPSL_STATUS_INVALID_ARGUMENT,
-                "unknown request id".to_string(),
-            ));
-        };
-        probe.token.cancel();
-        Ok(())
+        let pack = pack_state(handle)?;
+        pack.cancellations.cancel(request_id)
     }));
     match result {
         Ok(Ok(())) => KAPSL_STATUS_OK,
@@ -658,13 +772,12 @@ unsafe extern "C" fn actual_memory(
     unsafe { clear_output(report_out) };
     unsafe {
         with_ffi_error(error_out, || {
-            let pack = pooled(handle)?;
-            let report = pack
-                .backend
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .actual_memory();
-            write_json(report_out, &host_memory(report), "memory report")
+            let pack = pack_state(handle)?;
+            let backend = pack.backend.read().unwrap_or_else(|e| e.into_inner());
+            #[cfg(kapsl_llama_external_pool_sdk)]
+            pack.pool_host.ensure_released()?;
+            let report = backend.actual_memory();
+            write_json(report_out, &profile_memory(report), "memory report")
         })
     }
 }
@@ -677,7 +790,7 @@ unsafe extern "C" fn metrics(
     unsafe { clear_output(report_out) };
     unsafe {
         with_ffi_error(error_out, || {
-            let pack = pooled(handle)?;
+            let pack = pack_state(handle)?;
             let metrics = pack
                 .backend
                 .read()
@@ -696,21 +809,56 @@ unsafe extern "C" fn model_info(
     unsafe { clear_output(report_out) };
     unsafe {
         with_ffi_error(error_out, || {
-            let pack = pooled(handle)?;
+            let pack = pack_state(handle)?;
             let info = pack
                 .backend
                 .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(|e| e.into_inner())
                 .model_info()
-                .ok_or_else(|| {
-                    (
-                        KAPSL_STATUS_BACKEND_ERROR,
-                        "pooled GGUF model is not loaded".to_string(),
-                    )
-                })?;
+                .unwrap_or_else(|| kapsl_engine_api::EngineModelInfo {
+                    input_names: vec![],
+                    input_shapes: vec![],
+                    input_dtypes: vec![],
+                    output_names: vec![],
+                    output_shapes: vec![],
+                    output_dtypes: vec![],
+                    framework: Some("gguf".into()),
+                    model_version: None,
+                    peak_concurrency: None,
+                });
             write_json(report_out, &info, "model info")
         })
     }
+}
+
+unsafe extern "C" fn kv_capabilities(
+    handle: *mut c_void,
+    out: *mut KapslOwnedBuffer,
+    error: *mut KapslOwnedBuffer,
+) -> i32 {
+    clear_output(out);
+    with_ffi_error(error, || {
+        let backend = pack_state(handle)?
+            .backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        write_json(out, &backend.kv_capabilities(), "KV capabilities")
+    })
+}
+
+unsafe extern "C" fn kv_topology(
+    handle: *mut c_void,
+    out: *mut KapslOwnedBuffer,
+    error: *mut KapslOwnedBuffer,
+) -> i32 {
+    clear_output(out);
+    with_ffi_error(error, || {
+        let backend = pack_state(handle)?
+            .backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        write_json(out, &backend.kv_topology(), "KV topology")
+    })
 }
 
 unsafe extern "C" fn batching_policy(
@@ -721,12 +869,27 @@ unsafe extern "C" fn batching_policy(
     unsafe { clear_output(report_out) };
     unsafe {
         with_ffi_error(error_out, || {
-            pooled(handle)?;
-            // Inputs are batched within a request; requests are not coalesced,
-            // so one caller's oversized input cannot fail another's request.
+            let backend = pack_state(handle)?
+                .backend
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let policy = backend.batching_policy();
+            let mode = match policy.mode {
+                BatchingMode::None => "none",
+                BatchingMode::Continuous => "continuous",
+                BatchingMode::Delegated => "delegated",
+                BatchingMode::RequestCoalescing => "request_coalescing",
+            };
+            let max_requests = if cfg!(kapsl_llama_external_pool_sdk) {
+                1
+            } else {
+                policy.max_requests
+            };
             write_json(
                 report_out,
-                &serde_json::json!({"mode": "none", "max_requests": 1}),
+                &serde_json::json!({
+                    "mode": mode, "max_requests": max_requests, "self_batches": backend.self_batches(),
+                }),
                 "batching policy",
             )
         })
@@ -736,12 +899,15 @@ unsafe extern "C" fn batching_policy(
 unsafe extern "C" fn health_check(handle: *mut c_void, error_out: *mut KapslOwnedBuffer) -> i32 {
     unsafe {
         with_ffi_error(error_out, || {
-            pooled(handle)?
+            match pack_state(handle)?
                 .backend
                 .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(|e| e.into_inner())
                 .health_check()
-                .map_err(engine_status)
+            {
+                Ok(()) | Err(EngineError::ModelNotLoaded) => Ok(()),
+                Err(e) => Err(engine_status(e)),
+            }
         })
     }
 }
@@ -749,11 +915,11 @@ unsafe extern "C" fn health_check(handle: *mut c_void, error_out: *mut KapslOwne
 unsafe extern "C" fn unload(handle: *mut c_void, error_out: *mut KapslOwnedBuffer) -> i32 {
     unsafe {
         with_ffi_error(error_out, || {
-            pooled(handle)?
-                .backend
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .unload();
+            let pack = pack_state(handle)?;
+            let mut backend = pack.backend.write().unwrap_or_else(|e| e.into_inner());
+            backend.unload();
+            #[cfg(kapsl_llama_external_pool_sdk)]
+            pack.pool_host.retry_destroy()?;
             Ok(())
         })
     }
@@ -765,7 +931,7 @@ unsafe extern "C" fn shutdown(handle: *mut c_void) {
     }
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         // SAFETY: shutdown consumes the handle exactly once.
-        let mut pack = Box::from_raw(handle as *mut PooledPack);
+        let mut pack = Box::from_raw(handle as *mut Pack);
         pack.stop();
     }));
 }
@@ -795,30 +961,38 @@ static API_V1: KapslBackendApiV1 = KapslBackendApiV1 {
     load_model: Some(load_model),
     planned_request_memory: Some(planned_request_memory),
     infer: Some(infer),
-    infer_batch: None,
+    infer_batch: Some(infer_batch),
     infer_stream: Some(infer_stream),
     cancel: Some(cancel),
     actual_memory: Some(actual_memory),
     metrics: Some(metrics),
     model_info: Some(model_info),
-    kv_capabilities: None,
-    kv_topology: None,
+    kv_capabilities: if cfg!(kapsl_llama_external_pool_sdk) {
+        Some(kv_capabilities)
+    } else {
+        None
+    },
+    kv_topology: if cfg!(kapsl_llama_external_pool_sdk) {
+        Some(kv_topology)
+    } else {
+        None
+    },
     batching_policy: Some(batching_policy),
     health_check: Some(health_check),
     unload: Some(unload),
     shutdown: Some(shutdown),
     release_result: Some(release_result),
-    release_batch_result: None,
+    release_batch_result: Some(release_batch_result),
     free_buffer: Some(crate::ffi::free_buffer),
 };
 
-/// Return the immutable backend-neutral ABI v1 table for pooled GGUF tasks.
+/// Return the immutable backend-neutral ABI v1 table for this GGUF profile.
 #[no_mangle]
 pub extern "C" fn kapsl_backend_v1() -> *const KapslBackendApiV1 {
     &API_V1
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "cuda12", kapsl_llama_external_pool_sdk))))]
 mod tests {
     use super::*;
 
@@ -836,7 +1010,7 @@ mod tests {
             api.capabilities & KAPSL_BACKEND_CAP_GOVERNED_DEVICE_ALLOCATOR,
             0
         );
-        assert_eq!(api.capabilities & KAPSL_BACKEND_CAP_BATCHING, 0);
+        assert_ne!(api.capabilities & KAPSL_BACKEND_CAP_BATCHING, 0);
     }
 
     #[test]
@@ -855,7 +1029,7 @@ mod tests {
         assert_eq!(descriptor["formats"], serde_json::json!(["gguf"]));
         assert_eq!(
             descriptor["tasks"],
-            serde_json::json!(["classify", "embed", "rerank"])
+            serde_json::json!(["classify", "embed", "generate", "rerank"])
         );
         assert_eq!(descriptor["execution_mode"], "native");
         assert_eq!(descriptor["governed_device_memory"], false);
@@ -895,9 +1069,14 @@ mod tests {
         let (status, handle) = initialize_status(&config(b"cpu", embed, 1));
         assert_eq!(status, KAPSL_STATUS_UNSUPPORTED);
         assert!(handle.is_null());
+    }
+
+    #[test]
+    fn cpu_standard_abi_initializes_generation() {
         let (status, handle) = initialize_status(&config(b"cpu", br#"{"task":"generate"}"#, 0));
-        assert_eq!(status, KAPSL_STATUS_INVALID_ARGUMENT);
-        assert!(handle.is_null());
+        assert_eq!(status, KAPSL_STATUS_OK);
+        assert!(!handle.is_null());
+        unsafe { shutdown(handle) };
     }
 
     #[test]
@@ -906,10 +1085,10 @@ mod tests {
         assert_eq!(status, KAPSL_STATUS_OK);
         assert!(!handle.is_null());
         let mut error = KapslOwnedBuffer::empty();
-        assert_ne!(
+        assert_eq!(
             unsafe { health_check(handle, &mut error) },
             KAPSL_STATUS_OK,
-            "an unloaded backend is unhealthy"
+            "an initialized backend is healthy"
         );
         if !error.ptr.is_null() {
             unsafe { crate::ffi::free_buffer(error) };

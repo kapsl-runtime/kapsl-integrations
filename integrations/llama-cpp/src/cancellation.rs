@@ -1,67 +1,165 @@
-//! Request cancellation: the probes registered for in-flight requests and the
-//! monitor thread that polls the host on their behalf.
+//! Track each ABI request until its final callback and backend work complete.
 
 use kapsl_backend_abi::*;
-use kapsl_engine_api::CancellationToken;
-use std::collections::HashMap;
+use kapsl_engine_api::{CancellationToken, InferenceRequest};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 
-#[derive(Clone)]
-pub(crate) struct CancellationProbe {
-    pub(crate) context: usize,
-    pub(crate) callback: Option<KapslRequestCancelledFn>,
-    pub(crate) token: CancellationToken,
+struct Run {
+    owner: ThreadId,
+    token: CancellationToken,
 }
 
-/// Probes for the requests currently inside an ABI call, keyed by request id.
-pub(crate) type ActiveCancellations = Arc<Mutex<HashMap<u64, CancellationProbe>>>;
-
-/// Unregisters its request's probe when the ABI call that created it returns.
-pub(crate) struct CancellationRegistration {
-    pub(crate) request_id: u64,
-    pub(crate) active: ActiveCancellations,
+struct Probe {
+    run: Arc<Run>,
+    context: usize,
+    callback: Option<KapslRequestCancelledFn>,
 }
 
-impl Drop for CancellationRegistration {
-    fn drop(&mut self) {
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.request_id);
+#[derive(Default)]
+struct Entries {
+    active: HashMap<u64, Probe>,
+    finished: HashSet<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct ActiveCancellations {
+    entries: Mutex<Entries>,
+    quiet: Condvar,
+}
+
+pub(crate) struct CancellationRegistration<'a> {
+    registry: &'a ActiveCancellations,
+    ids: Vec<u64>,
+    run: Arc<Run>,
+}
+
+impl CancellationRegistration<'_> {
+    pub(crate) fn check(&self) -> Result<(), (i32, String)> {
+        if self.run.token.is_cancelled() {
+            return Err((KAPSL_STATUS_CANCELLED, "GGUF request cancelled".into()));
+        }
+        Ok(())
     }
 }
 
-/// Start the thread that polls each active request's host callback and cancels
-/// its token once the host reports the request cancelled. It runs until `stop`
-/// is set.
+impl Drop for CancellationRegistration<'_> {
+    fn drop(&mut self) {
+        let mut entries = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in &self.ids {
+            entries.active.remove(id);
+            entries.finished.insert(*id);
+        }
+        self.registry.quiet.notify_all();
+    }
+}
+
+impl ActiveCancellations {
+    pub(crate) fn register<'a>(
+        &self,
+        requests: impl Iterator<Item = (&'a KapslInferenceRequestV1, &'a mut InferenceRequest)>,
+    ) -> Result<CancellationRegistration<'_>, (i32, String)> {
+        let requests: Vec<_> = requests.collect();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::new();
+        for (wire, _) in &requests {
+            if entries.active.contains_key(&wire.request_id) || !seen.insert(wire.request_id) {
+                return Err((
+                    KAPSL_STATUS_INVALID_ARGUMENT,
+                    format!("duplicate active request ID {}", wire.request_id),
+                ));
+            }
+        }
+        let run = Arc::new(Run {
+            owner: thread::current().id(),
+            token: CancellationToken::new(),
+        });
+        let mut ids = Vec::with_capacity(requests.len());
+        for (wire, decoded) in requests {
+            decoded.cancellation = Some(run.token.clone());
+            if wire
+                .is_cancelled
+                .is_some_and(|cb| unsafe { cb(wire.cancellation_context, wire.request_id) != 0 })
+            {
+                run.token.cancel();
+            }
+            entries.active.insert(
+                wire.request_id,
+                Probe {
+                    run: Arc::clone(&run),
+                    context: wire.cancellation_context as usize,
+                    callback: wire.is_cancelled,
+                },
+            );
+            ids.push(wire.request_id);
+        }
+        Ok(CancellationRegistration {
+            registry: self,
+            run,
+            ids,
+        })
+    }
+
+    pub(crate) fn cancel(&self, id: u64) -> Result<(), (i32, String)> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(probe) = entries.active.get(&id) else {
+            return if entries.finished.contains(&id) {
+                Ok(())
+            } else {
+                Err((
+                    KAPSL_STATUS_INVALID_ARGUMENT,
+                    format!("unknown GGUF request ID {id}"),
+                ))
+            };
+        };
+        let run = Arc::clone(&probe.run);
+        run.token.cancel();
+        // A callback on the inference thread must return before its request can drain.
+        if run.owner != thread::current().id() {
+            drop(
+                self.quiet
+                    .wait_while(entries, |entries| {
+                        entries
+                            .active
+                            .get(&id)
+                            .is_some_and(|p| Arc::ptr_eq(&p.run, &run))
+                    })
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn spawn_monitor(
-    active: ActiveCancellations,
+    registry: Arc<ActiveCancellations>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("kapsl-llama-cancel".to_string())
+    thread::Builder::new()
+        .name("kapsl-llama-cancel".into())
         .spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 {
-                    let active = active
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (request_id, probe) in active.iter() {
-                        let cancelled = probe.callback.is_some_and(|callback| {
-                            // SAFETY: the request context remains alive until
-                            // its synchronous ABI call unregisters this probe.
-                            unsafe { callback(probe.context as *mut c_void, *request_id) != 0 }
-                        });
-                        if cancelled {
-                            probe.token.cancel();
+                    // Unregistration takes this lock before returning the borrowed callback context.
+                    let entries = registry.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    for (id, probe) in &entries.active {
+                        if probe
+                            .callback
+                            .is_some_and(|cb| unsafe { cb(probe.context as *mut c_void, *id) != 0 })
+                        {
+                            probe.run.token.cancel();
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                thread::sleep(Duration::from_millis(2));
             }
         })
 }
