@@ -19,6 +19,11 @@
       "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
       "packaging_sha256": "33f71aad557b9caf93114309200d388381824df3cf4ad07bccc380a4451723d3",
       "reason": "Only the kapsl-llm pin changes from 0.4.0 to 0.4.1, so the workspace keeps one kapsl-llm with the llama.cpp pack, which needs 0.4.1 for the GGUF host-weight fix (kapsl-engine #360). 0.4.1 changes only GGUF placement reporting; the ONNX path is untouched. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
+    },
+    {
+      "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
+      "packaging_sha256": "86f4b8b539c502773a072ea777fabe4e83e380a0d508a11db445835161a00481",
+      "reason": "Only the kapsl-backend-abi pin changes from 0.2.0 to 0.2.1, so the workspace keeps one kapsl-backend-abi with the llama.cpp pack, which needs 0.2.1 for the host extensions of the native backend contract (kapsl-kv-native). 0.2.1 only adds those extension types; the ORT adapter uses none of them and its C ABI is unchanged. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
     }
   ],
   "profiles": {
