@@ -60,12 +60,24 @@ def pack_rules(pack: dict[str, Any]) -> list[str]:
 
     if pack["accelerator_requirements"]["kind"] != pack["accelerator_profile"]:
         errors.append("accelerator_requirements.kind must equal accelerator_profile")
+    # A pack that allocates its device memory itself says so; it reports
+    # those allocations as backend-managed, as every pack must.
+    owns_device_memory = behavior.get("device_allocation") == "backend"
     if (
         pack["execution_mode"] == "native"
         and pack["accelerator_profile"] != "cpu"
         and not governed
+        and not owns_device_memory
     ):
-        errors.append("a native accelerator pack must use the governed device allocator")
+        errors.append(
+            "a native accelerator pack must use the governed device allocator, "
+            'or declare memory_behavior.device_allocation "backend"'
+        )
+    if governed and owns_device_memory:
+        errors.append(
+            "a pack that uses the governed device allocator does not allocate "
+            "its device memory itself"
+        )
     if behavior["synchronize_before_free"] and not governed:
         errors.append("memory_behavior.synchronize_before_free requires the governed device allocator")
     if capabilities["scoped_device_allocator"] and "allocation_scope" not in behavior:
