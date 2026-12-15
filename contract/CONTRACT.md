@@ -68,10 +68,11 @@ engine never substitutes another backend for a named one.
 
 ### Running in a container
 
-A managed pack may run its entrypoint inside a container image, for a backend
-whose userland (CUDA libraries, Python, the server itself) is easier to ship as
-an image. The manifest's `container` object names the image. The transport,
-the methods and every rule below stay the same.
+From Kapsl 0.3.4, a managed pack may run its entrypoint inside a container
+image, for a backend whose userland (CUDA libraries, Python, the server itself)
+is easier to ship as an image. The manifest's `container` object names the
+image. The transport, the methods and every rule below stay the same. Earlier
+engines refuse a manifest with `container`.
 
 - `container.image` *must* pin the image by digest
   (`repository@sha256:<digest>`). The engine never runs an image by tag.

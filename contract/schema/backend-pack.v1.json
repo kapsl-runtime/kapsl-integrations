@@ -38,7 +38,7 @@
       "pattern": "^([A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?/)?[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)*@sha256:[0-9a-f]{64}$"
     },
     "container": {
-      "description": "Managed packs on Linux only: the engine runs the pack's entrypoint inside this image instead of as a plain child process, and starts and stops the container itself (CONTRACT.md, \"Running in a container\").",
+      "description": "Kapsl 0.3.4 and later, managed packs on Linux only: the engine runs the pack's entrypoint inside this image instead of as a plain child process, and starts and stops the container itself (CONTRACT.md, \"Running in a container\").",
       "type": "object",
       "properties": {
         "image": { "$ref": "#/$defs/pinnedImage" },
