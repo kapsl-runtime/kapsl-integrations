@@ -161,29 +161,31 @@ fn discovers_the_exact_owner_and_destroys_the_created_pool() {
     assert_eq!(state.destroys.load(Ordering::SeqCst), 2);
 }
 
-#[test]
-fn reservations_follow_engine_request_ids_and_reused_slots_get_fresh_sequences() {
-    let mut state = TestHost::default();
-    let host = SharedPoolHost(Arc::new(Host {
-        table: table(&mut state),
-        request: AtomicU64::default(),
-        pending_destroy: Mutex::default(),
-    }));
-    let mut bridge = Bridge {
-        host: host.clone(),
+fn bridge(state: &mut TestHost, slots: u32) -> Bridge {
+    Bridge {
+        host: SharedPoolHost(Arc::new(Host {
+            table: table(state),
+            requests: Mutex::default(),
+            pending_destroy: Mutex::default(),
+        })),
         pool: 7,
-        slots: 2,
+        slots,
         sequences: Mutex::default(),
         next_sequence: AtomicU64::new(1),
         release_failed: AtomicBool::new(false),
-    };
+    }
+}
+
+#[test]
+fn reused_slots_get_the_new_request_id_and_a_fresh_sequence() {
+    let mut state = TestHost::default();
+    let mut bridge = bridge(&mut state, 2);
+    let host = bridge.host.clone();
     let ctx = std::ptr::from_mut(&mut bridge).cast();
     let mut ptr = std::ptr::null_mut();
     let mut blocks = 0;
-    assert!(!unsafe { bridge_reserve_sequence(ctx, 1, 5, &mut ptr, &mut blocks) });
     for id in [91, 102] {
-        let _scope = host.enter(id).unwrap();
-        assert!(host.enter(id + 1).is_err());
+        let _binding = host.bind(1, id).unwrap();
         assert!(unsafe { bridge_reserve_sequence(ctx, 1, 5, &mut ptr, &mut blocks) });
         assert!(unsafe { bridge_commit(ctx, &mut ptr) });
         assert!(unsafe { bridge_touch(ctx, 1) });
@@ -200,4 +202,63 @@ fn reservations_follow_engine_request_ids_and_reused_slots_get_fresh_sequences()
         *state.releases.lock().unwrap(),
         [req[0].sequence_id, req[1].sequence_id]
     );
+}
+
+#[test]
+fn concurrent_requests_reserve_under_their_own_ids() {
+    let mut state = TestHost::default();
+    let mut bridge = bridge(&mut state, 3);
+    let host = bridge.host.clone();
+    let ctx = std::ptr::from_mut(&mut bridge).cast();
+    let mut ptr = std::ptr::null_mut();
+    let mut blocks = 0;
+    let first = host.bind(0, 91).unwrap();
+    let second = host.bind(1, 102).unwrap();
+    // Interleaved, as continuous batching does it.
+    for (slot, tokens) in [(0, 5), (1, 7), (0, 6), (1, 8)] {
+        assert!(unsafe { bridge_reserve_sequence(ctx, slot, tokens, &mut ptr, &mut blocks) });
+    }
+    // Ending one request leaves the other's slot bound.
+    drop(first);
+    assert!(!unsafe { bridge_reserve_sequence(ctx, 0, 7, &mut ptr, &mut blocks) });
+    assert!(unsafe { bridge_reserve_sequence(ctx, 1, 9, &mut ptr, &mut blocks) });
+    drop(second);
+    assert!(host.requests().is_empty());
+
+    let seen: Vec<_> = state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.request_id, r.sequence_slot, r.tokens_needed))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (91, 0, 5),
+            (102, 1, 7),
+            (91, 0, 6),
+            (102, 1, 8),
+            (102, 1, 9)
+        ]
+    );
+}
+
+#[test]
+fn a_slot_without_a_request_or_with_a_second_one_is_refused() {
+    let mut state = TestHost::default();
+    let mut bridge = bridge(&mut state, 2);
+    let host = bridge.host.clone();
+    let ctx = std::ptr::from_mut(&mut bridge).cast();
+    let mut ptr = std::ptr::null_mut();
+    let mut blocks = 0;
+    assert!(!unsafe { bridge_reserve_sequence(ctx, 1, 5, &mut ptr, &mut blocks) });
+    assert!(host.admission(0).is_err());
+    assert!(host.admission(91).is_ok());
+    let binding = host.bind(1, 91).unwrap();
+    assert!(host.bind(1, 102).is_err());
+    // The refused request must not have taken the slot over.
+    assert!(unsafe { bridge_reserve_sequence(ctx, 1, 5, &mut ptr, &mut blocks) });
+    drop(binding);
+    assert_eq!(state.requests.lock().unwrap()[0].request_id, 91);
 }
