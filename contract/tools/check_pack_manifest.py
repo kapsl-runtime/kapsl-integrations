@@ -98,6 +98,17 @@ def pack_rules(pack: dict[str, Any]) -> list[str]:
         errors.append("files_blake3 must list exactly the files in files")
     if pack["backend"] in pack.get("aliases", []):
         errors.append("aliases must not repeat the backend id")
+    if "container" in pack:
+        # The image brings the backend's userland; nothing runs on the host first.
+        if installer["kind"] == "bootstrap":
+            errors.append("a container pack installs by extracting; it has no bootstrap installer")
+        # Whether the KV pool's memory handles reach a process in a container
+        # is not verified yet, so a container pack does not take part.
+        if capabilities["kv_participation"] or pack.get("kv_mode") == "shared_pool":
+            errors.append(
+                "a container pack cannot take part in the engine's KV memory yet "
+                '(kv_participation, kv_mode "shared_pool")'
+            )
     settings_schema = pack.get("settings_schema")
     if settings_schema is not None:
         try:

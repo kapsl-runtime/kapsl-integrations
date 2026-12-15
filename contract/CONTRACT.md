@@ -31,7 +31,8 @@ entries alone.
   that does not.
 - `execution_mode` names the transport: `native` for a library loaded into the
   engine's process, `managed` for an executable the engine starts as a child
-  process.
+  process or, with `container`, inside a container (see "Running in a
+  container").
 - `backend` is the pack's id. It is opaque: the engine compares it with the id
   a user or model package names, never with a name built into the engine. An
   id is 1 to 128 characters of `a-z`, `0-9`, `-`, `_` and `.`, starting with a
@@ -64,6 +65,40 @@ Among those, the highest `priority` wins. Two remaining packs with the same
 `priority` and version are an error: the operator must name one. If nothing
 remains, the load fails and the error lists each rejected pack and why. The
 engine never substitutes another backend for a named one.
+
+### Running in a container
+
+A managed pack may run its entrypoint inside a container image, for a backend
+whose userland (CUDA libraries, Python, the server itself) is easier to ship as
+an image. The manifest's `container` object names the image. The transport,
+the methods and every rule below stay the same.
+
+- `container.image` *must* pin the image by digest
+  (`repository@sha256:<digest>`). The engine never runs an image by tag.
+  Installing the pack pulls the image by that digest; starting it never pulls.
+- The entrypoint is still a file of the signed pack, with its checksum in
+  `files`. The engine runs it inside the image, in place of the image's own
+  entrypoint and command, with the same arguments it gives a child process.
+  It *must* run in the image's userland.
+- The installed pack and the model package are mounted read-only, and the
+  replica's working directory read-write, at the same paths as on the host.
+  Every path the engine sends stays valid.
+- The container runs as the engine's user and group, without added
+  privileges, and has no network apart from loopback. Like every pack, it
+  *must* work offline.
+- The adapter speaks `kapsl-managed-v1` on the container's stdin and stdout.
+  Its stderr is the adapter log.
+- The container sees only the replica's GPUs, chosen by UUID. Inside, they are
+  numbered from 0 in the order of `devices` in initialize, and each
+  `device_id` the engine sends is that number.
+- The engine starts and stops the container. A stop is proven when the
+  container no longer exists; until then its memory counts as in use. The
+  adapter's shutdown rules do not change.
+- `container.shm_bytes` sizes the container's `/dev/shm` for a backend that
+  shares memory between its own processes.
+- In this version a container pack *must not* take part in the engine's KV
+  memory (`kv_participation`, `kv_mode: shared_pool`).
+- Containers are supported on Linux only, with Docker.
 
 ## 2. The methods
 
@@ -211,8 +246,8 @@ Both transports use the same error kinds:
 
 A native backend *must not* let a panic or exception cross the C boundary. A
 managed backend that crashes, hangs or breaks the protocol is stopped as a
-whole process group; the engine waits until its memory is really free and then
-starts it again with a fresh admission.
+whole process group, or as a whole container; the engine waits until its
+memory is really free and then starts it again with a fresh admission.
 
 ## 7. KV memory (optional)
 
