@@ -45,6 +45,11 @@ impl CancellationRegistration<'_> {
         }
         Ok(())
     }
+
+    /// Stops the remaining members of a batch that cannot succeed any more.
+    pub(crate) fn cancel(&self) {
+        self.run.token.cancel();
+    }
 }
 
 impl Drop for CancellationRegistration<'_> {

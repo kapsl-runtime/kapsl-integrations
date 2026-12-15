@@ -6,14 +6,16 @@ use crate::logger::HostLogger;
 use futures::StreamExt;
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{
-    BatchingMode, BinaryTensorPacket, Engine, EngineError, InferenceRequest, MemoryDomain,
-    MemoryReport, NamedTensor, RequestMetadata, TensorDtype,
+    BatchingMode, BinaryTensorPacket, Engine, EngineError, EngineStream, InferenceRequest,
+    MemoryDomain, MemoryReport, NamedTensor, RequestMetadata, TensorDtype,
 };
-use kapsl_llm::{GgufBackend, GgufPooledBackend, GgufPooledConfig};
+use kapsl_llm::GgufBackend;
+#[cfg(not(kapsl_llama_external_pool_sdk))]
+use kapsl_llm::{GgufPooledBackend, GgufPooledConfig};
 use std::ffi::c_void;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Signed backend identity (`backend` in the pack manifest).
 const BACKEND: &str = "llama-cpp";
@@ -29,10 +31,11 @@ const CAPABILITIES: u64 = (if ACCELERATOR {
     | KAPSL_BACKEND_CAP_BATCHING
     | KAPSL_BACKEND_CAP_CANCELLATION
     | KAPSL_BACKEND_CAP_MEMORY_REPORTING
+    | KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE
     | (if cfg!(kapsl_llama_external_pool_sdk) {
         KAPSL_BACKEND_CAP_KV_PARTICIPANT
     } else {
-        KAPSL_BACKEND_CAP_CONCURRENT_INFERENCE
+        0
     });
 const FORMATS: [&str; 1] = ["gguf"];
 const TASKS: &[&str] = if ACCELERATOR {
@@ -46,9 +49,16 @@ const MODEL_TYPES: &[&str] = if ACCELERATOR {
     &["causal-lm", "embedding", "seq-classifier"]
 };
 
+/// The shared-pool profile serves generation only, and needs the concrete type
+/// to tie each request to its KV slot.
+#[cfg(kapsl_llama_external_pool_sdk)]
+type PackBackend = GgufBackend;
+#[cfg(not(kapsl_llama_external_pool_sdk))]
+type PackBackend = Box<dyn Engine>;
+
 struct Pack {
     runtime: tokio::runtime::Runtime,
-    backend: RwLock<Box<dyn Engine>>,
+    backend: RwLock<PackBackend>,
     #[cfg(kapsl_llama_external_pool_sdk)]
     pool_host: crate::shared_pool::SharedPoolHost,
     cancellations: Arc<ActiveCancellations>,
@@ -58,6 +68,50 @@ struct Pack {
 }
 
 impl Pack {
+    #[cfg(kapsl_llama_external_pool_sdk)]
+    fn infer(
+        &self,
+        backend: &PackBackend,
+        request_id: u64,
+        request: &InferenceRequest,
+    ) -> Result<BinaryTensorPacket, (i32, String)> {
+        let admission = self.pool_host.admission(request_id)?;
+        backend
+            .infer_with_sequence_admission(request, admission)
+            .map_err(engine_status)
+    }
+
+    #[cfg(not(kapsl_llama_external_pool_sdk))]
+    fn infer(
+        &self,
+        backend: &PackBackend,
+        _request_id: u64,
+        request: &InferenceRequest,
+    ) -> Result<BinaryTensorPacket, (i32, String)> {
+        backend.infer(request).map_err(engine_status)
+    }
+
+    #[cfg(kapsl_llama_external_pool_sdk)]
+    fn infer_stream(
+        &self,
+        backend: &PackBackend,
+        request_id: u64,
+        request: &InferenceRequest,
+    ) -> Result<EngineStream, (i32, String)> {
+        let admission = self.pool_host.admission(request_id)?;
+        Ok(backend.infer_stream_with_sequence_admission(request, admission))
+    }
+
+    #[cfg(not(kapsl_llama_external_pool_sdk))]
+    fn infer_stream(
+        &self,
+        backend: &PackBackend,
+        _request_id: u64,
+        request: &InferenceRequest,
+    ) -> Result<EngineStream, (i32, String)> {
+        Ok(backend.infer_stream(request))
+    }
+
     fn stop(&mut self) {
         self.backend
             .write()
@@ -312,7 +366,7 @@ fn owned_result(name: &str, packet: BinaryTensorPacket) -> KapslInferenceResultV
     }
 }
 
-fn output_name(engine: &dyn Engine) -> String {
+fn output_name(engine: &PackBackend) -> String {
     engine
         .model_info()
         .and_then(|info| info.output_names.into_iter().next())
@@ -320,18 +374,54 @@ fn output_name(engine: &dyn Engine) -> String {
 }
 
 fn run_request(
-    _pack: &Pack,
-    backend: &dyn Engine,
+    pack: &Pack,
+    backend: &PackBackend,
     decoded: &InferenceRequest,
     registration: &CancellationRegistration,
-    _id: u64,
+    request_id: u64,
 ) -> Result<(String, BinaryTensorPacket), (i32, String)> {
     registration.check()?;
-    #[cfg(kapsl_llama_external_pool_sdk)]
-    let _scope = _pack.pool_host.enter(_id)?;
-    let packet = backend.infer(decoded).map_err(engine_status)?;
+    let packet = pack.infer(backend, request_id, decoded)?;
     registration.check()?;
     Ok((output_name(backend), packet))
+}
+
+/// Runs every member at once, so the backend can batch them, and returns the
+/// results in input order. The first error ends the batch.
+fn run_batch(
+    pack: &Pack,
+    backend: &PackBackend,
+    requests: &[(KapslInferenceRequestV1, InferenceRequest)],
+    registration: &CancellationRegistration,
+) -> Result<Vec<(String, BinaryTensorPacket)>, (i32, String)> {
+    let failure = Mutex::new(None);
+    let results = std::thread::scope(|scope| {
+        let members: Vec<_> = requests
+            .iter()
+            .map(|(wire, request)| {
+                let (failure, request_id) = (&failure, wire.request_id);
+                scope.spawn(move || {
+                    run_request(pack, backend, request, registration, request_id)
+                        .map_err(|error| {
+                            failure
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(error);
+                            registration.cancel();
+                        })
+                        .ok()
+                })
+            })
+            .collect();
+        members
+            .into_iter()
+            .map(|member| member.join().unwrap_or_else(|e| resume_unwind(e)))
+            .collect::<Option<Vec<_>>>()
+    });
+    match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(error) => Err(error),
+        None => Ok(results.expect("every member without an error has a result")),
+    }
 }
 
 unsafe extern "C" fn describe(
@@ -441,19 +531,22 @@ unsafe extern "C" fn initialize(
                 }
             };
 
-            let (backend, task_name): (Box<dyn Engine>, &str) = if generate {
-                #[cfg(kapsl_llama_external_pool_sdk)]
-                let engine = GgufBackend::new_cuda_external_kv_pool(device_id, pool_host.factory());
-                #[cfg(not(kapsl_llama_external_pool_sdk))]
-                let engine = GgufBackend::new_on_device(device_id);
-                (Box::new(engine), "generate")
+            if ACCELERATOR && !generate {
+                return Err((
+                    KAPSL_STATUS_UNSUPPORTED,
+                    "CUDA GGUF packs serve generation".into(),
+                ));
+            }
+
+            #[cfg(kapsl_llama_external_pool_sdk)]
+            let (backend, task_name) = (
+                GgufBackend::new_cuda_external_kv_pool(device_id, pool_host.factory()),
+                "generate",
+            );
+            #[cfg(not(kapsl_llama_external_pool_sdk))]
+            let (backend, task_name): (PackBackend, &str) = if generate {
+                (Box::new(GgufBackend::new_on_device(device_id)), "generate")
             } else {
-                if ACCELERATOR {
-                    return Err((
-                        KAPSL_STATUS_UNSUPPORTED,
-                        "CUDA GGUF packs serve generation".into(),
-                    ));
-                }
                 let pooled_config = GgufPooledConfig::from_manifest_json(&manifest)
                     .map_err(|message| (KAPSL_STATUS_INVALID_ARGUMENT, message))?;
                 let task_name = pooled_config.task.as_str();
@@ -623,7 +716,7 @@ unsafe extern "C" fn infer(
                 .cancellations
                 .register(std::iter::once((&wire, &mut decoded)))?;
             let (name, packet) =
-                run_request(pack, &**backend, &decoded, &registration, wire.request_id)?;
+                run_request(pack, &backend, &decoded, &registration, wire.request_id)?;
             *result_out = owned_result(&name, packet);
             Ok(())
         })
@@ -672,12 +765,13 @@ unsafe extern "C" fn infer_batch(
         let registration = pack
             .cancellations
             .register(requests.iter_mut().map(|(wire, request)| (&*wire, request)))?;
-        let mut results = Box::new(BatchResults(Vec::with_capacity(requests.len())));
-        for (wire, req) in &requests {
-            let (name, packet) =
-                run_request(pack, &**backend, req, &registration, wire.request_id)?;
-            results.0.push(owned_result(&name, packet));
-        }
+        let results = run_batch(pack, &backend, &requests, &registration)?;
+        let results = Box::new(BatchResults(
+            results
+                .into_iter()
+                .map(|(name, packet)| owned_result(&name, packet))
+                .collect(),
+        ));
         registration.check()?;
         *out = KapslInferenceBatchResultV1 {
             struct_size: std::mem::size_of::<KapslInferenceBatchResultV1>() as u32,
@@ -723,11 +817,9 @@ unsafe extern "C" fn infer_stream(
                 .cancellations
                 .register(std::iter::once((&wire, &mut decoded)))?;
             registration.check()?;
-            #[cfg(kapsl_llama_external_pool_sdk)]
-            let _scope = pack.pool_host.enter(wire.request_id)?;
-            let name = output_name(&**backend);
+            let name = output_name(&backend);
             let token = decoded.cancellation.as_ref().expect("registered");
-            let mut stream = backend.infer_stream(&decoded);
+            let mut stream = pack.infer_stream(&backend, wire.request_id, &decoded)?;
             pack.runtime.block_on(async {
                 while let Some(item) = stream.next().await {
                     if token.is_cancelled() {
@@ -880,15 +972,12 @@ unsafe extern "C" fn batching_policy(
                 BatchingMode::Delegated => "delegated",
                 BatchingMode::RequestCoalescing => "request_coalescing",
             };
-            let max_requests = if cfg!(kapsl_llama_external_pool_sdk) {
-                1
-            } else {
-                policy.max_requests
-            };
             write_json(
                 report_out,
                 &serde_json::json!({
-                    "mode": mode, "max_requests": max_requests, "self_batches": backend.self_batches(),
+                    "mode": mode,
+                    "max_requests": policy.max_requests,
+                    "self_batches": backend.self_batches(),
                 }),
                 "batching policy",
             )
