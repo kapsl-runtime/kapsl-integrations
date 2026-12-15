@@ -792,7 +792,7 @@ dependencies = [
  "kapsl-backend-abi",
  "kapsl-engine-api",
  "kapsl-llama-cpp-sys-2",
- "kapsl-llm 0.5.0",
+ "kapsl-llm 0.5.1",
  "serde",
  "serde_json",
  "tokio",
@@ -967,9 +967,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llm"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b980e393e25f1bb50db045151f3847f10ec07a0f618159651b9a080f041a29d"
+checksum = "89a9df4e74374f6d52fad7dac5661ac5ff711ce557502ee95d4d5a1320ccd81c"
 dependencies = [
  "anyhow",
  "async-stream",
