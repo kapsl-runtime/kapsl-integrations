@@ -26,6 +26,8 @@ FIELDS = {
     "accelerator_profile": "cuda",
     "accelerator_requirements": {"kind": "cuda"},
     "minimum_cuda": "13.0",
+    # The first driver branch for CUDA 13.0.
+    "minimum_driver": "580.65.06",
     "execution_mode": "managed",
     "kv_mode": "native",
     "formats": ["safetensors"],
@@ -47,7 +49,18 @@ FIELDS = {
         "request_reporting": True,
         "synchronize_before_free": False,
     },
-    "priority": 0,
+    # Fixed host memory and workspace of the SGLang process, before the model's
+    # own weights and KV cache (the 0.3.2 certified pack's estimate).
+    "memory": {
+        "host_bytes": 536_870_912,
+        "workspace_weight_ppm": 125_000,
+        "minimum_workspace_bytes": 268_435_456,
+    },
+    # One scheduler rank on one CUDA device, and one replica per model: no
+    # second SGLang replica has been verified on a GPU.
+    "limits": {"tensor_parallel": 1, "replicas": 1},
+    # Below vLLM: SGLang serves a SafeTensors model when it is named.
+    "priority": 50,
     "entrypoint": "bin/kapsl-sglang-managed",
     "installer": {"kind": "extract"},
     "licenses": [
