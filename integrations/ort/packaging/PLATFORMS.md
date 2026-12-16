@@ -19,13 +19,12 @@ under the same validation. `runtime-inputs.json` records platform, target, sourc
 URL, archive hash and selected file hashes for subsequent pack provenance. The
 Windows import library is marked as a build input; it is not a runtime sidecar.
 
-These inputs are not installable signed backend packs. The current release
-pipeline still publishes Linux x86-64 CPU/CUDA/TensorRT packs only. Before
-retiring embedded ORT, the remaining platforms need adapter builds, platform
-dependency/loader validation, complete signed archives, release-index coverage,
-verified engine locks and CPU task/lifecycle tests through the installed packs.
-Retained tasks include generation. This change does not narrow engine platform
-support or claim platform qualification.
+These inputs are not installable signed backend packs. `build_cpu_pack.sh` turns
+them into CPU packs on linux-aarch64, macos-aarch64 and windows-x86_64 hosts
+(linux-x86_64 keeps `fetch_ort_runtime.py` and its mirror); see "CPU packs on
+other platforms" in `README.md`. The macos-x86_64 inputs stay pinned but no
+Intel macOS pack is built. Signing, the release index and engine locks belong to
+the engine's release pipeline.
 
 PR tests validate extraction and rejection on Linux, macOS and Windows with
 small fake archives. They provision no GPU and enforce no performance threshold.
