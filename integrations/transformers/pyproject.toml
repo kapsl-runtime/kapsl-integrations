@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kapsl-transformers-adapter"
+dynamic = ["version", "dependencies"]
+description = "Kapsl backend that serves Hugging Face embedding, classification and rerank models with PyTorch"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Kapsl contributors" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "kapsl_transformers_adapter.__version__" }
+# And kapsl-managed-adapter, which is not published: ../managed-adapter/python.
+dependencies = { file = ["pack/requirements.txt"] }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "../managed-adapter/python/src"]
