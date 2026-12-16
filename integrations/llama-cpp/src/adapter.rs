@@ -6,8 +6,8 @@ use crate::logger::HostLogger;
 use futures::StreamExt;
 use kapsl_backend_abi::*;
 use kapsl_engine_api::{
-    BatchingMode, BinaryTensorPacket, Engine, EngineError, EngineStream, InferenceRequest,
-    MemoryDomain, MemoryReport, NamedTensor, RequestMetadata, TensorDtype,
+    BatchingMode, BinaryTensorPacket, CancellationToken, Engine, EngineError, EngineStream,
+    InferenceRequest, MemoryDomain, MemoryReport, NamedTensor, RequestMetadata, TensorDtype,
 };
 use kapsl_llm::GgufBackend;
 #[cfg(not(kapsl_llama_external_pool_sdk))]
@@ -327,9 +327,29 @@ struct OwnedResult {
     name: Vec<u8>,
     shape: Vec<i64>,
     data: Vec<u8>,
+    metadata: Vec<u8>,
 }
 
-fn owned_result(name: &str, packet: BinaryTensorPacket) -> KapslInferenceResultV1 {
+/// How the request's generation ended, as a result's `metadata_json`
+/// (CONTRACT.md section 5). Empty for the tasks that generate no text.
+fn generation_json(request: &InferenceRequest) -> Vec<u8> {
+    request
+        .cancellation
+        .as_ref()
+        .and_then(CancellationToken::generation)
+        .map(|outcome| {
+            serde_json::json!({ "generation": outcome })
+                .to_string()
+                .into_bytes()
+        })
+        .unwrap_or_default()
+}
+
+fn owned_result(
+    name: &str,
+    packet: BinaryTensorPacket,
+    metadata: Vec<u8>,
+) -> KapslInferenceResultV1 {
     let owned = Box::into_raw(Box::new(OwnedResult {
         view: KapslNamedTensorViewV1 {
             struct_size: std::mem::size_of::<KapslNamedTensorViewV1>() as u32,
@@ -340,6 +360,7 @@ fn owned_result(name: &str, packet: BinaryTensorPacket) -> KapslInferenceResultV
         name: name.as_bytes().to_vec(),
         shape: packet.shape,
         data: packet.data,
+        metadata,
     }));
     // SAFETY: `owned` is a fresh, uniquely owned heap allocation. The view
     // points into it, and both are freed together in `release_result`.
@@ -361,7 +382,7 @@ fn owned_result(name: &str, packet: BinaryTensorPacket) -> KapslInferenceResultV
         struct_size: std::mem::size_of::<KapslInferenceResultV1>() as u32,
         output_count: 1,
         outputs: &owned_ref.view,
-        metadata_json: KapslSlice::empty(),
+        metadata_json: KapslSlice::from_bytes(&owned_ref.metadata),
         owner_context: owned.cast(),
     }
 }
@@ -717,7 +738,7 @@ unsafe extern "C" fn infer(
                 .register(std::iter::once((&wire, &mut decoded)))?;
             let (name, packet) =
                 run_request(pack, &backend, &decoded, &registration, wire.request_id)?;
-            *result_out = owned_result(&name, packet);
+            *result_out = owned_result(&name, packet, generation_json(&decoded));
             Ok(())
         })
     }
@@ -769,7 +790,10 @@ unsafe extern "C" fn infer_batch(
         let results = Box::new(BatchResults(
             results
                 .into_iter()
-                .map(|(name, packet)| owned_result(&name, packet))
+                .zip(&requests)
+                .map(|((name, packet), (_, request))| {
+                    owned_result(&name, packet, generation_json(request))
+                })
                 .collect(),
         ));
         registration.check()?;
@@ -825,7 +849,7 @@ unsafe extern "C" fn infer_stream(
                     if token.is_cancelled() {
                         continue;
                     }
-                    let mut result = owned_result(&name, item.map_err(engine_status)?);
+                    let mut result = owned_result(&name, item.map_err(engine_status)?, Vec::new());
                     let status = callback(user_data, wire.request_id, &result);
                     release_result(handle, &mut result);
                     if status != KAPSL_STATUS_OK {
@@ -839,6 +863,14 @@ unsafe extern "C" fn infer_stream(
                 }
                 registration.check()
             })?;
+            // The last chunk has no output. It says how the generation ended,
+            // and a host that is gone by now does not need it.
+            let generation = generation_json(&decoded);
+            if !generation.is_empty() {
+                let mut report = KapslInferenceResultV1::empty();
+                report.metadata_json = KapslSlice::from_bytes(&generation);
+                callback(user_data, wire.request_id, &report);
+            }
             Ok(())
         })
     }
@@ -1244,7 +1276,7 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        let mut result = owned_result("scores", packet);
+        let mut result = owned_result("scores", packet, Vec::new());
         assert_eq!(result.output_count, 1);
         let view = unsafe { &*result.outputs };
         assert_eq!(unsafe { view.name.as_bytes() }, Some(&b"scores"[..]));
