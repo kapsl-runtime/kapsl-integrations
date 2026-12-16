@@ -398,6 +398,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
                 concurrent_inference: true,
                 openai_wire: true,
                 kv_participation: true,
+                elastic_memory: false,
             },
             methods: [
                 Describe,

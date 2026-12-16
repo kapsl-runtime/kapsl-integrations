@@ -11,14 +11,14 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use kapsl_engine_api::{InferenceRequest, MemoryReport};
+use kapsl_engine_api::{InferenceRequest, MemoryDomain, MemoryReport};
 use kapsl_fake_backend::{
-    FakeBackend, FakeError, Fault, Settings, MANAGED_BACKEND, MODEL_TYPES, PACK_VERSION, PROFILE,
-    TASKS,
+    FakeBackend, FakeError, Fault, Settings, Workspace, MANAGED_BACKEND, MODEL_TYPES, PACK_VERSION,
+    PROFILE, TASKS, WORKSPACE_ID, WORKSPACE_STEPS,
 };
 use kapsl_managed_abi::{
-    read_frame, write_frame, Capabilities, Command, Descriptor, Envelope, ErrorCode, Failure,
-    Input, InstanceIdentity, Method, Output, Request, Response, ResultItem,
+    read_frame, write_frame, Capabilities, Command, Descriptor, ElasticAllocation, Envelope,
+    ErrorCode, Failure, Input, InstanceIdentity, Method, Output, Request, Response, ResultItem,
     MANAGED_BACKEND_PROTOCOL_VERSION,
 };
 
@@ -68,6 +68,7 @@ fn failure(error: FakeError) -> Failure {
     let code = match error {
         FakeError::InvalidArgument(_) => ErrorCode::InvalidArgument,
         FakeError::NotReady(_) => ErrorCode::NotReady,
+        FakeError::ResourceExhausted(_) => ErrorCode::ResourceExhausted,
         FakeError::Cancelled(_) => ErrorCode::Cancelled,
         FakeError::Backend(_) => ErrorCode::BackendError,
     };
@@ -97,6 +98,7 @@ fn descriptor(fault: Option<Fault>) -> Descriptor {
             concurrent_inference: true,
             openai_wire: false,
             kv_participation: false,
+            elastic_memory: true,
         },
         methods: [
             Describe,
@@ -109,6 +111,8 @@ fn descriptor(fault: Option<Fault>) -> Descriptor {
             InferStream,
             Cancel,
             ActualMemory,
+            MemoryDemand,
+            ResizeMemory,
             Metrics,
             ModelInfo,
             BatchingPolicy,
@@ -197,11 +201,18 @@ impl Adapter {
                 if config.devices.iter().any(|device| device.kind != "cpu") {
                     return out.fail(id, ErrorCode::InvalidArgument, "this pack runs on cpu only");
                 }
+                let elastic =
+                    config.elastic_memory && self.fault != Some(Fault::IgnoreElasticSwitch);
+                let workspace = if elastic {
+                    Workspace::Elastic
+                } else {
+                    Workspace::Fixed
+                };
                 let options: serde_json::Map<String, serde_json::Value> =
                     config.options.into_iter().collect();
                 match Settings::parse(&options, self.fault) {
                     Ok(settings) => {
-                        self.backend = Some(FakeBackend::new(settings, self.fault));
+                        self.backend = Some(FakeBackend::new(settings, workspace, self.fault));
                         out.send(id, Response::Ack);
                     }
                     Err(error) => out.reply(id, Err(failure(error))),
@@ -375,6 +386,39 @@ impl Adapter {
                         report: backend.actual_memory(),
                     },
                 );
+            }
+            Command::MemoryDemand => {
+                let Some(backend) = self.backend(out, id) else {
+                    return;
+                };
+                let allocations = backend.memory_demand().map(|demand| ElasticAllocation {
+                    allocation_id: WORKSPACE_ID.into(),
+                    domain: MemoryDomain::Host,
+                    steps: WORKSPACE_STEPS.to_vec(),
+                    held: demand.held,
+                    required: demand.required,
+                    wanted: demand.wanted,
+                });
+                out.send(
+                    id,
+                    Response::MemoryDemand {
+                        allocations: allocations.into_iter().collect(),
+                    },
+                );
+            }
+            Command::ResizeMemory { admission } => {
+                let Some(backend) = self.backend(out, id) else {
+                    return;
+                };
+                let out = out.clone();
+                // A shrink waits for running requests; the reader must not.
+                self.spawn(move || {
+                    let outcome = backend
+                        .resize(&admission.limits)
+                        .map(|report| Response::Memory { report })
+                        .map_err(failure);
+                    out.reply(id, outcome);
+                });
             }
             Command::Metrics => {
                 let Some(backend) = self.backend(out, id) else {

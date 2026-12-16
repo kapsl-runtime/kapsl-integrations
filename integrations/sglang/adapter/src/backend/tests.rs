@@ -100,6 +100,7 @@ fn initialize(options: serde_json::Value) -> Initialize {
             "lease_ttl_ms": 30_000,
             "target_concurrency": 2,
         })),
+        elastic_memory: false,
     }
 }
 

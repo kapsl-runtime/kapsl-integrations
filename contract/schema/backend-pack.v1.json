@@ -42,7 +42,8 @@
         "scoped_device_allocator": { "type": "boolean" },
         "kv_participation": { "type": "boolean" },
         "concurrent_inference": { "type": "boolean" },
-        "openai_wire": { "type": "boolean", "default": false, "description": "Managed packs only: the adapter accepts OpenAI API requests unchanged." }
+        "openai_wire": { "type": "boolean", "default": false, "description": "Managed packs only: the adapter accepts OpenAI API requests unchanged." },
+        "elastic_memory": { "type": "boolean", "default": false, "description": "Managed packs only: a loaded model can give memory back, and take it again, while it serves." }
       },
       "required": [
         "batching", "streaming", "cancellation", "memory_reporting",
@@ -247,7 +248,9 @@
                 "required": ["execution_providers", "implicit_cpu_fallback"]
               },
               "memory_behavior": { "required": ["device_allocation"] },
-              "capabilities": { "properties": { "openai_wire": { "const": false } } }
+              "capabilities": {
+                "properties": { "openai_wire": { "const": false }, "elastic_memory": { "const": false } }
+              }
             }
           }
         },

@@ -61,6 +61,14 @@ class PackRejected(unittest.TestCase):
             "native-pack.json", lambda p: p["capabilities"].update(openai_wire=True), "openai_wire"
         )
 
+    def test_only_a_managed_pack_has_elastic_memory(self):
+        self.assert_rejected(
+            "native-pack.json", lambda p: p["capabilities"].update(elastic_memory=True), "elastic_memory"
+        )
+        manifest = example("managed-pack.json")
+        manifest["capabilities"]["elastic_memory"] = True
+        self.assertEqual(checker.check_pack(manifest), [])
+
     def test_streaming_requires_cancellation(self):
         self.assert_rejected(
             "managed-pack.json", lambda p: p["capabilities"].update(cancellation=False), "cancellation"

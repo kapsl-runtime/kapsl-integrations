@@ -48,4 +48,7 @@ differs in these ways, and 0.3.3 publishes new packs for it:
   per-request memory.
 - `kv_mode` is allowed for any backend.
 - New: `aliases`, `limits`, `settings_schema` and `capabilities.openai_wire`.
+- New after 0.3.3: `capabilities.elastic_memory`, for managed packs. An engine
+  that does not know the field refuses the manifest, so a pack that declares it
+  names only newer engines in `compatible_kapsl`.
 - Unknown fields are refused.

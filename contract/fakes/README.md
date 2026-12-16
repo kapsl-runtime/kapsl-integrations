@@ -21,8 +21,8 @@ A model is a JSON file:
 {"kapsl_fake_model": 1, "output_name": "echo", "weight_bytes": 1048576}
 ```
 
-`weight_bytes` is the memory the model reports once loaded. Any other file
-fails to load. [`fake-model.json`](fake-model.json) and
+`weight_bytes` is the memory the model's weights report once loaded. Any other
+file fails to load. [`fake-model.json`](fake-model.json) and
 [`not-a-model.json`](not-a-model.json) are one of each.
 
 Settings, passed at initialize; any other key is refused:
@@ -31,6 +31,10 @@ Settings, passed at initialize; any other key is refused:
 |---|---|---|
 | `chunk_delay_ms` | `5` | Pause before each stream chunk. |
 | `stream_chunks` | `3` | Chunks per stream, unless the request's `metadata.max_new_tokens` says otherwise. |
+
+The managed fake also reports a workspace. It is 256 bytes, or, when the model
+package turns elastic memory on, 16, 64 or 256 bytes as the engine grants. An
+input that is larger than an elastic workspace waits until the workspace grows.
 
 ## Faults
 
@@ -46,6 +50,11 @@ the kit's tests can show the kit catches it. An unknown name panics.
 | `leak-after-unload` | Memory stays reported after unload. | `unload.releases-memory` |
 | `accept-unknown-settings` | Initialize accepts settings it does not declare. | `initialize.rejects-unknown-settings` |
 | `early-report` | Native only: a stream says how it ended before its last chunk. | `infer-stream` |
+| `ignore-elastic-switch` | Managed only: elastic memory is turned on and the pack plans as if it were not. | `elastic.load` |
+| `refuse-to-wait` | Managed only: a request that needs more elastic memory fails at once. | `elastic.waits-for-growth` |
+| `keep-shrunk-memory` | Managed only: the pack answers a shrink and keeps the memory. | `elastic.shrink` |
+| `accept-any-grant` | Managed only: the pack accepts a grant below its smallest step. | `elastic.too-small-fails` |
+| `keep-grown-memory` | Managed only: a model loaded again holds what it had grown to. | `elastic.reload` |
 
 ## Packaging
 

@@ -10,6 +10,7 @@ from kapsl_managed_adapter import (
     Capabilities,
     Command,
     Descriptor,
+    ElasticAllocation,
     Failure,
     InferenceRequest,
     InstanceIdentity,
@@ -128,6 +129,7 @@ class Commands(unittest.TestCase):
         self.invalid({"method": "planned_memory", "model_path": ""}, "model path must not be empty")
         self.invalid({"method": "load", "model_path": "", "admission": grant()}, "model path must not be empty")
         self.invalid({"method": "load", "model_path": "m", "admission": grant(1)}, "foreign ownership")
+        self.invalid({"method": "resize_memory", "admission": grant(1)}, "foreign ownership")
         self.invalid({"method": "infer", "request": tensors(1), "admission": grant(2)}, "foreign ownership")
         self.invalid({"method": "infer", "request": tensors(1), "admission": grant()}, "foreign ownership")
         self.invalid({"method": "infer", "request": tensors(0), "admission": grant(0)}, "nonzero engine request ID")
@@ -176,6 +178,13 @@ class Commands(unittest.TestCase):
                 self.invalid({"method": "initialize", "config": {**config, **change}}, message)
         with self.assertRaisesRegex(ProtocolError, "options must be an object"):
             decode_command(frame({"method": "initialize", "config": {**config, "options": []}}))
+
+        # Elastic memory is off unless the engine says so.
+        self.assertFalse(decode_command(frame({"method": "initialize", "config": config})).body.config.elastic_memory)
+        on = decode_command(frame({"method": "initialize", "config": {**config, "elastic_memory": True}}))
+        self.assertTrue(on.body.config.elastic_memory)
+        with self.assertRaisesRegex(ProtocolError, "elastic_memory must be"):
+            decode_command(frame({"method": "initialize", "config": {**config, "elastic_memory": 1}}))
 
     def test_a_request_gives_its_input_by_kind(self):
         tensor_request = Request(1, InferenceRequest(TensorPacket.utf8("hi")))
@@ -253,6 +262,24 @@ class Reports(unittest.TestCase):
             with self.subTest(report=wrong), self.assertRaises(ValueError):
                 wrong.validate()
 
+    def test_an_elastic_allocation_speaks_in_its_steps(self):
+        fields = dict(allocation_id="a", domain=MemoryDomain.cuda(0), steps=(64, 128, 512), held=64, required=64,
+                      wanted=512)
+        ElasticAllocation(**fields).validate()
+        for changes, message in (
+            ({"allocation_id": " "}, "needs an id"),
+            ({"domain": MemoryDomain("moon")}, "not a complete memory domain"),
+            ({"steps": ()}, "nonzero and ascending"),
+            ({"steps": (0, 64, 512)}, "nonzero and ascending"),
+            ({"steps": (64, 64, 512)}, "nonzero and ascending"),
+            ({"held": 65}, "held of a is 65 bytes"),
+            ({"wanted": 1024}, "wanted of a is 1024 bytes"),
+            ({"required": 512, "wanted": 128}, "requires more memory than it wants"),
+            ({"held": 64.0}, "integer sizes"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, message):
+                ElasticAllocation(**{**fields, **changes}).validate()
+
     def test_a_memory_domain_is_read_by_kind(self):
         self.assertEqual(MemoryDomain.from_json({"kind": "host", "later": 1}), MemoryDomain.host())
         self.assertEqual(
@@ -313,6 +340,12 @@ class Descriptors(unittest.TestCase):
         extra = Descriptor(**{**descriptor.__dict__, "methods": descriptor.methods | {Method.INFER_BATCH}})
         with self.assertRaisesRegex(ValueError, "infer_batch declaration disagree"):
             extra.validate()
+        elastic = self.descriptor(capabilities=Capabilities(elastic_memory=True))
+        elastic.validate()
+        for method in (Method.MEMORY_DEMAND, Method.RESIZE_MEMORY):
+            without = Descriptor(**{**elastic.__dict__, "methods": elastic.methods - {method}})
+            with self.assertRaisesRegex(ValueError, f"{method.value} declaration disagree"):
+                without.validate()
 
     def test_methods_are_written_in_the_wire_s_order(self):
         methods = self.descriptor(capabilities=Capabilities(kv_participation=True)).to_json()["methods"]

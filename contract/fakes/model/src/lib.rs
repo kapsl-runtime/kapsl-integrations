@@ -14,7 +14,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kapsl_engine_api::{
     BinaryTensorPacket, EngineMetrics, EngineModelInfo, InferenceRequest, MemoryAllocationClass,
@@ -38,7 +38,14 @@ pub const TASKS: [&str; 1] = ["generate"];
 /// Environment variable that selects a deliberate contract violation.
 pub const FAULT_ENV: &str = "KAPSL_FAKE_PACK_FAULT";
 
-/// How long `cancel` and `unload` wait for in-flight work before failing.
+/// The sizes in bytes the managed fake's workspace can have.
+pub const WORKSPACE_STEPS: [usize; 3] = [16, 64, 256];
+const LARGEST_STEP: usize = WORKSPACE_STEPS[WORKSPACE_STEPS.len() - 1];
+/// The workspace's id in memory reports.
+pub const WORKSPACE_ID: &str = "fake-workspace";
+
+/// How long `cancel`, `unload` and a shrink wait for in-flight work before
+/// failing, and a request for a larger workspace.
 const QUIESCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A deliberate contract violation, for testing the conformance kit.
@@ -59,10 +66,21 @@ pub enum Fault {
     AcceptUnknownSettings,
     /// Native: a stream reports how it ended before its last chunk.
     EarlyReport,
+    /// Managed: the model package turns elastic memory on and the pack plans
+    /// and loads as if it had not.
+    IgnoreElasticSwitch,
+    /// Managed: a request that needs a larger workspace fails at once.
+    RefuseToWait,
+    /// Managed: a shrink is acknowledged and the memory stays held.
+    KeepShrunkMemory,
+    /// Managed: a grant below the smallest workspace is acknowledged.
+    AcceptAnyGrant,
+    /// Managed: a model loaded again has the workspace it had grown to.
+    KeepGrownMemory,
 }
 
 impl Fault {
-    pub const ALL: [(&'static str, Fault); 7] = [
+    pub const ALL: [(&'static str, Fault); 12] = [
         ("describe-mismatch", Fault::DescribeMismatch),
         ("infer-before-load", Fault::InferBeforeLoad),
         ("stream-order", Fault::StreamOrder),
@@ -70,6 +88,11 @@ impl Fault {
         ("leak-after-unload", Fault::LeakAfterUnload),
         ("accept-unknown-settings", Fault::AcceptUnknownSettings),
         ("early-report", Fault::EarlyReport),
+        ("ignore-elastic-switch", Fault::IgnoreElasticSwitch),
+        ("refuse-to-wait", Fault::RefuseToWait),
+        ("keep-shrunk-memory", Fault::KeepShrunkMemory),
+        ("accept-any-grant", Fault::AcceptAnyGrant),
+        ("keep-grown-memory", Fault::KeepGrownMemory),
     ];
 
     /// The fault named by `KAPSL_FAKE_PACK_FAULT`, if any. An unknown name
@@ -92,6 +115,7 @@ impl Fault {
 pub enum FakeError {
     InvalidArgument(String),
     NotReady(String),
+    ResourceExhausted(String),
     Cancelled(String),
     Backend(String),
 }
@@ -101,6 +125,7 @@ impl FakeError {
         match self {
             Self::InvalidArgument(message)
             | Self::NotReady(message)
+            | Self::ResourceExhausted(message)
             | Self::Cancelled(message)
             | Self::Backend(message) => message,
         }
@@ -194,13 +219,71 @@ fn read_model(path: &Path) -> FakeResult<FakeModel> {
     })
 }
 
-fn weights_report(model: &FakeModel) -> MemoryReport {
-    MemoryReport::single(
+/// The workspace inference runs in. The fake reports its size and keeps to it,
+/// but allocates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workspace {
+    /// The fake has no workspace.
+    None,
+    /// The largest step, for as long as a model is loaded.
+    Fixed,
+    /// The smallest step at load, and then what [`FakeBackend::resize`] makes
+    /// of it.
+    Elastic,
+}
+
+impl Workspace {
+    fn at_load(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Fixed => LARGEST_STEP,
+            Self::Elastic => WORKSPACE_STEPS[0],
+        }
+    }
+}
+
+/// What the elastic workspace holds and could use, each one of
+/// [`WORKSPACE_STEPS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Demand {
+    pub held: usize,
+    pub required: usize,
+    pub wanted: usize,
+}
+
+fn step_for(bytes: usize) -> usize {
+    WORKSPACE_STEPS
+        .into_iter()
+        .find(|step| *step >= bytes)
+        .unwrap_or(LARGEST_STEP)
+}
+
+fn input_bytes(request: &InferenceRequest) -> usize {
+    request.input.data.len()
+        + request
+            .additional_inputs
+            .iter()
+            .map(|input| input.tensor.data.len())
+            .sum::<usize>()
+}
+
+fn model_report(model: &FakeModel, workspace: usize) -> MemoryReport {
+    let mut report = MemoryReport::single(
         "fake-weights",
         MemoryDomain::Host,
         MemoryAllocationClass::PersistentWeights,
         model.weight_bytes,
-    )
+    );
+    if workspace > 0 {
+        let workspace = MemoryReport::single(
+            WORKSPACE_ID,
+            MemoryDomain::Host,
+            MemoryAllocationClass::TransientWorkspace,
+            workspace,
+        );
+        report.allocations.extend(workspace.allocations);
+    }
+    report
 }
 
 #[derive(Default)]
@@ -208,6 +291,17 @@ struct State {
     model: Option<FakeModel>,
     /// A model "unloaded" under [`Fault::LeakAfterUnload`].
     leaked: Option<FakeModel>,
+    /// The workspace the loaded model holds.
+    held: usize,
+    /// The workspace requests may enter: below `held` while a shrink waits
+    /// for the requests that use more.
+    allowed: usize,
+    /// Input bytes of the requests in the workspace and of those that wait
+    /// for a larger one.
+    using: HashMap<u64, usize>,
+    waiting: HashMap<u64, usize>,
+    /// The largest input since the last demand report.
+    largest: usize,
     active: HashMap<u64, Arc<AtomicBool>>,
     /// Every request id ever started. Ids are never reused.
     seen: HashSet<u64>,
@@ -218,6 +312,7 @@ struct State {
 
 struct Shared {
     settings: Settings,
+    workspace: Workspace,
     fault: Option<Fault>,
     state: Mutex<State>,
     quiet: Condvar,
@@ -264,16 +359,18 @@ impl Drop for Active {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.active.remove(&self.request_id);
+        state.using.remove(&self.request_id);
         state.finished.insert(self.request_id);
         self.shared.quiet.notify_all();
     }
 }
 
 impl FakeBackend {
-    pub fn new(settings: Settings, fault: Option<Fault>) -> Self {
+    pub fn new(settings: Settings, workspace: Workspace, fault: Option<Fault>) -> Self {
         Self {
             shared: Arc::new(Shared {
                 settings,
+                workspace,
                 fault,
                 state: Mutex::new(State::default()),
                 quiet: Condvar::new(),
@@ -300,7 +397,10 @@ impl FakeBackend {
 
     /// Estimate loading `path`. Reads the model file; allocates nothing.
     pub fn planned_memory(&self, path: &Path) -> FakeResult<MemoryReport> {
-        Ok(weights_report(&read_model(path)?))
+        Ok(model_report(
+            &read_model(path)?,
+            self.shared.workspace.at_load(),
+        ))
     }
 
     pub fn load(&self, path: &Path) -> FakeResult<()> {
@@ -310,6 +410,9 @@ impl FakeBackend {
         }
         state.model = Some(read_model(path)?);
         state.leaked = None;
+        state.held = state.held.max(self.shared.workspace.at_load());
+        state.allowed = state.held;
+        state.largest = 0;
         Ok(())
     }
 
@@ -324,32 +427,137 @@ impl FakeBackend {
         if self.shared.fault == Some(Fault::LeakAfterUnload) {
             state.leaked = model;
         }
+        if self.shared.fault != Some(Fault::KeepGrownMemory) {
+            state.held = 0;
+        }
         Ok(())
     }
 
     pub fn actual_memory(&self) -> MemoryReport {
         let state = self.lock();
-        state
-            .model
-            .as_ref()
-            .or(state.leaked.as_ref())
-            .map(weights_report)
-            .unwrap_or_default()
+        match (&state.model, &state.leaked) {
+            (Some(model), _) => model_report(model, state.held),
+            (None, Some(leaked)) => model_report(leaked, 0),
+            (None, None) => MemoryReport::default(),
+        }
+    }
+
+    /// What the workspace holds and could use. `None` without a loaded model
+    /// and while the workspace is not elastic.
+    pub fn memory_demand(&self) -> Option<Demand> {
+        let mut state = self.lock();
+        if self.shared.workspace != Workspace::Elastic || state.model.is_none() {
+            return None;
+        }
+        let waiting = state.waiting.values().copied().max().unwrap_or(0);
+        let using = state.using.values().copied().max().unwrap_or(0);
+        let largest = std::mem::take(&mut state.largest);
+        Some(Demand {
+            held: state.held,
+            required: step_for(waiting),
+            wanted: step_for(waiting.max(using).max(largest)),
+        })
+    }
+
+    /// Give the workspace the largest step that fits the model's new grant.
+    /// A shrink first waits for the requests that use more.
+    pub fn resize(&self, limits: &MemoryReport) -> FakeResult<MemoryReport> {
+        let mut state = self.lock();
+        let Some(model) = state.model.clone() else {
+            return Err(FakeError::NotReady("no model is loaded".into()));
+        };
+        if self.shared.workspace != Workspace::Elastic {
+            return Err(FakeError::InvalidArgument(
+                "the model package did not turn elastic memory on".into(),
+            ));
+        }
+        let room = limits
+            .bytes_for_domain(&MemoryDomain::Host)
+            .saturating_sub(model.weight_bytes);
+        let Some(step) = WORKSPACE_STEPS.into_iter().rev().find(|step| *step <= room) else {
+            if self.shared.fault == Some(Fault::AcceptAnyGrant) {
+                return Ok(MemoryReport::default());
+            }
+            return Err(FakeError::ResourceExhausted(format!(
+                "the workspace needs at least {} bytes, the grant leaves {room}",
+                WORKSPACE_STEPS[0]
+            )));
+        };
+        state.allowed = step;
+        self.shared.quiet.notify_all();
+        let quiet = self.wait_until(state, |state| {
+            state.model.is_none() || state.using.values().all(|bytes| *bytes <= step)
+        });
+        let mut state = match quiet {
+            Ok(state) => state,
+            Err(error) => {
+                let mut state = self.lock();
+                state.allowed = state.held;
+                return Err(FakeError::ResourceExhausted(error.to_string()));
+            }
+        };
+        if state.model.is_none() {
+            return Err(FakeError::NotReady("the model was unloaded".into()));
+        }
+        if self.shared.fault != Some(Fault::KeepShrunkMemory) || step > state.held {
+            state.held = step;
+        }
+        Ok(model_report(&model, step))
+    }
+
+    /// Wait until the request fits the elastic workspace and enter it. It
+    /// leaves when `active` is dropped.
+    fn enter_workspace(
+        &self,
+        active: &Active,
+        request: &InferenceRequest,
+        host_cancelled: &dyn Fn() -> bool,
+    ) -> FakeResult<()> {
+        if self.shared.workspace != Workspace::Elastic {
+            return Ok(());
+        }
+        let bytes = input_bytes(request);
+        if bytes > LARGEST_STEP {
+            return Err(FakeError::InvalidArgument(format!(
+                "the input has {bytes} bytes, the most is {LARGEST_STEP}"
+            )));
+        }
+        let deadline = Instant::now() + QUIESCE_TIMEOUT;
+        let mut state = self.lock();
+        state.largest = state.largest.max(bytes);
+        let outcome = loop {
+            if bytes <= state.allowed {
+                state.using.insert(active.request_id, bytes);
+                break Ok(());
+            }
+            if active.cancelled() || host_cancelled() {
+                break Err(FakeError::Cancelled("request cancelled".into()));
+            }
+            if Instant::now() >= deadline || self.shared.fault == Some(Fault::RefuseToWait) {
+                break Err(FakeError::ResourceExhausted(format!(
+                    "the workspace did not grow to the {bytes} bytes the request needs"
+                )));
+            }
+            state.waiting.insert(active.request_id, bytes);
+            // `cancel` sets a flag and notifies nobody, so look again soon.
+            state = self
+                .shared
+                .quiet
+                .wait_timeout(state, Duration::from_millis(10))
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        };
+        state.waiting.remove(&active.request_id);
+        outcome
     }
 
     /// Estimate serving `request`: a copy of its tensors.
     pub fn request_memory(&self, request: &InferenceRequest) -> MemoryReport {
-        let bytes = request.input.data.len()
-            + request
-                .additional_inputs
-                .iter()
-                .map(|input| input.tensor.data.len())
-                .sum::<usize>();
         MemoryReport::single(
             "fake-request",
             MemoryDomain::Host,
             MemoryAllocationClass::RequestTransient,
-            bytes,
+            input_bytes(request),
         )
     }
 
@@ -444,6 +652,7 @@ impl FakeBackend {
             self.lock().errors_total += 1;
             return Err(FakeError::Cancelled("request cancelled".into()));
         }
+        self.enter_workspace(active, request, host_cancelled)?;
         Ok(request.input.clone())
     }
 
@@ -457,6 +666,7 @@ impl FakeBackend {
         host_cancelled: &dyn Fn() -> bool,
         on_chunk: &mut dyn FnMut(u64, &BinaryTensorPacket) -> bool,
     ) -> FakeResult<u64> {
+        self.enter_workspace(active, request, host_cancelled)?;
         let chunks = request
             .metadata
             .as_ref()
@@ -515,9 +725,9 @@ impl FakeBackend {
         mut state: MutexGuard<'a, State>,
         done: impl Fn(&State) -> bool,
     ) -> FakeResult<MutexGuard<'a, State>> {
-        let deadline = std::time::Instant::now() + QUIESCE_TIMEOUT;
+        let deadline = Instant::now() + QUIESCE_TIMEOUT;
         while !done(&state) {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(FakeError::Backend(
                     "in-flight requests did not finish in time".into(),
@@ -563,7 +773,7 @@ mod tests {
     fn lifecycle_echo_and_reuse() {
         let dir = temp_dir("lifecycle");
         let model = model_file(&dir, MODEL);
-        let backend = FakeBackend::new(Settings::default(), None);
+        let backend = FakeBackend::new(Settings::default(), Workspace::None, None);
         assert!(matches!(backend.begin(1), Err(FakeError::NotReady(_))));
         assert_eq!(
             backend.planned_memory(&model).unwrap().allocations[0].bytes,
@@ -594,7 +804,7 @@ mod tests {
             chunk_delay_ms: 20,
             stream_chunks: 1000,
         };
-        let backend = FakeBackend::new(settings, None);
+        let backend = FakeBackend::new(settings, Workspace::None, None);
         backend.load(&model).unwrap();
         let (sent_first, first) = std::sync::mpsc::channel();
         let streamer = {
@@ -619,6 +829,122 @@ mod tests {
         assert!(count < 1000);
     }
 
+    /// A grant for the model's 4096 bytes of weights and this workspace.
+    fn grant(workspace: usize) -> MemoryReport {
+        MemoryReport::single(
+            "grant",
+            MemoryDomain::Host,
+            MemoryAllocationClass::ModelSession,
+            4096 + workspace,
+        )
+    }
+
+    fn held(backend: &FakeBackend) -> usize {
+        backend
+            .actual_memory()
+            .allocations
+            .iter()
+            .filter(|allocation| allocation.allocation_id == WORKSPACE_ID)
+            .map(|allocation| allocation.bytes)
+            .sum()
+    }
+
+    #[test]
+    fn a_workspace_that_is_not_elastic_is_planned_at_its_largest() {
+        let dir = temp_dir("fixed");
+        let model = model_file(&dir, MODEL);
+        let backend = FakeBackend::new(Settings::default(), Workspace::Fixed, None);
+        assert_eq!(
+            backend
+                .planned_memory(&model)
+                .unwrap()
+                .bytes_for_domain(&MemoryDomain::Host),
+            4096 + 256
+        );
+        backend.load(&model).unwrap();
+        assert_eq!(held(&backend), 256);
+        assert_eq!(backend.memory_demand(), None);
+        assert!(backend.resize(&grant(64)).is_err());
+    }
+
+    #[test]
+    fn an_elastic_workspace_follows_its_grant() {
+        let dir = temp_dir("elastic");
+        let model = model_file(&dir, MODEL);
+        let backend = FakeBackend::new(Settings::default(), Workspace::Elastic, None);
+        assert_eq!(backend.memory_demand(), None);
+        assert!(matches!(
+            backend.resize(&grant(64)),
+            Err(FakeError::NotReady(_))
+        ));
+        backend.load(&model).unwrap();
+        assert_eq!(held(&backend), 16);
+        // Room for more than a step is room for the step below it.
+        backend.resize(&grant(100)).unwrap();
+        assert_eq!(held(&backend), 64);
+        assert!(matches!(
+            backend.resize(&grant(15)),
+            Err(FakeError::ResourceExhausted(_))
+        ));
+        assert_eq!(held(&backend), 64);
+        backend.resize(&grant(16)).unwrap();
+        assert_eq!(held(&backend), 16);
+
+        backend.resize(&grant(256)).unwrap();
+        backend.unload().unwrap();
+        assert_eq!(held(&backend), 0);
+        backend.load(&model).unwrap();
+        assert_eq!(held(&backend), 16);
+    }
+
+    #[test]
+    fn a_request_waits_for_the_step_it_needs_and_a_shrink_for_the_request() {
+        let dir = temp_dir("waits");
+        let model = model_file(&dir, MODEL);
+        let backend = FakeBackend::new(Settings::default(), Workspace::Elastic, None);
+        backend.load(&model).unwrap();
+        let long = InferenceRequest::new(
+            BinaryTensorPacket::new(vec![40], TensorDtype::Utf8, vec![b'x'; 40]).unwrap(),
+        );
+        let waiting = {
+            let (backend, long) = (backend.clone(), long.clone());
+            std::thread::spawn(move || {
+                let active = backend.begin(1).unwrap();
+                backend.infer(&active, &long, &|| false).map(|_| active)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while backend.memory_demand().unwrap().required == 16 {
+            assert!(Instant::now() < deadline, "the request never waited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A request that fits goes on meanwhile.
+        let short = backend.begin(2).unwrap();
+        backend.infer(&short, &request(), &|| false).unwrap();
+        drop(short);
+        backend.resize(&grant(64)).unwrap();
+        let active = waiting.join().unwrap().unwrap();
+
+        let shrink = {
+            let backend = backend.clone();
+            std::thread::spawn(move || backend.resize(&grant(16)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(held(&backend), 64);
+        assert_eq!(
+            backend.memory_demand(),
+            Some(Demand {
+                held: 64,
+                required: 16,
+                wanted: 64
+            })
+        );
+        drop(active);
+        shrink.join().unwrap().unwrap();
+        assert_eq!(held(&backend), 16);
+        assert_eq!(backend.memory_demand().unwrap().wanted, 16);
+    }
+
     #[test]
     fn settings_reject_unknown_keys_unless_faulty() {
         let options: Map<String, Value> =
@@ -632,7 +958,7 @@ mod tests {
     fn non_models_fail_to_load() {
         let dir = temp_dir("bad");
         let bad = model_file(&dir, r#"{"not":"a model"}"#);
-        let backend = FakeBackend::new(Settings::default(), None);
+        let backend = FakeBackend::new(Settings::default(), Workspace::None, None);
         assert!(matches!(
             backend.load(&bad),
             Err(FakeError::InvalidArgument(_))
