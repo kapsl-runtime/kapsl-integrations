@@ -287,8 +287,8 @@ artifact lock explicitly records the exact build and packaging Cargo manifest
 hashes as compatible. Every other native recipe hash, the runtime namespace,
 the original provenance hash and every library hash still must match. The
 `kapsl-llm` updates from `0.3.6` to `0.3.7`, to `0.3.11`, to `0.4.0` (together
-with `kapsl-core` `0.4.0`) and to `0.4.1` each have such a record; they leave
-the adapter version and all C++ build inputs unchanged.
+with `kapsl-core` `0.4.0`), to `0.4.1` and to `0.6.1` each have such a record;
+they leave the adapter version and all C++ build inputs unchanged.
 
 ## Remaining migration gates
 
