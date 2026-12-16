@@ -45,6 +45,7 @@ the kit's tests can show the kit catches it. An unknown name panics.
 | `ignore-cancel` | Cancel returns but the stream goes on. | `cancel.stream` |
 | `leak-after-unload` | Memory stays reported after unload. | `unload.releases-memory` |
 | `accept-unknown-settings` | Initialize accepts settings it does not declare. | `initialize.rejects-unknown-settings` |
+| `early-report` | Native only: a stream says how it ended before its last chunk. | `infer-stream` |
 
 ## Packaging
 

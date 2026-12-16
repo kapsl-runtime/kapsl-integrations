@@ -37,6 +37,8 @@ FAULTS = {
     "leak-after-unload": "unload.releases-memory",
     "accept-unknown-settings": "initialize.rejects-unknown-settings",
 }
+# Faults in what only the in-process transport has.
+NATIVE_FAULTS = {"early-report": "infer-stream"}
 
 
 def kit() -> pathlib.Path:
@@ -89,7 +91,8 @@ class ConformanceKit(unittest.TestCase):
 
     def test_each_fault_is_caught_by_its_check(self):
         for pack in PACKS:
-            for fault, check in FAULTS.items():
+            faults = FAULTS | NATIVE_FAULTS if pack == "fake-native" else FAULTS
+            for fault, check in faults.items():
                 with self.subTest(pack=pack, fault=fault):
                     status, checks, output = self.run_kit(pack, fault=fault)
                     self.assertEqual(status, 1, output)

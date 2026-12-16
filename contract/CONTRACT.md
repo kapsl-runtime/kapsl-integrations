@@ -190,6 +190,21 @@ example, is turned on with `metadata.serving.kv.live_resize` for any backend.
 - **infer stream** emits chunks numbered from zero without gaps, then exactly
   one end event. If the client goes away, the engine cancels the request and
   waits for the end event before releasing its memory.
+- **A text generation** *should* report how the reply ended, so that the engine
+  can tell a finished reply from one cut off at its token limit. Native: the
+  result's `metadata_json` is
+
+  ```json
+  {"generation": {"finish_reason": "length", "prompt_tokens": 12, "completion_tokens": 8}}
+  ```
+
+  `finish_reason` is `stop` when the model ended the reply (an end token or a
+  stop marker) and `length` when the token limit did. `completion_tokens`
+  leaves the end token out. A stream reports it in one last chunk that has
+  `output_count` 0; every other chunk has exactly one output. A request that
+  fails or is cancelled reports nothing. Without a report the engine answers
+  `stop` and estimates the counts. The engine ignores members of
+  `metadata_json` it does not know.
 - A managed backend may declare `openai_wire`: the engine then passes OpenAI
   API requests through unchanged and the adapter translates them. Credentials
   never reach the backend.

@@ -273,9 +273,26 @@ struct OwnedOutput {
     name: Vec<u8>,
     shape: Vec<i64>,
     data: Vec<u8>,
+    metadata: Vec<u8>,
 }
 
-fn owned_result(name: &str, packet: BinaryTensorPacket) -> KapslInferenceResultV1 {
+/// How an echo ends, as the JSON a result carries. The fake's tokens are bytes
+/// of the prompt and, for the reply, whole outputs.
+fn generation_json(request: &InferenceRequest, finish_reason: &str, outputs: u64) -> Vec<u8> {
+    serde_json::json!({"generation": {
+        "finish_reason": finish_reason,
+        "prompt_tokens": request.input.data.len(),
+        "completion_tokens": outputs,
+    }})
+    .to_string()
+    .into_bytes()
+}
+
+fn owned_result(
+    name: &str,
+    packet: BinaryTensorPacket,
+    metadata: Vec<u8>,
+) -> KapslInferenceResultV1 {
     let owned = Box::into_raw(Box::new(OwnedOutput {
         view: KapslNamedTensorViewV1 {
             struct_size: std::mem::size_of::<KapslNamedTensorViewV1>() as u32,
@@ -286,6 +303,7 @@ fn owned_result(name: &str, packet: BinaryTensorPacket) -> KapslInferenceResultV
         name: name.as_bytes().to_vec(),
         shape: packet.shape,
         data: packet.data,
+        metadata,
     }));
     // SAFETY: fresh, uniquely owned allocation; freed in `release_owned`.
     let output = unsafe { &mut *owned };
@@ -306,7 +324,7 @@ fn owned_result(name: &str, packet: BinaryTensorPacket) -> KapslInferenceResultV
         struct_size: std::mem::size_of::<KapslInferenceResultV1>() as u32,
         output_count: 1,
         outputs: &output.view,
-        metadata_json: KapslSlice::empty(),
+        metadata_json: KapslSlice::from_bytes(&output.metadata),
         owner_context: owned.cast(),
     }
 }
@@ -338,7 +356,8 @@ unsafe fn run(
         .backend
         .infer(&active, &decoded, &host_cancelled(&wire))
         .map_err(failure)?;
-    Ok(owned_result(active.output_name(), output))
+    let generation = generation_json(&decoded, "stop", 1);
+    Ok(owned_result(active.output_name(), output, generation))
 }
 
 // ─── ABI entry points ─────────────────────────────────────────────────────────
@@ -565,8 +584,24 @@ unsafe extern "C" fn infer_stream(
             let (wire, decoded) = decode_request(request)?;
             let active: Active = instance.backend.begin(wire.request_id).map_err(failure)?;
             let out_of_order = instance.backend.fault() == Some(Fault::StreamOrder);
+            // The chunk that says how the stream ended has no output.
+            let report = |outputs: u64| {
+                let limited = decoded
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.max_new_tokens.is_some());
+                let finish_reason = if limited { "length" } else { "stop" };
+                let generation = generation_json(&decoded, finish_reason, outputs);
+                let mut chunk = KapslInferenceResultV1::empty();
+                chunk.metadata_json = KapslSlice::from_bytes(&generation);
+                on_chunk(user_data, wire.request_id, &chunk) == KAPSL_STATUS_OK
+            };
+            // Fault: report before the last chunk.
+            if instance.backend.fault() == Some(Fault::EarlyReport) {
+                report(0);
+            }
             let mut emit = |sequence: u64, packet: &BinaryTensorPacket| {
-                let mut chunk = owned_result(active.output_name(), packet.clone());
+                let mut chunk = owned_result(active.output_name(), packet.clone(), Vec::new());
                 // Fault: name another request after the first chunk.
                 let request_id = if out_of_order && sequence > 0 {
                     wire.request_id + 1
@@ -580,8 +615,11 @@ unsafe extern "C" fn infer_stream(
             let cancelled = host_cancelled(&wire);
             let outcome = instance
                 .backend
-                .stream(&active, &decoded, &cancelled, &mut emit);
-            outcome.map(drop).map_err(failure)
+                .stream(&active, &decoded, &cancelled, &mut emit)
+                .map_err(failure)?;
+            // A consumer that is gone does not need the report.
+            report(outcome);
+            Ok(())
         })
     }
 }
