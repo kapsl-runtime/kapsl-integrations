@@ -516,6 +516,42 @@ fn wire_request(request_id: u64, source: &InferenceRequest) -> Box<WireRequest<'
     })
 }
 
+/// What a result's `metadata_json` says about the generation (CONTRACT.md
+/// section 5).
+#[derive(serde::Deserialize)]
+struct ResultMetadata {
+    generation: Option<Generation>,
+}
+
+#[derive(serde::Deserialize)]
+#[allow(dead_code)] // Parsing the fields is the check.
+struct Generation {
+    finish_reason: FinishReason,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FinishReason {
+    Stop,
+    Length,
+}
+
+/// Whether the result reports how its generation ended. A report that is there
+/// must be a valid one.
+fn generation_report(result: &KapslInferenceResultV1) -> CallResult<bool> {
+    // SAFETY: the pack keeps the metadata until the result is released.
+    let bytes = unsafe { result.metadata_json.as_bytes() }
+        .ok_or_else(|| CallError::protocol("result metadata_json has null storage"))?;
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    let metadata: ResultMetadata = serde_json::from_slice(bytes)
+        .map_err(|error| CallError::protocol(format!("result metadata_json: {error}")))?;
+    Ok(metadata.generation.is_some())
+}
+
 /// Check one result the way the engine does, and copy its tensor.
 unsafe fn copy_result(result: &KapslInferenceResultV1) -> CallResult<BinaryTensorPacket> {
     fn protocol(message: impl Into<String>) -> CallError {
@@ -524,6 +560,7 @@ unsafe fn copy_result(result: &KapslInferenceResultV1) -> CallResult<BinaryTenso
     if result.struct_size < std::mem::size_of::<KapslInferenceResultV1>() as u32 {
         return Err(protocol("result struct is smaller than ABI v1"));
     }
+    generation_report(result)?;
     if result.output_count != 1 || result.outputs.is_null() {
         return Err(protocol(format!(
             "a result must hold exactly one output, it holds {}",
@@ -652,7 +689,9 @@ fn infer_once(
 /// Stream state shared with the chunk callback.
 struct Sink {
     request_id: u64,
+    /// Chunks with an output. The generation report is not one of them.
     chunks: AtomicU64,
+    reported: AtomicBool,
     after_cancel: AtomicU64,
     cancel_returned: AtomicBool,
     violations: Mutex<Vec<String>>,
@@ -673,16 +712,38 @@ unsafe extern "C" fn on_chunk(
             sink.request_id
         ));
     }
-    if result.is_null() {
-        problems.push("a chunk has no result".to_string());
-    } else if let Err(error) = unsafe { copy_result(&*result) } {
-        problems.push(error.message);
+    if sink.reported.load(Ordering::SeqCst) {
+        problems.push("a chunk follows the generation report".to_string());
+    }
+    let mut is_report = false;
+    // SAFETY: a non-null result is borrowed for this callback.
+    match unsafe { result.as_ref() } {
+        None => problems.push("a chunk has no result".to_string()),
+        Some(result) if result.output_count == 0 => match generation_report(result) {
+            Ok(true) => {
+                is_report = true;
+                sink.reported.store(true, Ordering::SeqCst);
+            }
+            Ok(false) => {
+                problems.push("a chunk has neither an output nor a generation report".into());
+            }
+            Err(error) => problems.push(error.message),
+        },
+        Some(result) => {
+            // SAFETY: borrowed for this callback.
+            if let Err(error) = unsafe { copy_result(result) } {
+                problems.push(error.message);
+            }
+        }
     }
     if !problems.is_empty() {
         sink.violations
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .extend(problems);
+    }
+    if is_report {
+        return KAPSL_STATUS_OK;
     }
     sink.chunks.fetch_add(1, Ordering::SeqCst);
     if sink.cancel_returned.load(Ordering::SeqCst) {
@@ -838,6 +899,7 @@ impl Instance for NativeInstance {
         let sink = Sink {
             request_id,
             chunks: AtomicU64::new(0),
+            reported: AtomicBool::new(false),
             after_cancel: AtomicU64::new(0),
             cancel_returned: AtomicBool::new(false),
             violations: Mutex::new(Vec::new()),
