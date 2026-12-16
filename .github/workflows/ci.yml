@@ -62,6 +62,16 @@ jobs:
           # The Python base package; its conformance run is skipped on Windows.
           PYTHONPATH=integrations/managed-adapter/python/src \
             python -m unittest discover -s integrations/managed-adapter/python/tests -v
+      - name: Test the Transformers pack on tiny models
+        if: runner.os == 'Linux'
+        env:
+          KAPSL_CONFORMANCE_TARGET_DIR: target/debug
+          PYTHONPATH: integrations/transformers/src:integrations/managed-adapter/python/src
+        run: |
+          python -m pip install --disable-pip-version-check \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r integrations/transformers/pack/requirements.txt
+          python -m unittest discover -s integrations/transformers/tests -v
 
   ort-cpu:
     name: ORT native adapter (CPU)
