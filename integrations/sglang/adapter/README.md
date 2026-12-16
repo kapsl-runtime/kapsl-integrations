@@ -17,14 +17,22 @@ inside SGLang and governs its KV pool.
 | Certified Python environment | [`src/environment.rs`](src/environment.rs); override with `KAPSL_SGLANG_PYTHON` |
 | Memory plan (weights, workspace, KV pool) | [`src/memory.rs`](src/memory.rs) |
 | Launcher command line and KV participant configuration | [`src/launch.rs`](src/launch.rs) |
+| The elastic pool's range and its KV grant | [`src/shared_pool.rs`](src/shared_pool.rs) |
 
 SGLang allocates its own KV pool at startup (`--max-total-tokens`, from
 `max_total_tokens` or 4096 tokens per request of the engine's target
 concurrency), so the pool is part of the memory the engine admits at load,
 sized from `config.json` or `kv_pool_bytes`. The plugin registers that pool
-with the engine's KV control socket as an opaque participant. The elastic
-tier (`live_resize`) needs a KV provisioning grant the contract does not
-carry yet; until it does, initialize refuses it as `unsupported`.
+with the engine's KV control socket as an opaque participant.
+
+With elastic KV (`metadata.serving.kv.live_resize`) the engine owns the pool
+and grows or shrinks it while SGLang serves. Before each start the adapter asks
+for the memory of the smallest pool, one full context, over the KV control
+socket (KV ABI 1.7,
+[`grants.rs`](../../managed-adapter/src/grants.rs)). The pool may grow to
+`max_total_tokens`, or to 4096 tokens for each of `maximum_concurrency`
+requests. A start the engine has no memory for fails with
+`resource_exhausted`.
 
 ## Package
 

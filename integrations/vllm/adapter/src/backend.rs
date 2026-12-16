@@ -7,13 +7,13 @@
 //! runtime directory, the adapter's working directory: the engine starts
 //! each adapter in a private directory of its own.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use kapsl_kv_abi::{KvMemoryDomain, KvProvisioningGrant};
+use kapsl_kv_abi::KvProvisionalGrant;
 use kapsl_managed_adapter::child::{reserve_loopback_port, ServerProcess};
+use kapsl_managed_adapter::grants::{selected_candidate, EngineKvGrants, KvGrants};
 use kapsl_managed_adapter::kapsl_engine_api::{
     EngineMetrics, EngineModelInfo, KvBackendCapabilities, MemoryReport,
 };
@@ -30,9 +30,7 @@ use kapsl_managed_adapter::{failure, Backend, Cancellation, StreamSink};
 use crate::environment::{find_certified_python, CertifiedPython};
 use crate::launch::{kv_transfer_config, Launch, MemoryArgument, VMM_CONFORMANCE_ENV};
 use crate::memory::{self, logged_cuda_graph_bytes};
-use crate::planner::{
-    align_elastic_plan, run_planner, GrantCandidate, GrantRequest, PlanTemplate, PlannerInvocation,
-};
+use crate::planner::{align_elastic_plan, run_planner, PlanTemplate, PlannerInvocation};
 use crate::settings::{KvCachePolicy, VllmSettings};
 
 /// The pack id.
@@ -46,50 +44,6 @@ const HEALTH_PATH: &str = "/health";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long vLLM gets to exit after SIGTERM before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(10);
-
-/// The engine's provisional KV reservation, as the adapter sees it.
-pub trait KvGrants: Send + Sync + 'static {
-    /// CUDA VMM allocation granularity of `domains`, in blocks of
-    /// `bytes_per_block`, for an elastic pool.
-    fn alignment_blocks(
-        &self,
-        domains: &BTreeSet<KvMemoryDomain>,
-        bytes_per_block: u64,
-    ) -> Result<u64, String>;
-
-    /// Reserves the largest candidate of `request` that fits.
-    fn reserve(&self, request: &GrantRequest) -> Result<ReservedGrant, String>;
-
-    /// Drops the reservations of `participant_base` that vLLM did not claim.
-    fn cancel(&self, participant_base: &str);
-}
-
-/// A reservation: the proof vLLM's connector presents, and the candidate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReservedGrant {
-    pub proof: KvProvisioningGrant,
-    pub selected: GrantCandidate,
-    pub selected_index: usize,
-}
-
-/// The engine cannot reserve KV for a managed adapter yet: exact launches
-/// (`kv_cache.mode` auto or fixed) fail as unsupported, and only
-/// `legacy_fraction` launches start.
-pub struct NoKvGrants;
-
-const NO_KV_GRANTS: &str = "this engine cannot reserve a KV cache for a managed vLLM adapter yet; use kv_cache.mode legacy_fraction";
-
-impl KvGrants for NoKvGrants {
-    fn alignment_blocks(&self, _: &BTreeSet<KvMemoryDomain>, _: u64) -> Result<u64, String> {
-        Err(NO_KV_GRANTS.to_string())
-    }
-
-    fn reserve(&self, _: &GrantRequest) -> Result<ReservedGrant, String> {
-        Err(NO_KV_GRANTS.to_string())
-    }
-
-    fn cancel(&self, _: &str) {}
-}
 
 /// Finds the certified Python at initialize; replaced in tests.
 pub type FindPython = dyn Fn() -> Result<CertifiedPython, String> + Send + Sync;
@@ -119,14 +73,14 @@ struct Loaded {
     report: MemoryReport,
 }
 
-impl VllmBackend<NoKvGrants> {
+impl VllmBackend<EngineKvGrants> {
     /// The backend as the pack runs it, with its files in the working
     /// directory.
     pub fn from_environment() -> Result<Self, String> {
         let runtime_dir = std::env::current_dir()
             .map_err(|error| format!("read the adapter's working directory: {error}"))?;
         Ok(Self::new(
-            NoKvGrants,
+            Arc::new(EngineKvGrants),
             Arc::new(find_certified_python),
             runtime_dir,
         ))
@@ -134,9 +88,9 @@ impl VllmBackend<NoKvGrants> {
 }
 
 impl<G: KvGrants> VllmBackend<G> {
-    pub fn new(grants: G, find_python: Arc<FindPython>, runtime_dir: PathBuf) -> Self {
+    pub fn new(grants: Arc<G>, find_python: Arc<FindPython>, runtime_dir: PathBuf) -> Self {
         Self {
-            grants: Arc::new(grants),
+            grants,
             find_python,
             runtime_dir,
             configured: Mutex::new(None),
@@ -221,25 +175,28 @@ impl<G: KvGrants> VllmBackend<G> {
                 .first()
                 .map(|candidate| candidate.bytes_per_block)
                 .ok_or_else(|| backend_error("the elastic plan has no grant candidates"))?;
-            let grants = self.grants.clone();
+            let (grants, kv) = (self.grants.clone(), config.kv.clone());
             let domains = template.grant_request.memory_domains.clone();
-            let alignment = blocking(move || grants.alignment_blocks(&domains, bytes_per_block))
-                .await?
-                .map_err(grant_failure)?;
+            let alignment =
+                blocking(move || grants.alignment_blocks(&kv, &domains, bytes_per_block)).await??;
             align_elastic_plan(&mut template, alignment).map_err(backend_error)?;
         }
-        let grants = self.grants.clone();
+        let (grants, kv) = (self.grants.clone(), config.kv.clone());
         let request = template.grant_request.clone();
-        let grant = blocking(move || grants.reserve(&request))
-            .await?
-            .map_err(grant_failure)?;
+        let grant = blocking(move || grants.reserve(&kv, &request)).await??;
         match self.exact_launch(config, fingerprint, &template, &grant) {
             Ok(prepared) => Ok(prepared),
             Err(failure) => {
-                self.grants.cancel(&config.kv.participant_base);
+                self.cancel_grants(config).await;
                 Err(failure)
             }
         }
+    }
+
+    /// Gives back a grant no vLLM claimed.
+    async fn cancel_grants(&self, config: &Configured) {
+        let (grants, kv) = (self.grants.clone(), config.kv.clone());
+        let _ = blocking(move || grants.cancel(&kv)).await;
     }
 
     fn exact_launch(
@@ -247,12 +204,12 @@ impl<G: KvGrants> VllmBackend<G> {
         config: &Configured,
         fingerprint: &str,
         template: &PlanTemplate,
-        grant: &ReservedGrant,
+        grant: &KvProvisionalGrant,
     ) -> Result<(String, MemoryArgument), Failure> {
-        let granted_bytes = grant
-            .selected
+        let selected = selected_candidate(&template.grant_request, grant)?;
+        let granted_bytes = selected
             .block_count
-            .checked_mul(grant.selected.bytes_per_block)
+            .checked_mul(selected.bytes_per_block)
             .ok_or_else(|| backend_error("the KV grant's bytes overflowed"))?;
         let vmm_conformance = template.live_resize
             && std::env::var(VMM_CONFORMANCE_ENV).is_ok_and(|value| value == "1");
@@ -265,13 +222,13 @@ impl<G: KvGrants> VllmBackend<G> {
             vmm_conformance,
         )
         .map_err(backend_error)?;
-        if grant.selected.effective_target_concurrency < template.target_concurrency {
+        if selected.effective_target_concurrency < template.target_concurrency {
             eprintln!(
                 "{}",
                 reduced_kv_grant_notice(
                     &config.served_model_name,
                     template.target_concurrency,
-                    grant.selected.effective_target_concurrency,
+                    selected.effective_target_concurrency,
                     granted_bytes,
                     template.requested_bytes_per_rank,
                 )
@@ -285,8 +242,8 @@ impl<G: KvGrants> VllmBackend<G> {
             template.maximum_bytes_per_rank,
             template.minimum_bytes_per_rank,
             template.target_concurrency,
-            grant.selected.effective_target_concurrency,
-            grant.selected_index,
+            selected.effective_target_concurrency,
+            grant.selected_candidate_index,
             grant.proof.authority_generation,
             template.live_resize,
         );
@@ -302,15 +259,13 @@ impl<G: KvGrants> VllmBackend<G> {
 
     async fn stop(&self) {
         let loaded = lock(&self.loaded).take();
-        let participant = lock(&self.configured)
-            .as_ref()
-            .map(|config| config.kv.participant_base.clone());
+        let configured = lock(&self.configured).clone();
         if let Some(loaded) = loaded {
             let server = loaded.server.clone();
             let _ = tokio::task::spawn_blocking(move || server.stop(STOP_GRACE)).await;
         }
-        if let Some(participant) = participant {
-            self.grants.cancel(&participant);
+        if let Some(config) = configured {
+            self.cancel_grants(&config).await;
         }
     }
 }
@@ -455,7 +410,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
             .launch(&config, &model_root, &transfer, memory, planned)
             .await;
         if launched.is_err() {
-            self.grants.cancel(&config.kv.participant_base);
+            self.cancel_grants(&config).await;
         }
         launched
     }
@@ -725,17 +680,6 @@ async fn blocking<T: Send + 'static>(
 
 fn backend_error(message: impl Into<String>) -> Failure {
     failure(ErrorCode::BackendError, message)
-}
-
-/// The engine's missing KV reservation is `unsupported`; a refused one
-/// means the devices have no room for the cache.
-fn grant_failure(message: String) -> Failure {
-    let code = if message == NO_KV_GRANTS {
-        ErrorCode::Unsupported
-    } else {
-        ErrorCode::ResourceExhausted
-    };
-    failure(code, message)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -31,7 +31,7 @@ cuda12-shared-pool = [
 [dependencies]
 futures = "0.3"
 kapsl-backend-abi = "=0.2.1"
-kapsl-kv-abi = { version = "=0.6.2", optional = true }
+kapsl-kv-abi = { version = "=0.6.4", optional = true }
 kapsl-engine-api = "=0.3.3"
 kapsl-llm = { version = "=0.6.1", default-features = false, features = ["gguf"] }
 llama-cpp-sys-2 = { package = "kapsl-llama-cpp-sys-2", version = "=0.1.146-kapsl.3", optional = true }

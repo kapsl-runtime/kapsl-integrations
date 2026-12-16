@@ -14,9 +14,11 @@ process group, so stopping the adapter stops them too. Linux only.
 | KV planning (`kv_cache.mode` auto or fixed) | [`src/planner.rs`](src/planner.rs) |
 | vLLM command line | [`src/launch.rs`](src/launch.rs) |
 
-`kv_cache.mode` `auto` and `fixed` need a KV grant from the engine, which the
-contract does not carry yet; until it does they fail at load with
-`unsupported`. `legacy_fraction` works.
+With `kv_cache.mode` `auto` (the default) or `fixed`, the adapter plans the
+cache, asks the engine for that memory over the KV control socket (KV ABI 1.7,
+[`grants.rs`](../../managed-adapter/src/grants.rs)) and starts vLLM with exactly
+what it was granted. A load the engine has no memory for fails with
+`resource_exhausted`. `legacy_fraction` asks for no grant.
 
 ## Package
 

@@ -9,3 +9,4 @@ pub mod environment;
 pub mod launch;
 pub mod memory;
 pub mod settings;
+pub mod shared_pool;

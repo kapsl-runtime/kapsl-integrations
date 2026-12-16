@@ -168,7 +168,12 @@ pub fn parse_planner_output(
             candidates,
             maximum_block_count: live_resize.then_some(maximum_block_count),
             stripe_count: None,
-            ttl: invocation.timeout,
+            ttl_ms: u64::try_from(invocation.timeout.as_millis())
+                .unwrap_or(u64::MAX)
+                .clamp(
+                    *KV_PROVISIONAL_GRANT_TTL_MS.start(),
+                    *KV_PROVISIONAL_GRANT_TTL_MS.end(),
+                ),
         },
         requested_bytes_per_rank,
         minimum_bytes_per_rank: envelope.sizing.ranks[0].minimum_bytes,

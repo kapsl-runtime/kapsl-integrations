@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kapsl_kv_abi::{KvMemoryDomain, KvProvisioningGrant};
 use kapsl_managed_adapter::kapsl_engine_api::{
     MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource, MemoryDomain,
 };
@@ -7,6 +8,7 @@ use kapsl_managed_adapter::kapsl_managed_abi::DeviceAssignment;
 
 use super::*;
 use crate::environment::ConnectorCapabilities;
+use crate::planner::GrantRequest;
 
 const GIB: usize = 1024 * 1024 * 1024;
 
@@ -17,34 +19,43 @@ struct FakeGrants {
     refuse: bool,
 }
 
-impl KvGrants for Arc<FakeGrants> {
-    fn alignment_blocks(&self, _: &BTreeSet<KvMemoryDomain>, _: u64) -> Result<u64, String> {
+impl KvGrants for FakeGrants {
+    fn alignment_blocks(
+        &self,
+        _: &KvConnection,
+        _: &BTreeSet<KvMemoryDomain>,
+        _: u64,
+    ) -> Result<u64, Failure> {
         Ok(1)
     }
 
-    fn reserve(&self, request: &GrantRequest) -> Result<ReservedGrant, String> {
+    fn reserve(
+        &self,
+        _: &KvConnection,
+        request: &GrantRequest,
+    ) -> Result<KvProvisionalGrant, Failure> {
+        request.validate().unwrap();
         lock(&self.events).push(format!(
             "reserve {} candidates for {}",
             request.candidates.len(),
             request.participant_base
         ));
         if self.refuse {
-            return Err("no room".to_string());
+            return Err(failure(ErrorCode::ResourceExhausted, "no room"));
         }
-        Ok(ReservedGrant {
+        Ok(KvProvisionalGrant {
             proof: KvProvisioningGrant {
                 token: "opaque-token".to_string(),
                 geometry_digest: request.geometry_digest.clone(),
                 authority_generation: 3,
                 expires_at_unix_ms: 42,
             },
-            selected: request.candidates[0].clone(),
-            selected_index: 0,
+            selected_candidate_index: 0,
         })
     }
 
-    fn cancel(&self, participant_base: &str) {
-        lock(&self.events).push(format!("cancel {participant_base}"));
+    fn cancel(&self, connection: &KvConnection) {
+        lock(&self.events).push(format!("cancel {}", connection.participant_base));
     }
 }
 
@@ -84,7 +95,7 @@ fn initialize(options: serde_json::Value) -> Initialize {
     }
 }
 
-fn new_backend<G: KvGrants>(grants: G, python: PathBuf, runtime_dir: &Path) -> VllmBackend<G> {
+fn new_backend<G: KvGrants>(grants: Arc<G>, python: PathBuf, runtime_dir: &Path) -> VllmBackend<G> {
     let find: Arc<FindPython> = Arc::new(move || {
         Ok(CertifiedPython {
             python: python.clone(),
@@ -120,7 +131,11 @@ fn admission(bytes: usize) -> Admission {
 #[test]
 fn the_descriptor_is_a_valid_managed_descriptor() {
     let runtime = tempfile::tempdir().unwrap();
-    let backend = new_backend(NoKvGrants, PathBuf::from("python"), runtime.path());
+    let backend = new_backend(
+        Arc::new(EngineKvGrants),
+        PathBuf::from("python"),
+        runtime.path(),
+    );
     let descriptor = backend.descriptor();
     descriptor.validate().unwrap();
     assert_eq!(descriptor.backend, "vllm");
@@ -132,7 +147,11 @@ async fn initialize_refuses_what_vllm_cannot_serve() {
     let runtime = tempfile::tempdir().unwrap();
     let auto = serde_json::json!({"kv_cache": {"mode": "auto", "target_concurrency": 4}});
     let refused = |config: Initialize| {
-        let backend = new_backend(NoKvGrants, PathBuf::from("python"), runtime.path());
+        let backend = new_backend(
+            Arc::new(EngineKvGrants),
+            PathBuf::from("python"),
+            runtime.path(),
+        );
         async move {
             let failure = backend.initialize(owner(), config).await.unwrap_err();
             assert_eq!(failure.code, ErrorCode::InvalidArgument, "{failure:?}");
@@ -179,7 +198,11 @@ async fn initialize_refuses_what_vllm_cannot_serve() {
 async fn an_initialized_backend_plans_memory_and_names_its_batch_size() {
     let runtime = tempfile::tempdir().unwrap();
     let model = model_dir();
-    let backend = new_backend(NoKvGrants, PathBuf::from("python"), runtime.path());
+    let backend = new_backend(
+        Arc::new(EngineKvGrants),
+        PathBuf::from("python"),
+        runtime.path(),
+    );
     assert_eq!(
         backend
             .planned_memory("x".to_string())
@@ -216,7 +239,11 @@ async fn an_initialized_backend_plans_memory_and_names_its_batch_size() {
 async fn a_load_needing_more_than_admitted_is_refused() {
     let runtime = tempfile::tempdir().unwrap();
     let model = model_dir();
-    let backend = new_backend(NoKvGrants, PathBuf::from("python"), runtime.path());
+    let backend = new_backend(
+        Arc::new(EngineKvGrants),
+        PathBuf::from("python"),
+        runtime.path(),
+    );
     backend
         .initialize(
             owner(),
@@ -354,29 +381,9 @@ async fn an_exact_launch_starts_vllm_with_the_granted_bytes_and_cancels_on_failu
 
 #[cfg(unix)]
 #[tokio::test]
-async fn without_the_engine_kv_reservation_an_exact_launch_is_unsupported() {
+async fn an_exact_launch_needs_the_memory_the_engine_grants() {
     let runtime = tempfile::tempdir().unwrap();
     let model = model_dir();
-    let python = stub_python(runtime.path(), &plan_for(model.path()));
-    let backend = new_backend(NoKvGrants, python, runtime.path());
-    backend
-        .initialize(
-            owner(),
-            initialize(serde_json::json!({"kv_cache": {"mode": "auto", "target_concurrency": 4}})),
-        )
-        .await
-        .unwrap();
-    let failure = backend
-        .load(model.path().display().to_string(), admission(64 * GIB))
-        .await
-        .unwrap_err();
-    assert_eq!(failure.code, ErrorCode::Unsupported, "{failure:?}");
-    assert!(failure.message.contains("legacy_fraction"));
-    assert!(
-        !runtime.path().join("vllm-args").exists(),
-        "vLLM never started"
-    );
-
     let refusing = new_backend(
         Arc::new(FakeGrants {
             refuse: true,
@@ -397,4 +404,8 @@ async fn without_the_engine_kv_reservation_an_exact_launch_is_unsupported() {
         .await
         .unwrap_err();
     assert_eq!(failure.code, ErrorCode::ResourceExhausted, "{failure:?}");
+    assert!(
+        !runtime.path().join("vllm-args").exists(),
+        "vLLM never started"
+    );
 }
