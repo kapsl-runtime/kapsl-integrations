@@ -12,7 +12,7 @@ pub(crate) struct GenerationSessionConfigurator {
     profiles: Arc<GenerationProfiles>,
     model_root: PathBuf,
     device_id: i32,
-    #[cfg(feature = "profile-tensorrt10")]
+    #[cfg(all(feature = "profile-tensorrt10", feature = "scoped-provider-runtime"))]
     allocator_address: Option<String>,
 }
 
@@ -25,7 +25,7 @@ impl OnnxSessionConfigurator for GenerationSessionConfigurator {
         let profiles = self
             .profiles_for(context.model_path, context.provider, context.device_id)
             .map_err(EngineError::backend)?;
-        #[cfg(feature = "profile-tensorrt10")]
+        #[cfg(all(feature = "profile-tensorrt10", feature = "scoped-provider-runtime"))]
         let builder = builder
             .with_config_entry(
                 crate::allocator::provider::SESSION_ALLOCATOR_KEY,
@@ -75,12 +75,12 @@ impl GenerationSessionConfigurator {
             profiles,
             model_root,
             device_id,
-            #[cfg(feature = "profile-tensorrt10")]
+            #[cfg(all(feature = "profile-tensorrt10", feature = "scoped-provider-runtime"))]
             allocator_address: None,
         })
     }
 
-    #[cfg(feature = "profile-tensorrt10")]
+    #[cfg(all(feature = "profile-tensorrt10", feature = "scoped-provider-runtime"))]
     pub(crate) fn with_allocator_address(mut self, address: String) -> Self {
         self.allocator_address = Some(address);
         self

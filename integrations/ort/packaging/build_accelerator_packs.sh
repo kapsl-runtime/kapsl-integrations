@@ -4,7 +4,9 @@ set -euo pipefail
 : "${KAPSL_VERSION:?KAPSL_VERSION is required}"
 : "${KAPSL_CUDA_RUNTIME_ROOT:?KAPSL_CUDA_RUNTIME_ROOT is required}"
 : "${KAPSL_CUDA_RUNTIME_PROVENANCE:?KAPSL_CUDA_RUNTIME_PROVENANCE is required}"
-: "${KAPSL_ORT_GOVERNED_RUNTIME_ROOT:?Build and lock the governed integration runtime first; KAPSL_ORT_GOVERNED_RUNTIME_ROOT is required}"
+# Optional: a source-built runtime (../runtime/README.md), as PROFILE/ directories.
+# Without it the packs carry the official ONNX Runtime GPU libraries.
+governed_runtime_root="${KAPSL_ORT_GOVERNED_RUNTIME_ROOT:-}"
 
 profiles="${KAPSL_ORT_PACK_PROFILES:-cuda12 tensorrt10}"
 declare -A seen_profiles=()
@@ -72,6 +74,7 @@ source_date_epoch="$(git -C "$repo_root" show -s --format=%ct HEAD)"
 output_dir="${KAPSL_ORT_PACK_OUTPUT_DIR:-$repo_root/dist/ort-accelerator}"
 build_root="${KAPSL_ORT_PACK_BUILD_DIR:-$repo_root/target/ort-accelerator-packaging}"
 notices_dir="$build_root/notices"
+official_runtime_dir="$build_root/onnxruntime-gpu"
 nvidia_license="${KAPSL_NVIDIA_LICENSE_FILE:-$KAPSL_CUDA_RUNTIME_ROOT/NVIDIA-CONTAINER-LICENSE}"
 zlib_license="${KAPSL_ZLIB_LICENSE_FILE:-$KAPSL_CUDA_RUNTIME_ROOT/ZLIB-COPYRIGHT}"
 mkdir -p "$notices_dir"
@@ -97,6 +100,13 @@ for required in "${required_inputs[@]}"; do
 done
 
 export PYTHONDONTWRITEBYTECODE=1
+if [ -z "$governed_runtime_root" ]; then
+  mkdir -p "$official_runtime_dir"
+  python3 "$repo_root/integrations/ort/packaging/fetch_ort_gpu_runtime.py" \
+    --output-dir "$official_runtime_dir"
+  ln -sfn libonnxruntime.so.1 "$official_runtime_dir/libonnxruntime.so"
+fi
+
 python3 "$repo_root/integrations/ort/packaging/generate_cargo_notices.py" \
   --manifest-path "$repo_root/Cargo.toml" \
   --package kapsl-backend-ort \
@@ -139,12 +149,16 @@ export CARGO_PROFILE_RELEASE_STRIP=symbols
 export SOURCE_DATE_EPOCH="$source_date_epoch"
 
 for profile in "${selected_profiles[@]}"; do
-  runtime_dir="$KAPSL_ORT_GOVERNED_RUNTIME_ROOT/$profile"
-  if [ ! -f "$runtime_dir/governed-runtime.json" ]; then
-    echo "Missing governed ORT runtime provenance for $profile: $runtime_dir" >&2
-    exit 1
-  fi
   feature="profile-${profile}"
+  runtime_dir="$official_runtime_dir"
+  if [ -n "$governed_runtime_root" ]; then
+    runtime_dir="$governed_runtime_root/$profile"
+    if [ ! -f "$runtime_dir/governed-runtime.json" ]; then
+      echo "Missing governed ORT runtime provenance for $profile: $runtime_dir" >&2
+      exit 1
+    fi
+    feature="${feature},scoped-provider-runtime"
+  fi
   target_dir="$build_root/target-${profile}"
   ORT_LIB_LOCATION="$runtime_dir" \
   ORT_PREFER_DYNAMIC_LINK=1 \

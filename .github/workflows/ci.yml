@@ -103,11 +103,17 @@ jobs:
 
       - name: Validate accelerator profile and governed-allocator contracts without a GPU
         run: |
-          for profile in profile-cuda12 profile-tensorrt10; do
+          # Published packs use the official ONNX Runtime; the second pair keeps
+          # the opt-in source-built runtime (integrations/ort/runtime) working.
+          for features in \
+            profile-cuda12 \
+            profile-tensorrt10 \
+            profile-cuda12,scoped-provider-runtime \
+            profile-tensorrt10,scoped-provider-runtime; do
             cargo clippy \
               -p kapsl-backend-ort \
               --no-default-features \
-              --features "$profile" \
+              --features "$features" \
               --all-targets \
               --locked \
               -- \
@@ -115,7 +121,7 @@ jobs:
             cargo test \
               -p kapsl-backend-ort \
               --no-default-features \
-              --features "$profile" \
+              --features "$features" \
               --locked
           done
 
