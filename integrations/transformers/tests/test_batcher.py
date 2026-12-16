@@ -4,9 +4,11 @@ import asyncio
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 import numpy as np
 from kapsl_managed_adapter import Cancellation, ErrorCode, Failure
+from kapsl_transformers_adapter import batcher as module
 from kapsl_transformers_adapter.batcher import MAX_BATCH_TEXTS, Batcher, batch_shapes
 
 
@@ -40,6 +42,8 @@ class ShapesTest(unittest.TestCase):
             (600, 512, [(1, 512), (256, 2)]),
             (100, 50, [(2, 50), (100, 1)]),
             (16384, 32, [(256, 32)]),
+            # Longer texts do not run in such a batch.
+            (2048, 8192, [(1, 2048), (256, 8)]),
         ):
             with self.subTest(tokens=tokens, length=length):
                 self.assertEqual(batch_shapes(tokens, length), shapes)
@@ -54,8 +58,8 @@ class BatcherTest(unittest.IsolatedAsyncioTestCase):
         # A failed test must not leave the thread waiting.
         self.addCleanup(self.model.go.set)
 
-    def batcher(self, tokens=64):
-        return Batcher(self.model, self.thread, tokens)
+    def batcher(self, tokens=64, largest=None):
+        return Batcher(self.model, self.thread, tokens, largest or tokens)
 
     async def hold(self, batcher):
         """Starts a request and returns while its batch runs."""
@@ -154,6 +158,118 @@ class BatcherTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Failure):
             await self.batcher().run([text(1)], cancel)
         self.assertEqual(self.model.batches, [])
+
+
+class BudgetTest(BatcherTest):
+    """A budget that changes, as with elastic memory. The batcher does all it
+    does with a fixed one, too."""
+
+    def batcher(self, tokens=64, largest=None):
+        return Batcher(self.model, self.thread, tokens, largest or 8 * tokens)
+
+    async def settled(self, batcher):
+        """Waits until no batch runs."""
+        while batcher._task is not None:
+            await asyncio.sleep(0.001)
+
+    async def test_a_text_above_the_budget_waits_and_shorter_ones_pass_it(self):
+        batcher = self.batcher(16, 64)
+        long = asyncio.ensure_future(batcher.run([text(40), text(3)], Cancellation()))
+        await asyncio.sleep(0)
+        for length in (16, 5):
+            self.assertEqual((await batcher.run([text(length)], Cancellation())).tolist(), [[1, length]])
+        self.assertFalse(long.done())
+        self.assertEqual(batcher.waiting, 1)
+        batcher.set_budget(32)
+        await self.settled(batcher)
+        self.assertFalse(long.done())
+        batcher.set_budget(64)
+        self.assertEqual((await long).tolist(), [[1, 40], [1, 3]])
+        self.assertEqual(self.model.batches[-1], [40])
+
+    async def test_a_text_that_gets_no_memory_fails_alone(self):
+        batcher = self.batcher(16, 64)
+        with mock.patch.object(module, "GROWTH_TIMEOUT", 0.2):
+            long = asyncio.ensure_future(batcher.run([text(40)], Cancellation()))
+            await asyncio.sleep(0)
+            self.assertEqual((await batcher.run([text(5)], Cancellation())).tolist(), [[1, 5]])
+            self.assertFalse(long.done())
+            with self.assertRaisesRegex(Failure, "40 tokens and the model has memory for 16") as raised:
+                await asyncio.wait_for(long, 5)
+        self.assertIs(raised.exception.code, ErrorCode.RESOURCE_EXHAUSTED)
+        self.assertEqual(batcher.waiting, 0)
+        self.assertEqual(batcher.demand()[0], 0)
+        self.assertEqual((await batcher.run([text(5)], Cancellation())).tolist(), [[1, 5]])
+
+    async def test_the_time_for_more_memory_ends_with_the_need(self):
+        with mock.patch.object(module, "GROWTH_TIMEOUT", 0.2):
+            batcher = self.batcher(16, 64)
+            first = await self.hold(batcher)
+            # Fits after all, and has to wait for its turn only.
+            grown = asyncio.ensure_future(batcher.run([text(40)], Cancellation()))
+            cancel = Cancellation()
+            cancelled = asyncio.ensure_future(batcher.run([text(50)], cancel))
+            await asyncio.sleep(0)
+            batcher.set_budget(64)
+            cancel.cancel()
+            await asyncio.sleep(0.4)
+            self.assertFalse(grown.done())
+            # And no longer fits, from here on.
+            batcher.set_budget(16)
+            self.model.go.set()
+            await first
+            with self.assertRaisesRegex(Failure, "40 tokens"):
+                await grown
+            with self.assertRaisesRegex(Failure, "cancelled"):
+                await cancelled
+        self.assertEqual(self.model.batches, [[1]])
+
+    async def test_a_smaller_budget_counts_from_the_next_batch_on(self):
+        batcher = self.batcher(32, 32)
+        first = await self.hold(batcher)
+        request = asyncio.ensure_future(batcher.run([text(8)] * 4, Cancellation()))
+        await asyncio.sleep(0)
+        batcher.set_budget(16)
+        self.model.go.set()
+        await asyncio.gather(first, request)
+        self.assertEqual(self.model.batches, [[1], [8, 8], [8, 8]])
+
+    async def test_the_demand(self):
+        batcher = self.batcher(16, 64)
+        self.assertEqual(batcher.demand(), (0, 0))
+        await batcher.run([text(3)] * 2, Cancellation())
+        # What ran since the last question, and then nothing.
+        self.assertEqual(batcher.demand(), (0, 6))
+        self.assertEqual(batcher.demand(), (0, 0))
+        # The largest budget takes eight of these.
+        first = await self.hold(batcher)
+        request = asyncio.ensure_future(batcher.run([text(8)] * 10, Cancellation()))
+        await asyncio.sleep(0)
+        self.assertEqual(batcher.demand(), (8, 64))
+        self.assertEqual(batcher.demand(), (8, 64))
+        self.model.go.set()
+        await asyncio.gather(first, request)
+        self.assertEqual(batcher.demand(), (0, 64))
+        # A text above the budget is wanted as long as it waits.
+        long = asyncio.ensure_future(batcher.run([text(40)], Cancellation()))
+        await asyncio.sleep(0)
+        await self.settled(batcher)
+        self.assertEqual(batcher.demand(), (40, 40))
+        self.assertEqual(batcher.demand(), (40, 40))
+        long.cancel()
+        await asyncio.gather(long, return_exceptions=True)
+        self.assertEqual(batcher.demand(), (0, 0))
+
+    async def test_a_batch_that_runs_is_wanted(self):
+        batcher = self.batcher(16, 64)
+        first = await self.hold(batcher)
+        self.assertEqual(batcher.demand(), (0, 1))
+        self.assertEqual(batcher.demand(), (0, 1))
+        self.model.go.set()
+        await first
+        await self.settled(batcher)
+        self.assertEqual(batcher.demand(), (0, 1))
+        self.assertEqual(batcher.demand(), (0, 0))
 
 
 if __name__ == "__main__":

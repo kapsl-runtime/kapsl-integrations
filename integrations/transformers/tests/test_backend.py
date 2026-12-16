@@ -7,7 +7,10 @@ import logging
 import pathlib
 import shutil
 import tempfile
+import threading
+import types
 import unittest
+from unittest import mock
 
 import numpy as np
 import tiny
@@ -30,6 +33,7 @@ from kapsl_managed_adapter import (
 from kapsl_transformers_adapter import models
 from kapsl_transformers_adapter.backend import TransformersBackend
 from kapsl_transformers_adapter.identity import BACKEND, PACK_VERSION
+from kapsl_transformers_adapter.memory import Step
 from sentence_transformers import CrossEncoder, SentenceTransformer
 from torch.profiler import ProfilerActivity, profile
 from transformers import BertConfig, BertModel, pipeline
@@ -71,7 +75,9 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
         """A path for a new model."""
         return self.root / f"model-{next(self.numbers)}"
 
-    async def initialized(self, task, settings=None, metadata=None, profile="cpu", devices=None, kv_connection=None):
+    async def initialized(
+        self, task, settings=None, metadata=None, profile="cpu", devices=None, kv_connection=None, elastic=False
+    ):
         backend = TransformersBackend(profile)
         self.addAsyncCleanup(backend.shutdown)
         manifest = {"task": task}
@@ -85,6 +91,7 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
             manifest=manifest,
             options=settings or {},
             kv_connection=kv_connection,
+            elastic_memory=elastic,
         )
         await backend.initialize(OWNER, config)
         return backend
@@ -149,9 +156,7 @@ class EmbedTest(BackendTest):
         await self.refused(self.infer(backend, tensors(tiny.sentence(80))), "the model takes 64")
 
     async def test_a_model_with_a_default_prompt(self):
-        weights = tiny.embedder(
-            self.folder(), "mean", prompts={"document": "w7 w8 "}, default_prompt_name="document"
-        )
+        weights = tiny.embedder(self.folder(), "mean", prompts={"document": "w7 w8 "}, default_prompt_name="document")
         backend, _ = await self.check_short(weights)
         await self.refused(self.infer(backend, tensors([5, 6])), "send text and not token IDs")
 
@@ -256,9 +261,7 @@ class RerankTest(BackendTest):
         backend = await self.loaded(weights, "rerank")
         await self.refused(self.infer(backend, tensors("w1")), "a query and at least one document")
         await self.refused(self.infer(backend, tensors([5], [6])), "must be text, not a int32 tensor")
-        await self.refused(
-            self.infer(backend, tensors("w1", tiny.sentence(29))), "a query and document have 33 tokens"
-        )
+        await self.refused(self.infer(backend, tensors("w1", tiny.sentence(29))), "a query and document have 33 tokens")
         backend = await self.initialized("rerank")
         await self.refused(self.load(backend, tiny.classifier(self.folder(), labels=3)), "this model gives 3")
 
@@ -370,7 +373,7 @@ class LifeCycleTest(BackendTest):
                 await self.refused(self.initialized(**arguments), text)
         await self.refused(
             self.initialized("embed", kv_connection={"live_resize": {"enabled": True}}),
-            "has no KV cache",
+            "has no KV cache to resize",
             ErrorCode.UNSUPPORTED,
         )
 
@@ -396,6 +399,189 @@ class LifeCycleTest(BackendTest):
         self.assertFalse((root / "ran").exists())
 
 
+class ElasticMemoryTest(BackendTest):
+    """The engine moves a loaded model between the steps of its plan."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.weights = tiny.embedder(cls.root / "grows", sizes=tiny.GROWS)
+
+    async def start(self, settings=None):
+        backend = await self.initialized("embed", settings or {"max_batch_tokens": 8192}, elastic=True)
+        self.planned = await backend.planned_memory(self.weights)
+        await backend.load(self.weights, Admission("model", (), self.planned))
+        return backend
+
+    def grant(self, backend, step):
+        return Admission("resized", (), backend._plan.report(OWNER, step))
+
+    async def demand(self, backend):
+        (row,) = await backend.memory_demand()
+        row.validate()
+        return row
+
+    async def long_request(self, backend):
+        """A request that has begun to wait for the middle step."""
+        request = asyncio.ensure_future(self.infer(backend, tensors(tiny.sentence(3000)), 1))
+        while (await self.demand(backend)).required != backend._plan.steps[1].workspace:
+            await asyncio.sleep(0.01)
+        return request
+
+    async def test_a_model_starts_at_its_smallest_step(self):
+        fixed = await self.initialized("embed", {"max_batch_tokens": 8192})
+        most = await fixed.planned_memory(self.weights)
+        backend = await self.start()
+        steps = backend._plan.steps
+        self.assertEqual([step.tokens for step in steps], [2048, 4096, 8192])
+        self.assertEqual(self.planned, backend._plan.report(OWNER, steps[0]))
+        self.assertEqual(await backend.actual_memory(), self.planned)
+        # Without the switch, the plan is the largest.
+        self.assertEqual(most, backend._plan.report(OWNER, steps[-1]))
+        row = await self.demand(backend)
+        self.assertEqual((row.held, row.required, row.wanted), (steps[0].workspace,) * 3)
+        # And it starts there again.
+        await backend.resize_memory(self.grant(backend, steps[-1]))
+        await backend.unload()
+        self.assertEqual(await backend.actual_memory(), MemoryReport())
+        await backend.load(self.weights, Admission("model", (), self.planned))
+        self.assertEqual((await self.demand(backend)).held, steps[0].workspace)
+
+    async def test_the_answers_are_the_same_at_every_step(self):
+        backend = await self.start()
+        texts = [tiny.sentence(words, words) for words in (3, 900, 40, 1500, 1, 900, 700, 2)]
+        answers = []
+        small, middle, large = backend._plan.steps
+        for step in (small, middle, large, small, large, middle):
+            report = await backend.resize_memory(self.grant(backend, step))
+            self.assertEqual(report, backend._plan.report(OWNER, step))
+            self.assertEqual(await backend.actual_memory(), report)
+            self.assertEqual((await backend.metrics()).memory_usage, backend._plan.weights + step.workspace)
+            answers.append(await self.infer(backend, tensors(*texts)))
+            row = await self.demand(backend)
+            self.assertEqual((row.held, row.required), (step.workspace, small.workspace))
+            self.assertEqual(row.wanted, large.workspace)
+        for answer in answers[1:]:
+            self.assertGreater(cosines(answer, answers[0]).min(), 0.9999)
+
+    async def test_a_long_text_waits_for_memory_and_short_ones_do_not(self):
+        backend = await self.start()
+        small, middle, large = backend._plan.steps
+        long = await self.long_request(backend)
+        self.assertEqual((await self.infer(backend, tensors("w1"), 2)).shape, (1, 32))
+        row = await self.demand(backend)
+        self.assertEqual((row.held, row.required), (small.workspace, middle.workspace))
+        self.assertFalse(long.done())
+        await backend.resize_memory(self.grant(backend, middle))
+        answer = await long
+        await backend.resize_memory(self.grant(backend, large))
+        again = await self.infer(backend, tensors(tiny.sentence(3000)), 3)
+        self.assertGreater(cosines(answer, again).min(), 0.9999)
+
+    async def test_a_resize_waits_for_the_batch_that_runs(self):
+        backend = await self.start()
+        small, middle, large = backend._plan.steps
+        await backend.resize_memory(self.grant(backend, large))
+        forward, started, go = backend._model.forward, threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def held(batch):
+            started.set()
+            go.wait(10)
+            return forward(batch)
+
+        backend._model.forward = held
+        request = asyncio.ensure_future(self.infer(backend, tensors(tiny.sentence(3000))))
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 10)
+        resize = asyncio.ensure_future(backend.resize_memory(self.grant(backend, small)))
+        await asyncio.sleep(0.05)
+        self.assertFalse(resize.done())
+        self.assertEqual((await self.demand(backend)).held, large.workspace)
+        self.assertEqual(await backend.actual_memory(), backend._plan.report(OWNER, large))
+        go.set()
+        self.assertEqual((await request).shape, (1, 32))
+        self.assertEqual(await resize, self.planned)
+
+    async def test_a_grant_between_two_steps_and_one_below_all(self):
+        backend = await self.start()
+        small, middle, large = backend._plan.steps
+        between = Step(0, large.workspace - 1)
+        self.assertEqual(await backend.resize_memory(self.grant(backend, between)), backend._plan.report(OWNER, middle))
+        below = Step(0, small.workspace - 1)
+        await self.refused(
+            backend.resize_memory(self.grant(backend, below)), "the grant admits", ErrorCode.RESOURCE_EXHAUSTED
+        )
+        self.assertEqual((await self.demand(backend)).held, middle.workspace)
+
+    async def test_a_step_that_does_not_fit_is_not_taken(self):
+        backend = await self.start()
+        small, middle, large = backend._plan.steps
+        long = await self.long_request(backend)
+        with mock.patch.object(backend._model, "try_batches", side_effect=torch.OutOfMemoryError("CUDA is full")):
+            await self.refused(
+                backend.resize_memory(self.grant(backend, large)), "CUDA is full", ErrorCode.RESOURCE_EXHAUSTED
+            )
+        self.assertEqual(await backend.actual_memory(), self.planned)
+        self.assertEqual((await self.infer(backend, tensors("w1"), 2)).shape, (1, 32))
+        self.assertFalse(long.done())
+        await backend.resize_memory(self.grant(backend, middle))
+        self.assertEqual((await long).shape, (1, 32))
+
+    async def test_what_pytorch_is_told_on_a_gpu(self):
+        backend = await self.start()
+        small, middle, large = backend._plan.steps
+        weights, total = backend._plan.weights, 1 << 34
+        calls, kept = [], [0]
+
+        def limit(fraction, device):
+            calls.append(("limit", round(fraction * total) - weights))
+
+        # With what the backend reports meanwhile: the larger step of the two.
+        def empty():
+            calls.append(("empty", backend._held.workspace))
+
+        def try_batches(shapes):
+            calls.append((shapes, backend._held.workspace))
+
+        gpu = types.SimpleNamespace(total_memory=total)
+        backend._cuda_device = 0
+        backend._model.try_batches = try_batches
+        with (
+            mock.patch.object(torch.cuda, "is_initialized", lambda: True),
+            mock.patch.object(torch.cuda, "get_device_properties", lambda device: gpu),
+            mock.patch.object(torch.cuda, "set_per_process_memory_fraction", limit),
+            mock.patch.object(torch.cuda, "empty_cache", empty),
+            mock.patch.object(torch.cuda, "memory_reserved", lambda device: kept[0]),
+        ):
+            # Larger: allowed, tried with the largest batches, then used.
+            await backend.resize_memory(self.grant(backend, large))
+            self.assertEqual(calls, [("limit", large.workspace), ([(2, 4096), (256, 32)], large.workspace)])
+            # Smaller, and PyTorch keeps too much: as it was.
+            calls.clear()
+            kept[0] = weights + small.workspace + 1
+            await self.refused(
+                backend.resize_memory(self.grant(backend, small)), "PyTorch still holds", ErrorCode.RESOURCE_EXHAUSTED
+            )
+            emptied = ("empty", large.workspace)
+            self.assertEqual(calls, [("limit", small.workspace), emptied, ("limit", large.workspace), emptied])
+            self.assertEqual((await self.demand(backend)).held, large.workspace)
+            # Smaller, and it fits.
+            calls.clear()
+            kept[0] -= 1
+            await backend.resize_memory(self.grant(backend, small))
+            self.assertEqual(calls, [("limit", small.workspace), emptied])
+            # A GPU that fails while it is tried is left alone.
+            calls.clear()
+            backend._model.try_batches = mock.Mock(side_effect=torch.cuda.AcceleratorError("CUDA error", 1))
+            await self.refused(
+                backend.resize_memory(self.grant(backend, middle)), "the GPU failed", ErrorCode.BACKEND_ERROR
+            )
+            self.assertEqual(calls, [("limit", middle.workspace)])
+            self.assertFalse((await backend.health()).healthy)
+            self.assertEqual((await self.demand(backend)).held, small.workspace)
+            await backend.unload()
+
+
 class PlanTest(BackendTest):
     """The plan is made from the model's own code, without its weights."""
 
@@ -410,7 +596,8 @@ class PlanTest(BackendTest):
         self.assertEqual(models.length_limit(self.bert(max_position_embeddings=512), None), 512)
 
     async def test_the_peak_is_what_pytorch_allocates(self):
-        model = BertModel(BertConfig(**{**tiny.SIZES, "hidden_size": 128, "intermediate_size": 512})).eval()
+        sizes = {"hidden_size": 128, "intermediate_size": 512, "max_position_embeddings": 512}
+        model = BertModel(BertConfig(**{**tiny.SIZES, **sizes})).eval()
         for texts, length in ((8, 128), (64, 16)):
             ids = torch.full((texts, length), 5)
             mask = torch.ones_like(ids)

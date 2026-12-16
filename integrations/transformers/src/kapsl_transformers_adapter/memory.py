@@ -4,15 +4,20 @@ The plan is also the limit: on a GPU, `models` caps PyTorch at the planned
 weights and workspace and runs the largest batch once while loading. A model
 whose plan is too small fails to load; it never takes memory the engine
 promised to another model.
+
+The workspace depends on the tokens in a batch, so it has a step for each of
+a few batch sizes. With elastic memory the model starts at the smallest and
+the engine moves it between them; without, the largest is the only one.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from kapsl_managed_adapter import (
     Admission,
+    ElasticAllocation,
     Failure,
     InstanceIdentity,
     MemoryAllocation,
@@ -32,6 +37,8 @@ WORKSPACE_MIN_BYTES = 64 * MIB
 # `workspace` counts tensors. PyTorch's allocator rounds them up and leaves
 # gaps between them, for which this is added, in percent.
 WORKSPACE_MARGIN = 130
+# The batch sizes of elastic memory are this, its doubles, and the budget.
+SMALLEST_STEP_TOKENS = 2048
 
 FLOAT_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 OTHER_BYTES = {"I64": 8, "U64": 8, "I32": 4, "U32": 4, "I16": 2, "U16": 2, "I8": 1, "U8": 1, "BOOL": 1}
@@ -66,6 +73,24 @@ def weight_bytes(files: ModelFiles, dtype: str) -> int:
     return total
 
 
+def step_tokens(batch_tokens: int, elastic: bool) -> List[int]:
+    """The batch sizes to plan, ascending. `batch_tokens` is the last."""
+    sizes = []
+    size = SMALLEST_STEP_TOKENS
+    while elastic and size < batch_tokens:
+        sizes.append(size)
+        size *= 2
+    return [*sizes, batch_tokens]
+
+
+@dataclass(frozen=True, order=True)
+class Step:
+    """Batches of up to `tokens` tokens, and the workspace they need."""
+
+    tokens: int
+    workspace: int
+
+
 @dataclass(frozen=True)
 class Plan:
     """The memory of one loaded model."""
@@ -73,38 +98,83 @@ class Plan:
     # None on a CPU.
     cuda_device: Optional[int]
     weights: int
-    workspace: int
+    # Ascending in tokens and in bytes.
+    steps: Tuple[Step, ...]
 
     @classmethod
-    def of(cls, cuda_device: Optional[int], weights: int, batch_peak: int) -> "Plan":
-        """`batch_peak` is the most the tensors of one batch take."""
-        return cls(cuda_device, weights, max(batch_peak * WORKSPACE_MARGIN // 100, WORKSPACE_MIN_BYTES))
+    def of(cls, cuda_device: Optional[int], weights: int, batch_peaks: Iterable[Tuple[int, int]]) -> "Plan":
+        """`batch_peaks` has the tokens of each step, ascending, and the most
+        the tensors of one such batch take."""
+        steps: List[Step] = []
+        workspace = WORKSPACE_MIN_BYTES
+        for tokens, peak in batch_peaks:
+            # A step also serves the batches of the steps below it.
+            workspace = max(workspace, peak * WORKSPACE_MARGIN // 100)
+            if steps and steps[-1].workspace == workspace:
+                steps.pop()
+            steps.append(Step(tokens, workspace))
+        return cls(cuda_device, weights, tuple(steps))
 
     @property
     def device_kind(self) -> str:
         return "cpu" if self.cuda_device is None else "cuda"
 
-    def report(self, owner: InstanceIdentity) -> MemoryReport:
-        model = MemoryDomain.host() if self.cuda_device is None else MemoryDomain.cuda(self.cuda_device)
+    @property
+    def device(self) -> MemoryDomain:
+        return MemoryDomain.host() if self.cuda_device is None else MemoryDomain.cuda(self.cuda_device)
+
+    def report(self, owner: InstanceIdentity, step: Step) -> MemoryReport:
+        """What the model holds at `step`."""
         rows: Tuple[Tuple[str, MemoryDomain, MemoryClass, int], ...] = (
-            ("weights", model, MemoryClass.PERSISTENT_WEIGHTS, self.weights),
-            ("workspace", model, MemoryClass.TRANSIENT_WORKSPACE, self.workspace),
+            ("weights", self.device, MemoryClass.PERSISTENT_WEIGHTS, self.weights),
+            ("workspace", self.device, MemoryClass.TRANSIENT_WORKSPACE, step.workspace),
             ("process", MemoryDomain.host(), MemoryClass.MODEL_SESSION, HOST_PROCESS_BYTES[self.device_kind]),
         )
         if self.cuda_device is not None:
-            rows += (("context", model, MemoryClass.MODEL_SESSION, CUDA_CONTEXT_BYTES),)
+            rows += (("context", self.device, MemoryClass.MODEL_SESSION, CUDA_CONTEXT_BYTES),)
         return MemoryReport.of(
-            MemoryAllocation(f"transformers:{owner.model_id}:{owner.replica_id}:{part}", domain, kind, size)
-            for part, domain, kind, size in rows
+            MemoryAllocation(_allocation_id(owner, part), domain, kind, size) for part, domain, kind, size in rows
         )
+
+    def demand(self, owner: InstanceIdentity, held: Step, required: int, wanted: int) -> ElasticAllocation:
+        """The workspace, with `required` and `wanted` in tokens per batch."""
+        return ElasticAllocation(
+            _allocation_id(owner, "workspace"),
+            self.device,
+            tuple(step.workspace for step in self.steps),
+            held=held.workspace,
+            required=self._step_for(required).workspace,
+            wanted=self._step_for(wanted).workspace,
+        )
+
+    def _step_for(self, tokens: int) -> Step:
+        return next(step for step in self.steps if step.tokens >= tokens)
+
+    def step_within(self, owner: InstanceIdentity, admission: Admission) -> Step:
+        """The largest step the grant has room for."""
+        shortfall = None
+        for step in reversed(self.steps):
+            shortfall = _shortfall(self.report(owner, step), admission)
+            if shortfall is None:
+                return step
+        raise Failure.resource_exhausted(str(shortfall))
+
+
+def _allocation_id(owner: InstanceIdentity, part: str) -> str:
+    return f"transformers:{owner.model_id}:{owner.replica_id}:{part}"
 
 
 def check_admission(planned: MemoryReport, admission: Admission) -> None:
     """Refuses a load that needs more than the engine admitted."""
+    shortfall = _shortfall(planned, admission)
+    if shortfall is not None:
+        raise Failure.resource_exhausted(shortfall)
+
+
+def _shortfall(planned: MemoryReport, admission: Admission) -> Optional[str]:
     for domain in {row.domain for row in planned.allocations}:
         needed, admitted = planned.bytes_for_domain(domain), admission.limits.bytes_for_domain(domain)
         if needed > admitted:
             where = domain.kind if domain.device_id is None else f"{domain.kind}:{domain.device_id}"
-            raise Failure.resource_exhausted(
-                f"the model needs {needed} bytes on {where} and the grant admits {admitted}"
-            )
+            return f"the model needs {needed} bytes on {where} and the grant admits {admitted}"
+    return None
