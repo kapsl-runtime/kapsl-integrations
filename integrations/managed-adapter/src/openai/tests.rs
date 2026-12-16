@@ -104,8 +104,11 @@ fn timeouts_follow_the_reply_kind() {
     let stream = request_timeouts(Some(5_000), Reply::Stream);
     assert_eq!(stream.total, Duration::from_secs(5));
     assert_eq!(stream.headers, Duration::from_secs(5));
+    // A streamed request may wait in the server's queue for its whole budget.
+    // Once output has started, silence means the server is stuck.
     let long = request_timeouts(Some(120_000), Reply::Stream);
-    assert_eq!(long.headers, STREAM_HEADER_TIMEOUT);
+    assert_eq!(long.headers, Duration::from_secs(120));
+    assert_eq!(long.first_body, Duration::from_secs(120));
     assert_eq!(long.idle_body, IDLE_BODY_TIMEOUT);
 }
 

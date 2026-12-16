@@ -210,6 +210,7 @@ impl HttpBridge {
                 body,
                 self.config.max_sse_buffer_bytes,
                 total_deadline,
+                timeouts.first_body,
                 timeouts.idle_body,
                 cancellation,
             ),
@@ -279,6 +280,7 @@ impl HttpBridge {
             body: decode_raw_body(
                 response.into_body(),
                 started + timeouts.total,
+                timeouts.first_body,
                 timeouts.idle_body,
                 cancellation,
             ),

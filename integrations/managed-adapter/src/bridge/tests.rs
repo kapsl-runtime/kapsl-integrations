@@ -270,6 +270,7 @@ async fn terminal_event_drains_the_remaining_body_for_pool_reuse() {
         1024,
         Instant::now() + Duration::from_secs(2),
         Duration::from_secs(1),
+        Duration::from_secs(1),
         Some(cancellation.clone()),
     );
 
@@ -308,6 +309,7 @@ async fn decoder_is_pull_based_and_applies_backpressure() {
         1024,
         Instant::now() + Duration::from_secs(2),
         Duration::from_secs(1),
+        Duration::from_secs(1),
         None,
     );
 
@@ -326,6 +328,7 @@ async fn oversized_unterminated_event_fails_closed() {
         32,
         Instant::now() + Duration::from_secs(2),
         Duration::from_secs(1),
+        Duration::from_secs(1),
         None,
     );
     assert!(matches!(
@@ -341,6 +344,7 @@ async fn large_network_chunk_with_small_events_respects_event_limit() {
         body,
         12,
         Instant::now() + Duration::from_secs(2),
+        Duration::from_secs(1),
         Duration::from_secs(1),
         None,
     )
@@ -361,6 +365,7 @@ async fn cancellation_interrupts_an_idle_body() {
         body,
         1024,
         Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
         Duration::from_secs(5),
         Some(cancellation.clone()),
     );
@@ -384,6 +389,7 @@ async fn cancellation_preempts_events_buffered_in_one_network_chunk() {
         1024,
         Instant::now() + Duration::from_secs(2),
         Duration::from_secs(1),
+        Duration::from_secs(1),
         Some(cancellation.clone()),
     );
 
@@ -399,7 +405,14 @@ async fn cancellation_preempts_events_buffered_in_one_network_chunk() {
 async fn total_deadline_preempts_events_buffered_in_one_network_chunk() {
     let body = Body::from("data: first\n\ndata: second\n\ndata: third\n\n");
     let total_deadline = Instant::now() + Duration::from_millis(50);
-    let mut events = decode_sse_body(body, 1024, total_deadline, Duration::from_secs(1), None);
+    let mut events = decode_sse_body(
+        body,
+        1024,
+        total_deadline,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        None,
+    );
 
     assert_eq!(events.next().await.unwrap().unwrap(), b"first");
     tokio::time::sleep_until(total_deadline + Duration::from_millis(1)).await;
@@ -450,4 +463,91 @@ fn endpoint_and_path_are_restricted_to_the_managed_origin() {
         bridge.uri("/health?probe=1").unwrap().to_string(),
         "http://127.0.0.1:8000/health?probe=1"
     );
+}
+
+/// An event stream whose headers, first event and later events each wait for
+/// the given time.
+async fn slow_stream(
+    headers_after: Duration,
+    first_after: Duration,
+    next_after: Duration,
+) -> TestServer {
+    start_server(Arc::new(AtomicUsize::new(0)), move |_request| async move {
+        tokio::time::sleep(headers_after).await;
+        let events = futures::stream::unfold(0usize, move |index| async move {
+            tokio::time::sleep(if index == 0 { first_after } else { next_after }).await;
+            let event: &'static [u8] = match index {
+                0 => b"data: one\n\n",
+                1 => b"data: two\n\n",
+                2 => b"data: [DONE]\n\n",
+                _ => return None,
+            };
+            Some((Ok::<_, Infallible>(Bytes::from_static(event)), index + 1))
+        });
+        Ok(Response::builder()
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::wrap_stream(events))
+            .unwrap())
+    })
+    .await
+}
+
+const NOW: Duration = Duration::ZERO;
+/// Longer than the idle limit of [`queued_timeouts`], far below its others.
+const A_WHILE: Duration = Duration::from_millis(400);
+
+/// Output may take its time to start, but not to continue.
+fn queued_timeouts() -> RequestTimeouts {
+    let total = Duration::from_secs(20);
+    RequestTimeouts::new(total, Duration::from_millis(150), total).with_first_body(total)
+}
+
+/// The events of a raw and a decoded stream, or how it failed.
+async fn both_streams(server: &TestServer) -> [Result<Vec<u8>, BridgeError>; 2] {
+    let bridge = HttpBridge::new(&server.endpoint).unwrap();
+    let raw = bridge
+        .post_json_raw("/v1/completions", b"{}".to_vec(), queued_timeouts(), None)
+        .await
+        .unwrap();
+    let decoded = bridge
+        .post_json_sse("/v1/completions", b"{}".to_vec(), queued_timeouts(), None)
+        .await
+        .unwrap();
+    let mut results = [Ok(Vec::new()), Ok(Vec::new())];
+    for (mut stream, result) in [raw.body, decoded.events].into_iter().zip(&mut results) {
+        while let Some(chunk) = stream.next().await {
+            match (chunk, result.as_mut()) {
+                (Ok(chunk), Ok(all)) => all.extend(chunk),
+                (Err(error), _) => {
+                    *result = Err(error);
+                    break;
+                }
+                (Ok(_), Err(_)) => unreachable!("the loop ends at the first error"),
+            }
+        }
+    }
+    results
+}
+
+#[tokio::test]
+async fn a_queued_stream_may_wait_for_its_first_output() {
+    // SGLang holds the headers back until the first token; vLLM sends them at
+    // once and is then silent. Neither is stuck.
+    for (headers_after, first_after) in [(A_WHILE, NOW), (NOW, A_WHILE)] {
+        let server = slow_stream(headers_after, first_after, NOW).await;
+        let [raw, decoded] = both_streams(&server).await;
+        assert_eq!(raw.unwrap(), b"data: one\n\ndata: two\n\ndata: [DONE]\n\n");
+        assert_eq!(decoded.unwrap(), b"onetwo[DONE]");
+    }
+}
+
+#[tokio::test]
+async fn a_stream_that_falls_silent_after_its_first_output_is_stuck() {
+    let server = slow_stream(NOW, NOW, A_WHILE).await;
+    for result in both_streams(&server).await {
+        assert!(
+            matches!(result, Err(BridgeError::IdleBodyTimeout)),
+            "{result:?}"
+        );
+    }
 }
