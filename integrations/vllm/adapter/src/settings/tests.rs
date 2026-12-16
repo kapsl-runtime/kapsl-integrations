@@ -101,7 +101,7 @@ fn elastic_kv_is_taken_from_the_engine() {
 
     // A package that sets no vLLM setting at all gets an elastic pool.
     let mut settings = parse(json!({})).unwrap().settings;
-    settings.take_engine_live_resize(&engine).unwrap();
+    settings.take_engine_live_resize(&engine, 4).unwrap();
     assert_eq!(settings.live_resize, Some(taken.clone()));
 
     // The engine's value stands over the 0.3.2 spelling, which warns.
@@ -111,31 +111,99 @@ fn elastic_kv_is_taken_from_the_engine() {
     assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
     assert!(parsed.warnings[0].contains("metadata.serving.kv.live_resize"));
     let mut settings = parsed.settings;
-    settings.take_engine_live_resize(&engine).unwrap();
+    settings.take_engine_live_resize(&engine, 4).unwrap();
     assert_eq!(settings.live_resize, Some(taken));
 
-    // vLLM reserves the pool's range at launch and needs its size.
-    let mut settings = parse(json!({})).unwrap().settings;
-    let error = settings
-        .take_engine_live_resize(&KvLiveResize::default())
-        .unwrap_err();
-    assert!(error.contains("maximum_concurrency"), "{error}");
+    // Without a maximum the pool may grow to what a fixed one holds: the
+    // package's target, or else the engine's.
+    for (options, maximum_concurrency) in [
+        (json!({}), 4),
+        (
+            json!({"kv_cache": {"mode": "auto", "target_concurrency": 6}}),
+            6,
+        ),
+    ] {
+        let mut settings = parse(options).unwrap().settings;
+        settings
+            .take_engine_live_resize(&KvLiveResize::default(), 4)
+            .unwrap();
+        assert_eq!(
+            settings.live_resize,
+            Some(LiveResizeSettings {
+                maximum_concurrency,
+                grow_utilization_percent: DEFAULT_KV_GROW_UTILIZATION_PERCENT,
+                shrink_utilization_percent: DEFAULT_KV_SHRINK_UTILIZATION_PERCENT,
+                shrink_idle: Duration::from_secs(DEFAULT_KV_SHRINK_IDLE_SECONDS),
+            })
+        );
+    }
 
     // The launch rules of an elastic pool hold for the engine's switch.
     let mut fixed = parse(json!({"kv_cache": {"mode": "fixed", "bytes": 1073741824}}))
         .unwrap()
         .settings;
     assert!(fixed
-        .take_engine_live_resize(&engine)
+        .take_engine_live_resize(&engine, 4)
         .unwrap_err()
         .contains("kv_cache.mode: auto"));
     let mut above = parse(json!({"kv_cache": {"mode": "auto", "target_concurrency": 32}}))
         .unwrap()
         .settings;
     assert!(above
-        .take_engine_live_resize(&engine)
+        .take_engine_live_resize(&engine, 4)
         .unwrap_err()
         .contains("cannot be below target_concurrency"));
+}
+
+#[test]
+fn a_pool_is_elastic_by_default_where_that_costs_nothing_asked_for() {
+    use crate::environment::ConnectorCapabilities;
+
+    let connector = ConnectorCapabilities {
+        live_resize_async_scheduling: true,
+        ..Default::default()
+    };
+    let elastic = |options: Value, devices: usize, connector: ConnectorCapabilities| {
+        parse(options)
+            .unwrap()
+            .settings
+            .elastic_by_default(devices, connector)
+    };
+    for options in [
+        json!({}),
+        json!({"max_model_len": 4096}),
+        json!({"kv_cache": {"mode": "auto", "target_concurrency": 8, "max_bytes": 1073741824}}),
+    ] {
+        assert!(elastic(options.clone(), 1, connector), "{options}");
+        // Several GPUs, or a connector that would cost async scheduling.
+        assert!(!elastic(options.clone(), 2, connector), "{options}");
+        assert!(
+            !elastic(options.clone(), 1, ConnectorCapabilities::default()),
+            "{options}"
+        );
+    }
+    // Another sizing mode, or memory the package wants to keep.
+    for options in [
+        json!({"kv_cache": {"mode": "fixed", "bytes": 1073741824}}),
+        json!({"kv_cache": {"mode": "legacy_fraction"}}),
+        json!({"kv_cache": {"mode": "auto", "min_bytes": 1073741824}}),
+        json!({"kv_cache": {"mode": "auto", "strict": true}}),
+    ] {
+        assert!(!elastic(options.clone(), 1, connector), "{options}");
+    }
+}
+
+#[test]
+fn elastic_kv_turned_off_in_the_0_3_2_spelling_is_not_the_same_as_not_set() {
+    let off = |options: Value| parse(options).unwrap().live_resize_off;
+    assert!(off(
+        json!({"kv_cache": {"mode": "auto", "live_resize": {"enabled": false}}})
+    ));
+    assert!(!off(json!({})));
+    assert!(!off(json!({"kv_cache": {"mode": "auto"}})));
+    assert!(!off(
+        json!({"kv_cache": {"mode": "auto", "live_resize": {"maximum_concurrency": 4}}})
+    ));
 }
 
 #[test]
