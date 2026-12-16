@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 futures = "0.3"
 hyper = { version = "0.14", features = ["client", "http1", "stream", "tcp"] }
-kapsl-engine-api = "=0.3.0"
+kapsl-engine-api = "=0.3.3"
 kapsl-kv-abi = "0.6.2"
 kapsl-managed-abi = "=0.1.1"
 serde = { version = "1", features = ["derive"] }

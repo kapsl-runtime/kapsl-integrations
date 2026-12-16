@@ -260,10 +260,15 @@ struct BatchingPolicy {
     supports_priority: bool,
 }
 
+/// An output and its result's `metadata_json`, which is empty for the tasks
+/// that generate no text.
+pub(crate) type TensorWithMetadata = (OwnedTensor, Vec<u8>);
+
 struct ResultOwner {
     name: Vec<u8>,
     tensor: OwnedTensor,
     output: KapslNamedTensorViewV1,
+    metadata: Vec<u8>,
 }
 
 struct BatchResultOwner {
@@ -578,12 +583,12 @@ unsafe extern "C" fn infer(
         }
         let state = unsafe { state(handle) }?;
         if let PackBackend::Generation(backend) = &state.backend {
-            let tensor = unsafe { backend.infer(request) }?;
-            return unsafe { write_result(result_out, tensor) };
+            let generated = unsafe { backend.infer(request) }?;
+            return unsafe { write_result(result_out, generated) };
         }
         unsafe {
             infer_stateless(state, request, |_, tensor, _| {
-                write_result(result_out, tensor)
+                write_result(result_out, (tensor, Vec::new()))
             })
         }
     })
@@ -668,7 +673,7 @@ unsafe extern "C" fn infer_stream(
         // The registered request and the chunk's storage outlive the synchronous callback.
         unsafe {
             infer_stateless(state, request, |request_id, tensor, registration| {
-                let owner = result_owner(tensor)?;
+                let owner = result_owner((tensor, Vec::new()))?;
                 let result = KapslInferenceResultV1 {
                     struct_size: std::mem::size_of::<KapslInferenceResultV1>() as u32,
                     output_count: 1,
@@ -820,7 +825,11 @@ unsafe extern "C" fn infer_batch(
                 )));
             }
         }
-        unsafe { write_batch_result(result_out, results) }
+        let outputs = results
+            .into_iter()
+            .map(|tensor| (tensor, Vec::new()))
+            .collect();
+        unsafe { write_batch_result(result_out, outputs) }
     })
 }
 
@@ -1196,13 +1205,14 @@ unsafe fn request_is_cancelled(request: *const KapslInferenceRequestV1, request_
 
 unsafe fn write_result(
     result_out: *mut KapslInferenceResultV1,
-    tensor: OwnedTensor,
+    output: TensorWithMetadata,
 ) -> FfiResult<()> {
     if result_out.is_null() {
         return Err(invalid_argument("native ORT result output is null"));
     }
-    let owner = Box::new(result_owner(tensor)?);
+    let owner = Box::new(result_owner(output)?);
     let output = &owner.output as *const KapslNamedTensorViewV1;
+    let metadata_json = KapslSlice::from_bytes(&owner.metadata);
     let owner_context = Box::into_raw(owner).cast();
     // SAFETY: result_out is a validated writable host slot.
     unsafe {
@@ -1210,7 +1220,7 @@ unsafe fn write_result(
             struct_size: std::mem::size_of::<KapslInferenceResultV1>() as u32,
             output_count: 1,
             outputs: output,
-            metadata_json: KapslSlice::empty(),
+            metadata_json,
             owner_context,
         };
     }
@@ -1219,12 +1229,12 @@ unsafe fn write_result(
 
 unsafe fn write_batch_result(
     result_out: *mut KapslInferenceBatchResultV1,
-    tensors: Vec<OwnedTensor>,
+    outputs: Vec<TensorWithMetadata>,
 ) -> FfiResult<()> {
     if result_out.is_null() {
         return Err(invalid_argument("native ORT batch result output is null"));
     }
-    let owners = tensors
+    let owners = outputs
         .into_iter()
         .map(result_owner)
         .collect::<FfiResult<Vec<_>>>()?;
@@ -1234,7 +1244,7 @@ unsafe fn write_batch_result(
             struct_size: std::mem::size_of::<KapslInferenceResultV1>() as u32,
             output_count: 1,
             outputs: &owner.output,
-            metadata_json: KapslSlice::empty(),
+            metadata_json: KapslSlice::from_bytes(&owner.metadata),
             owner_context: std::ptr::null_mut(),
         })
         .collect::<Vec<_>>();
@@ -1259,9 +1269,10 @@ unsafe fn write_batch_result(
     Ok(())
 }
 
-fn result_owner(tensor: OwnedTensor) -> FfiResult<ResultOwner> {
+fn result_owner((tensor, metadata): TensorWithMetadata) -> FfiResult<ResultOwner> {
     let mut owner = ResultOwner {
         name: tensor.name.as_bytes().to_vec(),
+        metadata,
         tensor,
         output: KapslNamedTensorViewV1 {
             struct_size: std::mem::size_of::<KapslNamedTensorViewV1>() as u32,

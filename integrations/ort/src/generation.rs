@@ -15,6 +15,7 @@ use crate::{
 };
 use crate::{
     backend_error, callback_error, cancelled_error, invalid_argument, result_owner, FfiResult,
+    TensorWithMetadata,
 };
 use futures::StreamExt;
 use kapsl_backend_abi::{
@@ -38,6 +39,20 @@ use std::thread::{self, ThreadId};
 const MAX_METADATA_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 4 * 1024;
 const MAX_STOP_TOKEN_IDS: usize = 4 * 1024;
+
+/// How the request's generation ended, as a result's `metadata_json`
+/// (CONTRACT.md section 5). The engine reports it on the request's
+/// cancellation token. Empty when there is no report.
+fn generation_json(request: &CancellationToken) -> Vec<u8> {
+    request
+        .generation()
+        .map(|outcome| {
+            serde_json::json!({ "generation": outcome })
+                .to_string()
+                .into_bytes()
+        })
+        .unwrap_or_default()
+}
 
 #[derive(Default, Deserialize)]
 struct RequestEnvelope {
@@ -223,7 +238,7 @@ impl GenerationBackend {
     pub(crate) unsafe fn infer(
         &self,
         request: *const KapslInferenceRequestV1,
-    ) -> FfiResult<OwnedTensor> {
+    ) -> FfiResult<TensorWithMetadata> {
         let (request_id, _) = unsafe { request_tensors(request) }?;
         let registrations = self.register_requests(&[request_id])?;
         unsafe { self.infer_registered(request, &registrations[0]) }
@@ -233,7 +248,7 @@ impl GenerationBackend {
         &self,
         requests: &[*const KapslInferenceRequestV1],
         request_ids: &[u64],
-    ) -> FfiResult<Vec<OwnedTensor>> {
+    ) -> FfiResult<Vec<TensorWithMetadata>> {
         let registrations = self.register_requests(request_ids)?;
         requests
             .iter()
@@ -249,7 +264,7 @@ impl GenerationBackend {
         &self,
         request: *const KapslInferenceRequestV1,
         registration: &RequestRegistration<'_>,
-    ) -> FfiResult<OwnedTensor> {
+    ) -> FfiResult<TensorWithMetadata> {
         let request_id = registration.request_id;
         let cancellation = &registration.running.cancellation;
         let inference_request = unsafe { decode_request(request, cancellation.clone()) }?;
@@ -283,12 +298,13 @@ impl GenerationBackend {
             if !saw_chunk {
                 return Err(backend_error("ORT generation produced no output chunks"));
             }
-            Ok(OwnedTensor {
+            let tensor = OwnedTensor {
                 name: "token".to_string(),
                 dtype: KAPSL_DTYPE_UTF8,
                 shape: vec![1, output.len() as i64],
                 data: output,
-            })
+            };
+            Ok((tensor, generation_json(cancellation)))
         });
         result
     }
@@ -312,6 +328,13 @@ impl GenerationBackend {
             )));
         }
 
+        // SAFETY: each caller keeps the result's storage for the callback.
+        let send = |result: &KapslInferenceResultV1| {
+            catch_unwind(AssertUnwindSafe(|| unsafe {
+                on_chunk(user_data, request_id, result)
+            }))
+            .unwrap_or(KAPSL_STATUS_PANIC)
+        };
         let mut stream = self.engine_stream(&inference_request, request_id)?;
         futures::executor::block_on(async {
             while let Some(chunk) = stream.next().await {
@@ -324,7 +347,8 @@ impl GenerationBackend {
                         "native ORT generation request {request_id} was cancelled during execution"
                     )));
                 }
-                let owner = result_owner(packet_tensor(chunk.map_err(engine_error)?)?)?;
+                let tensor = packet_tensor(chunk.map_err(engine_error)?)?;
+                let owner = result_owner((tensor, Vec::new()))?;
                 let result = KapslInferenceResultV1 {
                     struct_size: std::mem::size_of::<KapslInferenceResultV1>() as u32,
                     output_count: 1,
@@ -332,12 +356,7 @@ impl GenerationBackend {
                     metadata_json: kapsl_backend_abi::KapslSlice::empty(),
                     owner_context: std::ptr::null_mut(),
                 };
-                let callback_status = catch_unwind(AssertUnwindSafe(|| {
-                    // SAFETY: the owner retains all borrowed result storage for
-                    // this callback invocation.
-                    unsafe { on_chunk(user_data, request_id, &result) }
-                }))
-                .unwrap_or(KAPSL_STATUS_PANIC);
+                let callback_status = send(&result);
                 if callback_status != KAPSL_STATUS_OK {
                     cancellation.cancel();
                     await_cancellation_acknowledgement(&mut stream).await;
@@ -348,6 +367,14 @@ impl GenerationBackend {
                 return Err(cancelled_error(format!(
                     "native ORT generation request {request_id} was cancelled during execution"
                 )));
+            }
+            // The last chunk has no output. It says how the generation ended,
+            // and a host that is gone by now does not need it.
+            let generation = generation_json(cancellation);
+            if !generation.is_empty() {
+                let mut report = KapslInferenceResultV1::empty();
+                report.metadata_json = kapsl_backend_abi::KapslSlice::from_bytes(&generation);
+                send(&report);
             }
             Ok(())
         })
