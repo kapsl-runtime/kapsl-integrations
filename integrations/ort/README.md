@@ -177,11 +177,23 @@ another model's settings. Provider registration errors abort loading. The
 published SDK reapplies governed allocator use and disabled CPU fallback after
 provider configuration.
 
-Explicit profiles alone do not qualify TensorRT's internal allocations.
-The [integration-owned provider runtime](runtime/README.md) adds the scoped
-allocator bridge, strict CUDA placement and isolated runtime loading. Its full
-Linux build and governed GPU rerun remain unverified; accelerator artifact
-locks stay empty until reviewed immutable runtime artifacts are available.
+## Which ONNX Runtime the GPU packs carry
+
+Published CUDA and TensorRT packs carry Microsoft's official ONNX Runtime 1.23.2
+GPU libraries, pinned by size and SHA-256. Session memory still comes from the
+engine: ORT takes it from the governed environment allocator above. Three things
+in the official libraries are outside that allocator's control:
+
+- TensorRT allocates an output whose shape depends on the data itself;
+- an allocation that the engine refuses reaches some ORT kernels as a null
+  pointer instead of an error;
+- two ONNX packs in one process (for example CPU and CUDA) share whichever
+  `libonnxruntime.so.1` was loaded first, because Linux matches it by name.
+
+The [integration-owned provider runtime](runtime/README.md) is a patched build of
+ORT that closes these gaps. It has not been qualified on a GPU and its libraries
+are not released, so it is opt-in: the `scoped-provider-runtime` feature, and
+`KAPSL_ORT_GOVERNED_RUNTIME_ROOT` for packaging.
 
 ## Runtime topology
 
@@ -314,19 +326,20 @@ it from the same exact integrations commit used to build the candidate pack.
 
 The Linux x86_64 archives are assembled by the reproducible, fail-closed
 workflow in [`packaging/`](packaging/README.md). It verifies the ABI symbol and
-pack-local dynamic dependency closure, authenticates the official CPU runtime
-and reviewed source-built accelerator runtimes, includes Kapsl/ORT/Rust/NVIDIA/zlib notices and
-build provenance, enforces the GLIBC 2.35 compatibility ceiling, emits engine
-manifest templates, and can create detached domain-separated Ed25519 signatures
-without ever placing the private key in a pack.
+pack-local dynamic dependency closure, authenticates the official CPU and GPU
+runtimes, includes Kapsl/ORT/Rust/NVIDIA/zlib notices and build provenance,
+enforces the GLIBC 2.35 compatibility ceiling, emits engine manifest templates,
+and can create detached domain-separated Ed25519 signatures without ever placing
+the private key in a pack.
 
 A Rust dependency update can reuse a governed C++ runtime only when the
 artifact lock explicitly records the exact build and packaging Cargo manifest
 hashes as compatible. Every other native recipe hash, the runtime namespace,
 the original provenance hash and every library hash still must match. The
 `kapsl-llm` updates from `0.3.6` to `0.3.7`, to `0.3.11`, to `0.4.0` (together
-with `kapsl-core` `0.4.0`), to `0.4.1` and to `0.6.1` each have such a record;
-they leave the adapter version and all C++ build inputs unchanged.
+with `kapsl-core` `0.4.0`), to `0.4.1` and to `0.6.1`, and the change that made
+the runtime opt-in, each have such a record; they leave the adapter version and
+all C++ build inputs unchanged.
 
 ## Remaining migration gates
 

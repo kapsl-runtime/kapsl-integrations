@@ -4,12 +4,17 @@
 //! for device memory. These tests back the same ABI host callbacks with
 //! `cudaMalloc`/`cudaFree`, so ORT executes on the GPU through the engine's
 //! allocation contract. They need an NVIDIA GPU, `libcudart.so.12`, and the
-//! governed runtime in `ORT_LIB_LOCATION`, like the host suite:
+//! libraries that `packaging/fetch_ort_gpu_runtime.py` downloads, with a
+//! `libonnxruntime.so` link to `libonnxruntime.so.1` beside them:
 //!
 //! ```sh
-//! ORT_LIB_LOCATION=/path/to/governed/cuda12 cargo test -p kapsl-backend-ort \
+//! export ORT_LIB_LOCATION=/path/to/onnxruntime-gpu ORT_PREFER_DYNAMIC_LINK=1
+//! LD_LIBRARY_PATH=$ORT_LIB_LOCATION:$LD_LIBRARY_PATH cargo test -p kapsl-backend-ort \
 //!     --no-default-features --features profile-cuda12 gpu_tests -- --ignored --test-threads=1
 //! ```
+//!
+//! With `--features profile-cuda12,scoped-provider-runtime` the same checks run on
+//! the governed runtime in `ORT_LIB_LOCATION`.
 
 use super::*;
 use std::collections::HashMap;

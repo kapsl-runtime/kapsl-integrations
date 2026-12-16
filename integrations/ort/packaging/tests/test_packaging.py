@@ -398,9 +398,15 @@ class AcceleratorPackagingTests(unittest.TestCase):
 
     def test_accelerator_payload_fields_match_the_published_manifest(self) -> None:
         notices = b"THIRD PARTY SOFTWARE NOTICES AND INFORMATION\nORT test fixture\n"
-        for profile in package_accelerator.PROFILES.values():
+        for profile in (
+            *package_accelerator.PROFILES.values(),
+            *map(
+                package_accelerator.with_governed_runtime,
+                package_accelerator.PROFILES.values(),
+            ),
+        ):
             with (
-                self.subTest(profile=profile.name),
+                self.subTest(profile=profile.feature),
                 tempfile.TemporaryDirectory() as tmp,
                 mock.patch.object(
                     fetch_ort_notices,
@@ -445,6 +451,117 @@ class AcceleratorPackagingTests(unittest.TestCase):
                 self.assertEqual(payload["profile"], profile.name)
                 for field, value in payload.items():
                     self.assertEqual(manifest[field], value, field)
+                with entries["provenance.json"].stream() as stream:
+                    provenance = json.load(stream)
+                self.assertEqual(
+                    provenance["profile"]["cargo_feature"], profile.feature
+                )
+                runtime = provenance["onnx_runtime"]
+                if profile.governed_runtime:
+                    self.assertEqual(set(runtime["files"]), set(profile.ort_libraries))
+                    self.assertNotIn("distribution_sha256", runtime)
+                    continue
+                # The engine accepts a pack only with this exact download.
+                self.assertEqual(
+                    runtime["distribution_url"],
+                    fetch_ort_gpu_runtime.GPU_RUNTIME_ARCHIVE_URL,
+                )
+                self.assertEqual(
+                    runtime["distribution_sha256"],
+                    fetch_ort_gpu_runtime.GPU_RUNTIME_ARCHIVE_SHA256,
+                )
+                for name in profile.ort_libraries:
+                    self.assertEqual(
+                        runtime["official_files"][name]["upstream_sha256"],
+                        fetch_ort_gpu_runtime.GPU_RUNTIME_FILES[name].sha256,
+                    )
+
+    def test_published_profiles_use_the_official_runtime(self) -> None:
+        for profile in package_accelerator.PROFILES.values():
+            with self.subTest(profile=profile.name):
+                self.assertFalse(profile.governed_runtime)
+                self.assertEqual(profile.feature, f"profile-{profile.name}")
+                self.assertLessEqual(
+                    set(profile.ort_libraries),
+                    set(fetch_ort_gpu_runtime.GPU_RUNTIME_FILES),
+                )
+
+    def test_official_runtime_must_match_its_pins(self) -> None:
+        profile = package_accelerator.PROFILES["cuda12"]
+        files = {
+            name: fetch_ort_gpu_runtime.RuntimeFile(
+                member=name,
+                sha256=hashlib.sha256(name.encode()).hexdigest(),
+                size=len(name),
+            )
+            for name in profile.ort_libraries
+        }
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(package_accelerator, "GPU_RUNTIME_FILES", files),
+        ):
+            root = Path(temporary)
+            for name in files:
+                (root / name).write_bytes(name.encode())
+            verified = package_accelerator.verified_ort_libraries(root, profile)
+            self.assertEqual(
+                [library.path.name for library in verified],
+                list(profile.ort_libraries),
+            )
+            changed = root / profile.ort_libraries[-1]
+            changed.write_bytes(b"another build")
+            with self.assertRaisesRegex(package_accelerator.PackageError, "pinned"):
+                package_accelerator.verified_ort_libraries(root, profile)
+            changed.unlink()
+            with self.assertRaisesRegex(package_accelerator.PackageError, "missing"):
+                package_accelerator.verified_ort_libraries(root, profile)
+
+    def test_entrypoint_links_only_the_runtime_its_pack_uses(self) -> None:
+        soname = fetch_ort_runtime.RUNTIME_SONAME
+        entrypoint = package_accelerator.ENTRYPOINT
+        for governed, needed, accepted in (
+            (False, ["libc.so.6", soname], True),
+            (False, ["libc.so.6"], False),
+            (True, ["libc.so.6"], True),
+            (True, ["libc.so.6", soname], False),
+        ):
+            with (
+                self.subTest(governed=governed, needed=needed),
+                tempfile.TemporaryDirectory() as temporary,
+                mock.patch.object(package_accelerator, "inspect_elf_header"),
+                mock.patch.object(
+                    package_accelerator,
+                    "parse_dynamic_contract",
+                    side_effect=lambda path, name, needed=needed: (
+                        needed if name == entrypoint else ["libc.so.6"],
+                        name,
+                        [package_accelerator.RUNPATH],
+                    ),
+                ),
+                mock.patch.object(
+                    package_accelerator, "inspect_glibc_contract", return_value="2.35"
+                ),
+                mock.patch.object(
+                    package_accelerator,
+                    "run_tool",
+                    return_value="0000 T kapsl_backend_v1\n",
+                ),
+            ):
+                paths = {}
+                for name in (entrypoint, soname):
+                    paths[name] = Path(temporary) / name
+                    paths[name].write_bytes(name.encode())
+                if accepted:
+                    package_accelerator.inspect_staged_libraries(
+                        paths, governed_runtime=governed
+                    )
+                    continue
+                with self.assertRaisesRegex(
+                    package_accelerator.PackageError, "entrypoint must"
+                ):
+                    package_accelerator.inspect_staged_libraries(
+                        paths, governed_runtime=governed
+                    )
 
     def test_profile_manifest_is_exact_and_governed(self) -> None:
         entries = {
@@ -2123,6 +2240,18 @@ class PackagingEntrypointTests(unittest.TestCase):
         self.assertIn("/lib/x86_64-linux-gnu/libz.so.1", collector)
         self.assertIn("/usr/share/doc/zlib1g/copyright", collector)
         self.assertIn('--zlib-license "$zlib_license"', builder)
+
+    def test_releases_fetch_the_official_gpu_runtime(self) -> None:
+        builder = (PACKAGING_ROOT / "build_accelerator_packs.sh").read_text(
+            encoding="utf-8"
+        )
+        release = (PACKAGING_ROOT / "build_release_profile.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("packaging/fetch_ort_gpu_runtime.py", builder)
+        self.assertIn('feature="${feature},scoped-provider-runtime"', builder)
+        self.assertNotIn("fetch_governed_runtime.py", release)
+        self.assertRegex(release, r"(?m)^ *KAPSL_ORT_GOVERNED_RUNTIME_ROOT=$")
 
 
 if __name__ == "__main__":

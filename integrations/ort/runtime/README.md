@@ -9,7 +9,9 @@ manual engine/Vast checks, but generation cancellation exposed an unchecked null
 allocation in ORT's C allocator wrapper. The failed candidates are unpublished,
 and their runtime locks are cleared pending rebuild with the checked wrapper.
 CPU packaging and its supported platforms are unchanged.
-Do not publish an engine release from this work.
+Do not publish an engine release from this work. Published packs carry the
+official ONNX Runtime GPU libraries; this runtime is opt-in through the adapter's
+`scoped-provider-runtime` feature and `KAPSL_ORT_GOVERNED_RUNTIME_ROOT`.
 
 ## Allocation and lifecycle
 
@@ -48,11 +50,11 @@ fail. CPU fallback is never enabled to accommodate a placement failure.
 
 ## Runtime selection and artifacts
 
-Accelerator adapters explicitly load their core library beside the verified
-pack entrypoint. They do not link a shared `libonnxruntime` dependency or read
-`ORT_DYLIB_PATH`. Private library names and shared-provider host symbols differ
-between profiles and adapter versions. The build binds internal symbols locally. A
-core build marker and provider version symbol reject stock/embedded runtime
+Adapters built with `scoped-provider-runtime` explicitly load their core library
+beside the verified pack entrypoint. They do not link a shared `libonnxruntime`
+dependency or read `ORT_DYLIB_PATH`. Private library names and shared-provider
+host symbols differ between profiles and adapter versions. The build binds
+internal symbols locally. A core build marker and provider version symbol reject stock/embedded runtime
 substitution before execution. The actual mapped libraries and hashes must be
 captured in the next engine/Vast test; host tests do not establish GPU isolation.
 

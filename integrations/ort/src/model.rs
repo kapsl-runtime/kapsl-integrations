@@ -908,7 +908,9 @@ impl OrtBackend {
         let _ = request_ids;
         let builder = session_builder(&self.tuning)?;
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-        let builder = configure_accelerator_provider(builder, self.device_id)?
+        let builder = configure_accelerator_provider(builder, self.device_id)?;
+        #[cfg(feature = "scoped-provider-runtime")]
+        let builder = builder
             .with_config_entry(
                 crate::allocator::provider::SESSION_ALLOCATOR_KEY,
                 self.allocator_lease.provider_allocator_address(),

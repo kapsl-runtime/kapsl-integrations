@@ -9,6 +9,7 @@ from pathlib import Path
 from package_cpu import PackageError, read_bounded, sha256_file
 
 ORT_ROOT = Path(__file__).resolve().parents[1]
+PROVENANCE_NAME = "governed-runtime.json"
 sys.path.insert(0, str(ORT_ROOT))
 from runtime.prepare_source import recipe_identity, runtime_names, source_lock  # noqa: E402
 
@@ -47,7 +48,7 @@ def verify(directory: Path, profile: str) -> dict:
         raise PackageError(
             f"{profile} has no reviewed governed ORT runtime artifact lock; build and qualify the integration runtime before publishing a pack"
         )
-    path = directory / "governed-runtime.json"
+    path = directory / PROVENANCE_NAME
     if path.is_symlink() or not path.is_file():
         raise PackageError("governed ORT runtime provenance is missing")
     if sha256_file(path) != expected.get("provenance_sha256"):

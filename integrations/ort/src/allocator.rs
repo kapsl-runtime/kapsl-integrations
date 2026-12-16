@@ -28,6 +28,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "scoped-provider-runtime")]
 pub(crate) mod provider;
 
 pub(crate) const USE_ENV_ALLOCATORS_KEY: &str = "session.use_env_allocators";
@@ -279,6 +280,8 @@ struct LiveAllocation {
     allocation: KapslDeviceAllocationV1,
     callbacks: HostDeviceCallbacks,
     client: ClientKey,
+    // Set only for allocations of the scoped provider runtime.
+    #[cfg_attr(not(feature = "scoped-provider-runtime"), allow(dead_code))]
     provider_id: Option<u64>,
 }
 
@@ -508,10 +511,12 @@ pub(crate) struct AllocatorLease {
     device_id: i32,
     client: ClientKey,
     callbacks: HostDeviceCallbacks,
+    #[cfg(feature = "scoped-provider-runtime")]
     provider_allocator: Box<provider::ProviderAllocator>,
 }
 
 impl AllocatorLease {
+    #[cfg(feature = "scoped-provider-runtime")]
     pub(crate) fn provider_allocator_address(&self) -> String {
         self.provider_allocator.address()
     }
@@ -535,6 +540,7 @@ pub(crate) fn register_client(
     client: ClientKey,
     callbacks: HostDeviceCallbacks,
 ) -> Result<AllocatorLease, String> {
+    #[cfg(feature = "scoped-provider-runtime")]
     crate::provider_runtime::initialize()?;
     let mut registry = registry()
         .lock()
@@ -553,6 +559,7 @@ pub(crate) fn register_client(
             ));
         }
         inner.clients.insert(client, callbacks);
+        #[cfg(feature = "scoped-provider-runtime")]
         let provider_allocator = provider::ProviderAllocator::new(
             device_id,
             client,
@@ -562,6 +569,7 @@ pub(crate) fn register_client(
             device_id,
             client,
             callbacks,
+            #[cfg(feature = "scoped-provider-runtime")]
             provider_allocator,
         });
     }
@@ -598,6 +606,7 @@ pub(crate) fn register_client(
     let status =
         unsafe { (ort::api().RegisterAllocator)(environment.ptr().cast_mut(), &mut allocator.ort) };
     status_to_result(status).map_err(|error| format!("ORT RegisterAllocator failed: {error}"))?;
+    #[cfg(feature = "scoped-provider-runtime")]
     let provider_allocator =
         provider::ProviderAllocator::new(device_id, client, Arc::clone(&allocator.state.inner));
     registry.insert(
@@ -611,6 +620,7 @@ pub(crate) fn register_client(
         device_id,
         client,
         callbacks,
+        #[cfg(feature = "scoped-provider-runtime")]
         provider_allocator,
     })
 }
