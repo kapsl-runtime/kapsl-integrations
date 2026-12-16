@@ -15,6 +15,8 @@ struct SseDecodeState {
     pending_chunk: Option<Bytes>,
     limit: usize,
     total_deadline: Instant,
+    /// How long the next body chunk may take: `first_body`, then `idle_body`.
+    next_wait: Duration,
     idle_body: Duration,
     cancellation: Option<Cancellation>,
     eof: bool,
@@ -24,6 +26,7 @@ pub(super) fn decode_sse_body(
     body: Body,
     limit: usize,
     total_deadline: Instant,
+    first_body: Duration,
     idle_body: Duration,
     cancellation: Option<Cancellation>,
 ) -> SseStream {
@@ -33,6 +36,7 @@ pub(super) fn decode_sse_body(
         pending_chunk: None,
         limit,
         total_deadline,
+        next_wait: first_body,
         idle_body,
         cancellation,
         eof: false,
@@ -99,12 +103,15 @@ pub(super) fn decode_sse_body(
             match next_body_chunk(
                 &mut state.body,
                 state.total_deadline,
-                state.idle_body,
+                state.next_wait,
                 state.cancellation.as_ref(),
             )
             .await?
             {
-                Some(chunk) => state.pending_chunk = Some(chunk),
+                Some(chunk) => {
+                    state.next_wait = state.idle_body;
+                    state.pending_chunk = Some(chunk);
+                }
                 None => state.eof = true,
             }
         }

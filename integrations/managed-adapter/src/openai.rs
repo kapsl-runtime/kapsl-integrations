@@ -27,9 +27,7 @@ pub const TENSOR_CHAT_MARKER: &str = "__kapsl_managed_vllm_chat_v1";
 
 /// A request's budget when the engine sets no `timeout_ms`.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
-/// How long a streamed request may wait for response headers.
-pub const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a response body may stay silent.
+/// How long a response body may stay silent once it has started.
 pub const IDLE_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest unary OpenAI wire response relayed.
 pub const MAX_WIRE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -42,7 +40,10 @@ pub enum Reply {
     /// One JSON body. vLLM and SGLang send its headers only once the whole
     /// completion is generated, so the header wait is the whole budget.
     Unary,
-    /// Server-sent events: headers come before the first token.
+    /// Server-sent events. SGLang sends the headers with the first token, and
+    /// vLLM sends them at once but then nothing until the first token. Either
+    /// way a request that waits in the server's queue is silent, so that wait
+    /// is the whole budget too. Silence after the first chunk is a stall.
     Stream,
 }
 
@@ -51,11 +52,11 @@ pub fn request_timeouts(timeout_ms: Option<u64>, reply: Reply) -> RequestTimeout
         .filter(|timeout_ms| *timeout_ms > 0)
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_REQUEST_TIMEOUT);
-    let headers = match reply {
-        Reply::Unary => total,
-        Reply::Stream => STREAM_HEADER_TIMEOUT.min(total),
-    };
-    RequestTimeouts::new(headers, IDLE_BODY_TIMEOUT.min(total), total)
+    let timeouts = RequestTimeouts::new(total, IDLE_BODY_TIMEOUT.min(total), total);
+    match reply {
+        Reply::Unary => timeouts,
+        Reply::Stream => timeouts.with_first_body(total),
+    }
 }
 
 fn backend(message: impl Into<String>) -> Failure {

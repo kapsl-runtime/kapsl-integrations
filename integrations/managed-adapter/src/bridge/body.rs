@@ -12,15 +12,16 @@ use crate::Cancellation;
 pub(super) fn decode_raw_body(
     body: Body,
     total_deadline: Instant,
+    first_body: Duration,
     idle_body: Duration,
     cancellation: Option<Cancellation>,
 ) -> ByteStream {
     Box::pin(futures::stream::try_unfold(
-        (body, cancellation),
-        move |(mut body, cancellation)| async move {
-            next_body_chunk(&mut body, total_deadline, idle_body, cancellation.as_ref())
+        (body, first_body, cancellation),
+        move |(mut body, wait, cancellation)| async move {
+            next_body_chunk(&mut body, total_deadline, wait, cancellation.as_ref())
                 .await
-                .map(|chunk| chunk.map(|chunk| (chunk.to_vec(), (body, cancellation))))
+                .map(|chunk| chunk.map(|chunk| (chunk.to_vec(), (body, idle_body, cancellation))))
         },
     ))
 }

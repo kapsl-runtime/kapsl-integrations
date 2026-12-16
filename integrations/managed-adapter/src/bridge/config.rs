@@ -8,11 +8,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Per-call deadlines. The asynchronous header deadline also covers acquiring
-/// or establishing the pooled connection. `idle_body` is reset after every
-/// upstream body chunk, while `total` is not.
+/// or establishing the pooled connection. `first_body` is how long the first
+/// body chunk may take; `idle_body` applies after it and is reset by every
+/// chunk, while `total` is not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestTimeouts {
     pub headers: Duration,
+    pub first_body: Duration,
     pub idle_body: Duration,
     pub total: Duration,
 }
@@ -21,13 +23,24 @@ impl RequestTimeouts {
     pub fn new(headers: Duration, idle_body: Duration, total: Duration) -> Self {
         Self {
             headers,
+            first_body: idle_body,
             idle_body,
             total,
         }
     }
 
+    /// Give the first body chunk its own limit.
+    pub fn with_first_body(mut self, first_body: Duration) -> Self {
+        self.first_body = first_body;
+        self
+    }
+
     pub fn validate(self) -> Result<Self, BridgeError> {
-        if self.headers.is_zero() || self.idle_body.is_zero() || self.total.is_zero() {
+        if self.headers.is_zero()
+            || self.first_body.is_zero()
+            || self.idle_body.is_zero()
+            || self.total.is_zero()
+        {
             return Err(BridgeError::InvalidTimeout(
                 "the managed server HTTP timeouts must be non-zero".to_string(),
             ));
@@ -46,6 +59,7 @@ impl Default for RequestTimeouts {
     fn default() -> Self {
         Self {
             headers: Duration::from_secs(30),
+            first_body: Duration::from_secs(30),
             idle_body: Duration::from_secs(30),
             total: Duration::from_secs(600),
         }
