@@ -46,6 +46,13 @@ pub struct KvGeometry {
     pub max_position_embeddings: Option<u64>,
 }
 
+impl KvGeometry {
+    /// One stripe of an elastic pool per K and per V buffer.
+    pub fn stripe_count(&self) -> u64 {
+        2 * self.layers
+    }
+}
+
 pub fn kv_geometry(model_root: &Path) -> Result<KvGeometry, String> {
     let path = model_root.join("config.json");
     let raw = std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;

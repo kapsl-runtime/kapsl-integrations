@@ -953,9 +953,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-kv-abi"
-version = "0.6.2"
+version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b68530c8c09f2d69e74d907604d2138092af172a77db5465f545a077e6a3f30"
+checksum = "0e2120dd90e9ede13e7c9d090188cece10ca48c309991017167303565226147d"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -1071,6 +1071,7 @@ dependencies = [
  "kapsl-managed-adapter",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

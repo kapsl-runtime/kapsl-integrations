@@ -36,7 +36,7 @@ allocation for those buffers as well.
 Only published crates from crates.io are used:
 
 - `kapsl-backend-abi = "=0.2.1"`: the C ABI shared with the engine host;
-- `kapsl-kv-abi = "=0.6.2"` for the optional shared pool;
+- `kapsl-kv-abi = "=0.6.4"` for the optional shared pool;
 - `kapsl-engine-api = "=0.3.3"`;
 - `kapsl-llm = "=0.6.1"` with `gguf`, which provides the GGUF backends for
   generation and for the pooled tasks. Default features stay off: they include
