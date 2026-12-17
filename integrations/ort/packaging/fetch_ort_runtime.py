@@ -136,7 +136,7 @@ def atomic_write(path: Path, payload: bytes) -> None:
     try:
         # Windows has no POSIX modes; only POSIX hosts mark the library executable.
         if os.name != "nt":
-            os.fchmod(descriptor, 0o755)
+            os.fchmod(descriptor, 0o700)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
             handle.flush()

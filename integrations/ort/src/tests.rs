@@ -1,6 +1,7 @@
 use super::*;
 use std::ptr;
 
+mod pack_settings;
 mod task_parity;
 
 const IDENTITY_EMBED_ONNX: &[u8] = &[
@@ -52,6 +53,10 @@ fn identity_onnx(shape: &[u64]) -> Vec<u8> {
 }
 
 fn one_hot_generation_onnx() -> Vec<u8> {
+    include_bytes!("../tests/fixtures/generation/generation.onnx").to_vec()
+}
+
+fn one_hot_generation_with_sequence_length(sequence_length: Option<u64>) -> Vec<u8> {
     let dimension = |value: Option<u64>, parameter: Option<&[u8]>| {
         let mut dimension = Vec::new();
         if let Some(value) = value {
@@ -119,7 +124,10 @@ fn one_hot_generation_onnx() -> Vec<u8> {
             7,
             vec![
                 dimension(None, Some(b"batch")),
-                dimension(None, Some(b"sequence")),
+                dimension(
+                    sequence_length,
+                    sequence_length.is_none().then_some(b"sequence"),
+                ),
             ],
         ),
     );
@@ -252,26 +260,6 @@ unsafe extern "C" fn capture_one_stream_chunk_then_call_cancel_hook(
     // SAFETY: the adapter handle remains active and this is its published
     // request-ID cancellation hook.
     unsafe { (capture.cancel)(capture.handle, request_id) }
-}
-
-#[test]
-fn intra_op_threads_are_optional_and_must_be_positive() {
-    // A host from before the setting sends no key: ONNX Runtime's default.
-    let older: OrtTuning =
-        serde_json::from_value(serde_json::json!({ "session_buckets": 1 })).unwrap();
-    assert_eq!(older.intra_op_threads, None);
-    assert!(validate_tuning(Some(&older)).is_ok());
-
-    let tuned: OrtTuning =
-        serde_json::from_value(serde_json::json!({ "intra_op_threads": 2 })).unwrap();
-    assert_eq!(tuned.intra_op_threads, Some(2));
-    assert!(validate_tuning(Some(&tuned)).is_ok());
-
-    let zero = OrtTuning {
-        intra_op_threads: Some(0),
-        ..OrtTuning::default()
-    };
-    assert!(validate_tuning(Some(&zero)).is_err());
 }
 
 #[test]
@@ -430,7 +418,7 @@ fn cpu_adapter_rejects_governed_device_configuration() {
 }
 
 #[test]
-fn cancellation_hook_is_idempotent_outside_an_active_request() {
+fn cancellation_rejects_a_request_id_the_adapter_has_never_seen() {
     let fixture = InitFixture::new(0);
     let api = api();
     let mut handle = ptr::null_mut();
@@ -440,13 +428,10 @@ fn cancellation_hook_is_idempotent_outside_an_active_request() {
         unsafe { api.initialize.expect("initialize")(&fixture.config, &mut handle, &mut error) };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
 
-    // SAFETY: the initialized handle remains live; completion/cancellation
-    // races require unknown request IDs to be harmless and idempotent.
-    assert_eq!(
-        unsafe { api.cancel.expect("cancel")(handle, 9_999) },
-        KAPSL_STATUS_OK
-    );
+    // SAFETY: the initialized handle remains live through the cancel call.
+    let status = unsafe { api.cancel.expect("cancel")(handle, 9_999) };
     unsafe { api.shutdown.expect("shutdown")(handle) };
+    assert_ne!(status, KAPSL_STATUS_OK, "request 9999 was never submitted");
 }
 
 #[test]
@@ -567,13 +552,13 @@ fn preprocessing_model_contract_mismatch_rolls_back_load() {
     };
     assert_eq!(status, KAPSL_STATUS_INVALID_ARGUMENT);
     assert!(take_error(api, error).contains("emits shape"));
+    assert_unloaded_stateless_model_info(api, handle);
     let memory: MemoryReport = json_report(api, api.actual_memory.expect("memory"), handle);
     assert!(memory.allocations.is_empty());
     let mut error = KapslOwnedBuffer::empty();
     // SAFETY: the handle remains valid after the transactional load failure.
     let status = unsafe { api.health_check.expect("health")(handle, &mut error) };
-    assert_eq!(status, KAPSL_STATUS_BACKEND_ERROR);
-    assert!(take_error(api, error).contains("not loaded"));
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
     // SAFETY: shutdown consumes the adapter after the failed load.
     unsafe { api.shutdown.expect("shutdown")(handle) };
 }
@@ -843,11 +828,130 @@ fn real_ort_cpu_session_round_trips_borrowed_tensor_views() {
     assert_eq!(capture.request_ids, vec![7]);
     assert_eq!(capture.chunks, vec![input_bytes.clone()]);
 
+    let mut capture = HookCancelCapture {
+        stream: StreamCapture::default(),
+        handle,
+        cancel: api.cancel.unwrap(),
+    };
+    let mut error = KapslOwnedBuffer::empty();
+    let status = unsafe {
+        api.infer_stream.unwrap()(
+            handle,
+            &request,
+            (&mut capture as *mut HookCancelCapture).cast(),
+            Some(capture_one_stream_chunk_then_call_cancel_hook),
+            &mut error,
+        )
+    };
+    assert_eq!(status, KAPSL_STATUS_CANCELLED, "{}", take_error(api, error));
+    assert!(take_error(api, error).contains("cancelled during streaming"));
+    assert_eq!(capture.stream.request_ids, [7]);
+
     let mut error = KapslOwnedBuffer::empty();
     // SAFETY: handle remains live until shutdown below.
     let status = unsafe { api.unload.expect("unload")(handle, &mut error) };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
     unsafe { api.shutdown.expect("shutdown")(handle) };
+}
+
+/// Manual diagnostic only: the same fixed MatMul graph as the Linux bridge
+/// comparison, called directly through the adapter ABI without the engine.
+#[test]
+#[ignore = "manual CPU timing diagnostic; no performance qualification gates"]
+fn profile_cpu_adapter_without_engine() {
+    unsafe extern "C" fn print_log(_context: *mut c_void, _level: u32, message: KapslSlice) {
+        // SAFETY: the synchronous log callback borrows the adapter's message.
+        let bytes = unsafe { std::slice::from_raw_parts(message.ptr, message.len) };
+        println!("{}", String::from_utf8_lossy(bytes));
+    }
+    let api = api();
+    let mut fixture = InitFixture::with_peak_concurrency(0, 4);
+    fixture._host.log = Some(print_log);
+    let model = fixture.root.path().join("profile-matmul.onnx");
+    std::fs::write(
+        &model,
+        include_bytes!("../tests/fixtures/profile-matmul.onnx"),
+    )
+    .unwrap();
+    let model_text = model.to_str().unwrap();
+    let mut handle = ptr::null_mut();
+    let mut error = KapslOwnedBuffer::empty();
+    let started = Instant::now();
+    // SAFETY: all fixture storage remains live until terminal shutdown below.
+    let status = unsafe { api.initialize.unwrap()(&fixture.config, &mut handle, &mut error) };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+    let status = unsafe {
+        api.load_model.unwrap()(
+            handle,
+            KapslSlice::from_bytes(model_text.as_bytes()),
+            &mut error,
+        )
+    };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+    println!(
+        "KAPSL_ADAPTER_CPU_LOAD_SECONDS {}",
+        started.elapsed().as_secs_f64()
+    );
+    let shape = [1_i64, 4];
+    let bytes = [1.0_f32, 2.0, 3.0, 4.0]
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let expected = [2.0_f32, 4.0, 6.0, 8.0]
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let input = tensor_view("input", KAPSL_DTYPE_F32, &shape, &bytes);
+    let mut request = KapslInferenceRequestV1 {
+        struct_size: std::mem::size_of::<KapslInferenceRequestV1>() as u32,
+        wire_format: KAPSL_BACKEND_WIRE_FORMAT_TENSORS_V1,
+        request_id: 0,
+        inputs: &input,
+        input_count: 1,
+        reserved: 0,
+        metadata_json: KapslSlice::empty(),
+        cancellation_context: ptr::null_mut(),
+        is_cancelled: None,
+    };
+    let mut next_id = 1;
+    let mut run = || {
+        request.request_id = next_id;
+        next_id += 1;
+        let mut output = KapslInferenceResultV1::empty();
+        let mut error = KapslOwnedBuffer::empty();
+        let started = Instant::now();
+        // SAFETY: request/result storage remains live through inference/release.
+        let status = unsafe { api.infer.unwrap()(handle, &request, &mut output, &mut error) };
+        assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+        assert_eq!(output.output_count, 1);
+        let tensor = unsafe { &(*output.outputs).tensor };
+        let actual = unsafe {
+            std::slice::from_raw_parts(tensor.data.cast::<u8>(), tensor.byte_len as usize)
+        };
+        assert_eq!(actual, expected);
+        unsafe { api.release_result.unwrap()(handle, &mut output) };
+        started.elapsed().as_nanos() as u64
+    };
+    for _ in 0..40 {
+        run();
+    }
+    for trial in 1..=3 {
+        let started = Instant::now();
+        let latencies_ns = (0..1000).map(|_| run()).collect::<Vec<_>>();
+        println!(
+            "KAPSL_ADAPTER_CPU_TRIAL {}",
+            serde_json::json!({
+                "trial": trial, "requests": 1000, "concurrency": 1,
+                "duration_seconds": started.elapsed().as_secs_f64(),
+                "latencies_ns": latencies_ns,
+            })
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let mut error = KapslOwnedBuffer::empty();
+    let status = unsafe { api.unload.unwrap()(handle, &mut error) };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+    unsafe { api.shutdown.unwrap()(handle) };
 }
 
 #[test]
@@ -861,52 +965,8 @@ fn real_ort_cpu_generation_streams_utf8_deltas_through_abi_v1() {
         unsafe { api.initialize.expect("initialize")(&fixture.config, &mut handle, &mut error) };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
 
-    let model_path = fixture.root.path().join("generation.onnx");
-    std::fs::write(&model_path, one_hot_generation_onnx()).unwrap();
-    std::fs::write(
-        fixture.root.path().join("tokenizer.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [],
-            "normalizer": null,
-            "pre_tokenizer": {"type": "Whitespace"},
-            "post_processor": null,
-            "decoder": null,
-            "model": {
-                "type": "WordLevel",
-                "vocab": {"hello": 0, "[UNK]": 1},
-                "unk_token": "[UNK]"
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        fixture.root.path().join("generation_config.json"),
-        br#"{
-            "max_new_tokens": 2,
-            "temperature": 0.0,
-            "top_p": 1.0,
-            "top_k": 1,
-            "repetition_penalty": 1.0
-        }"#,
-    )
-    .unwrap();
-    std::fs::write(
-        fixture.root.path().join("metadata.json"),
-        br#"{
-            "metadata": {
-                "llm": {
-                    "disable_kv_cache": true,
-                    "max_sequence_length": 32,
-                    "scheduler": {"max_num_seqs": 4}
-                }
-            }
-        }"#,
-    )
-    .unwrap();
+    assert_generation_model_info(api, handle);
+    let model_path = write_generation_fixture(fixture.root.path(), &one_hot_generation_onnx());
 
     let model_text = model_path.to_str().unwrap().as_bytes();
     let mut error = KapslOwnedBuffer::empty();
@@ -916,12 +976,185 @@ fn real_ort_cpu_generation_streams_utf8_deltas_through_abi_v1() {
     };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
 
+    generation_success_and_lifecycle(api, handle, model_text);
+}
+
+#[test]
+fn generation_execution_failure_is_an_abi_error_after_partial_output_and_recovers_on_reload() {
+    let api = api();
+    let fixture = InitFixture::with_task(0, 1, "generate", "causal-lm", None);
+    let mut handle = ptr::null_mut();
+    let mut error = KapslOwnedBuffer::empty();
+    // SAFETY: the fixture and handle storage remain live for initialization.
+    let status =
+        unsafe { api.initialize.expect("initialize")(&fixture.config, &mut handle, &mut error) };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+
+    // Prefill of one token succeeds. The next decode uses two tokens, which
+    // the fixed input dimension rejects inside ORT after one real output.
+    let model_path = write_generation_fixture(
+        fixture.root.path(),
+        &one_hot_generation_with_sequence_length(Some(1)),
+    );
+    let model_text = model_path.to_str().unwrap().as_bytes();
+    let mut error = KapslOwnedBuffer::empty();
+    // SAFETY: path storage and handle remain live for the synchronous call.
+    let status = unsafe {
+        api.load_model.expect("load")(handle, KapslSlice::from_bytes(model_text), &mut error)
+    };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+
+    let prompt = b"hello";
+    let shape = [1_i64, prompt.len() as i64];
+    let input = tensor_view("input", KAPSL_DTYPE_UTF8, &shape, prompt);
+    for (request_id, streaming) in [(51, true), (52, false)] {
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "session_id": format!("failing-generation-{request_id}"),
+            "metadata": {"max_new_tokens": 2, "temperature": 0.0}
+        }))
+        .unwrap();
+        let request = KapslInferenceRequestV1 {
+            struct_size: std::mem::size_of::<KapslInferenceRequestV1>() as u32,
+            wire_format: KAPSL_BACKEND_WIRE_FORMAT_TENSORS_V1,
+            request_id,
+            inputs: &input,
+            input_count: 1,
+            reserved: 0,
+            metadata_json: KapslSlice::from_bytes(&metadata),
+            cancellation_context: ptr::null_mut(),
+            is_cancelled: None,
+        };
+        let mut error = KapslOwnedBuffer::empty();
+        let status = if streaming {
+            let mut capture = StreamCapture::default();
+            // SAFETY: callback and request storage outlive this synchronous call.
+            let status = unsafe {
+                api.infer_stream.expect("infer stream")(
+                    handle,
+                    &request,
+                    (&mut capture as *mut StreamCapture).cast(),
+                    Some(capture_stream_chunk),
+                    &mut error,
+                )
+            };
+            assert_eq!(capture.request_ids, [request_id]);
+            assert_eq!(capture.chunks.concat(), b"hello");
+            status
+        } else {
+            let mut result = KapslInferenceResultV1::empty();
+            // SAFETY: all request/output storage remains live for inference.
+            let status =
+                unsafe { api.infer.expect("infer")(handle, &request, &mut result, &mut error) };
+            assert_eq!(result.output_count, 0);
+            assert!(result.owner_context.is_null());
+            status
+        };
+        assert_eq!(status, KAPSL_STATUS_BACKEND_ERROR);
+        let message = take_error(api, error);
+        assert!(message.contains("Expected: 1"), "{message}");
+    }
+
+    let mut error = KapslOwnedBuffer::empty();
+    // SAFETY: unload drains the failed model before replacing its file.
+    let status = unsafe { api.unload.expect("unload")(handle, &mut error) };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+    std::fs::write(&model_path, one_hot_generation_onnx()).unwrap();
+    let mut error = KapslOwnedBuffer::empty();
+    // SAFETY: the original adapter and borrowed model path are still live.
+    let status = unsafe {
+        api.load_model.expect("reload")(handle, KapslSlice::from_bytes(model_text), &mut error)
+    };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+    generation_success_and_lifecycle(api, handle, model_text);
+}
+
+#[test]
+fn generation_load_and_reload_reject_missing_model_profiles_before_provider_execution() {
+    use kapsl_engine_api::Engine;
+    use kapsl_llm::llm_backend::LLMBackend;
+    use std::sync::Arc;
+
+    // Keep the normal shared CPU environment live. No CUDA/TensorRT provider
+    // may be invoked: profile selection must fail before provider registration.
+    let _environment = OrtBackend::new_cpu(OrtTuning::default()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let model = write_generation_fixture(root.path(), b"not an ONNX graph");
+    let metadata = serde_yaml::from_str(
+        r#"
+ort:
+  tensorrt:
+    version: 1
+    models:
+      other/generation.onnx:
+        - min: {input_ids: [1, 1]}
+          opt: {input_ids: [1, 1]}
+          max: {input_ids: [1, 16]}
+"#,
+    )
+    .unwrap();
+    let profiles =
+        crate::tensorrt_profiles::GenerationProfiles::from_metadata(Some(&metadata)).unwrap();
+    let configurator = crate::generation_session::GenerationSessionConfigurator::new(
+        Arc::new(profiles),
+        root.path(),
+        2,
+    )
+    .unwrap();
+    let mut engine = LLMBackend::with_device("tensorrt".into(), 2)
+        .with_onnx_session_configurator(Arc::new(configurator));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let error = runtime.block_on(engine.load(&model)).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "no explicit TensorRT generation profiles for model file generation.onnx"
+            ),
+            "{error}"
+        );
+        engine.unload();
+    }
+}
+
+fn write_generation_fixture(root: &std::path::Path, model: &[u8]) -> std::path::PathBuf {
+    let model_path = root.join("generation.onnx");
+    std::fs::write(&model_path, model).unwrap();
+    std::fs::write(
+        root.join("tokenizer.json"),
+        include_bytes!("../tests/fixtures/generation/tokenizer.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("generation_config.json"),
+        include_bytes!("../tests/fixtures/generation/generation_config.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("metadata.json"),
+        include_bytes!("../tests/fixtures/generation/metadata.json"),
+    )
+    .unwrap();
+
+    model_path
+}
+
+fn assert_generation_model_info(api: &KapslBackendApiV1, handle: *mut c_void) {
     let info: kapsl_engine_api::EngineModelInfo =
         json_report(api, api.model_info.expect("model info"), handle);
     assert_eq!(info.input_names, ["input"]);
     assert_eq!(info.output_names, ["token"]);
     assert_eq!(info.input_dtypes, ["string"]);
     assert_eq!(info.output_dtypes, ["string"]);
+}
+
+fn generation_success_and_lifecycle(
+    api: &KapslBackendApiV1,
+    handle: *mut c_void,
+    model_text: &[u8],
+) {
+    assert_generation_model_info(api, handle);
 
     let prompt = b"hello";
     let shape = [1_i64, prompt.len() as i64];
@@ -1039,21 +1272,12 @@ fn real_ort_cpu_generation_streams_utf8_deltas_through_abi_v1() {
     assert_eq!(output_bytes, b"hello hello");
     // SAFETY: this is the matching release function for the live result.
     unsafe { api.release_result.expect("release result")(handle, &mut result) };
-
-    let request_45 = request(45);
-    let batch = KapslInferenceBatchV1 {
-        struct_size: std::mem::size_of::<KapslInferenceBatchV1>() as u32,
-        request_count: 1,
-        requests: &request_45,
-    };
-    let mut batch_result = KapslInferenceBatchResultV1::empty();
-    let mut error = KapslOwnedBuffer::empty();
-    // SAFETY: batch and output storage remain live for this synchronous call.
-    let status = unsafe {
-        api.infer_batch.expect("infer batch")(handle, &batch, &mut batch_result, &mut error)
-    };
-    assert_eq!(status, KAPSL_STATUS_UNSUPPORTED);
-    assert!(take_error(api, error).contains("continuous token batching"));
+    // SAFETY: request 44 has completed, and the handle is still live.
+    assert_eq!(unsafe { api.cancel.unwrap()(handle, 44) }, KAPSL_STATUS_OK);
+    assert_eq!(
+        unsafe { api.cancel.unwrap()(handle, 9_999) },
+        KAPSL_STATUS_INVALID_ARGUMENT
+    );
 
     let actual: MemoryReport = json_report(api, api.actual_memory.expect("memory"), handle);
     assert!(actual
@@ -1067,6 +1291,7 @@ fn real_ort_cpu_generation_streams_utf8_deltas_through_abi_v1() {
     let mut error = KapslOwnedBuffer::empty();
     let status = unsafe { api.unload.expect("unload")(handle, &mut error) };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+    assert_generation_model_info(api, handle);
     let actual_after_unload: MemoryReport =
         json_report(api, api.actual_memory.expect("memory"), handle);
     assert!(actual_after_unload
@@ -1095,6 +1320,34 @@ fn real_ort_cpu_generation_streams_utf8_deltas_through_abi_v1() {
     };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
     assert_eq!(reload_capture.chunks.concat(), b"hello hello");
+    let short_metadata = br#"{"metadata":{"max_new_tokens":1,"temperature":0.0}}"#;
+    for count in [1, 2] {
+        let mut requests = [request(60 + count * 2), request(61 + count * 2)];
+        requests[1].metadata_json = KapslSlice::from_bytes(short_metadata);
+        let batch = KapslInferenceBatchV1 {
+            struct_size: std::mem::size_of::<KapslInferenceBatchV1>() as u32,
+            request_count: count as u32,
+            requests: requests.as_ptr(),
+        };
+        let mut batch_result = KapslInferenceBatchResultV1::empty();
+        let mut error = KapslOwnedBuffer::empty();
+        // SAFETY: all request storage lives through the synchronous call.
+        let status =
+            unsafe { api.infer_batch.unwrap()(handle, &batch, &mut batch_result, &mut error) };
+        assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+        assert_eq!(batch_result.result_count, batch.request_count);
+        // SAFETY: result storage is live up to the matching release below.
+        let results = unsafe { std::slice::from_raw_parts(batch_result.results, count as usize) };
+        for (result, expected) in results.iter().zip([b"hello hello".as_slice(), b"hello"]) {
+            assert_eq!(result.output_count, 1);
+            let output = unsafe { &(*result.outputs).tensor };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(output.data.cast::<u8>(), output.byte_len as usize)
+            };
+            assert_eq!(bytes, expected);
+        }
+        unsafe { api.release_batch_result.unwrap()(handle, &mut batch_result) };
+    }
     let mut error = KapslOwnedBuffer::empty();
     let status = unsafe { api.unload.expect("final unload")(handle, &mut error) };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
@@ -1104,6 +1357,23 @@ fn real_ort_cpu_generation_streams_utf8_deltas_through_abi_v1() {
 
 #[test]
 fn real_ort_batch_stacks_splits_postprocesses_and_reloads_with_pool_accounting() {
+    assert_real_ort_batch_model_contract(IDENTITY_EMBED_ONNX, MAX_BATCH_REQUESTS);
+}
+
+#[test]
+fn fixed_batch_graphs_report_no_coalescing_and_serve_batches_without_extra_sessions() {
+    assert_real_ort_batch_model_contract(&identity_onnx(&[1, 2, 2]), 1);
+}
+
+fn assert_unloaded_stateless_model_info(api: &KapslBackendApiV1, handle: *mut c_void) {
+    let info: kapsl_engine_api::EngineModelInfo = json_report(api, api.model_info.unwrap(), handle);
+    assert_eq!(info.framework.as_deref(), Some("onnx"));
+    assert!(info.input_names.is_empty() && info.output_names.is_empty());
+    assert!(info.input_shapes.is_empty() && info.output_shapes.is_empty());
+    assert!(info.input_dtypes.is_empty() && info.output_dtypes.is_empty());
+}
+
+fn assert_real_ort_batch_model_contract(model_bytes: &[u8], expected_max_requests: usize) {
     let api = api();
     let fixture = InitFixture::with_task(
         0,
@@ -1118,9 +1388,14 @@ fn real_ort_batch_stacks_splits_postprocesses_and_reloads_with_pool_accounting()
     let status =
         unsafe { api.initialize.expect("initialize")(&fixture.config, &mut handle, &mut error) };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+    assert_unloaded_stateless_model_info(api, handle);
+    let policy: serde_json::Value =
+        json_report(api, api.batching_policy.expect("batching policy"), handle);
+    assert_eq!(policy["mode"], "none");
+    assert_eq!(policy["max_requests"], 1);
 
     let model_path = fixture.root.path().join("identity-batch.onnx");
-    std::fs::write(&model_path, IDENTITY_EMBED_ONNX).unwrap();
+    std::fs::write(&model_path, model_bytes).unwrap();
     let model_text = model_path.to_str().unwrap().as_bytes();
     let mut error = KapslOwnedBuffer::empty();
     // SAFETY: handle and model-path storage are live.
@@ -1131,7 +1406,22 @@ fn real_ort_batch_stacks_splits_postprocesses_and_reloads_with_pool_accounting()
     let info: kapsl_engine_api::EngineModelInfo =
         json_report(api, api.model_info.expect("model info"), handle);
     assert_eq!(info.output_names, ["embedding"]);
-    assert_eq!(info.output_shapes, [vec![-1, 2]]);
+    assert_eq!(
+        info.output_shapes,
+        [vec![if expected_max_requests == 1 { 1 } else { -1 }, 2]]
+    );
+    let policy: serde_json::Value =
+        json_report(api, api.batching_policy.expect("batching policy"), handle);
+    assert_eq!(
+        policy["mode"],
+        if expected_max_requests == 1 {
+            "none"
+        } else {
+            "request_coalescing"
+        }
+    );
+    assert_eq!(policy["max_requests"], expected_max_requests);
+    assert_eq!(policy["self_batches"], false);
 
     let shapes = [[1_i64, 2, 2], [1_i64, 2, 2]];
     let input_bytes = [
@@ -1240,14 +1530,19 @@ fn real_ort_batch_stacks_splits_postprocesses_and_reloads_with_pool_accounting()
     assert_eq!(metrics.onnx_session_pool_idle, 2);
     let memory: MemoryReport = json_report(api, api.actual_memory.expect("memory"), handle);
     assert_eq!(memory.allocations.len(), 1);
-    assert_eq!(memory.allocations[0].bytes, IDENTITY_EMBED_ONNX.len() * 2);
+    assert_eq!(memory.allocations[0].bytes, model_bytes.len() * 2);
 
     let mut error = KapslOwnedBuffer::empty();
     // SAFETY: lifecycle calls are serialized and handle remains live.
     let status = unsafe { api.unload.expect("unload")(handle, &mut error) };
     assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+    assert_unloaded_stateless_model_info(api, handle);
     let memory: MemoryReport = json_report(api, api.actual_memory.expect("memory"), handle);
     assert!(memory.allocations.is_empty());
+    let policy: serde_json::Value =
+        json_report(api, api.batching_policy.expect("batching policy"), handle);
+    assert_eq!(policy["mode"], "none");
+    assert_eq!(policy["max_requests"], 1);
 
     let mut error = KapslOwnedBuffer::empty();
     // SAFETY: an unloaded handle may load the same model again.
@@ -1351,6 +1646,71 @@ fn concurrent_abi_calls_share_the_bounded_session_pool() {
     let metrics: EngineMetrics = json_report(api, api.metrics.expect("metrics"), handle);
     assert_eq!(metrics.onnx_session_pool_total, 2);
     assert_eq!(metrics.onnx_session_pool_idle, 2);
+    assert_eq!(metrics.error_rate, 0.0);
+    unsafe { api.shutdown.expect("shutdown")(handle) };
+}
+
+#[test]
+fn cpu_shape_buckets_add_one_session_pool_per_distinct_length() {
+    // CPU keeps a pool per length bucket (seq is rounded up to 64). The
+    // accelerator profiles ignore session_buckets; see bucket_session_limit.
+    let api = api();
+    let fixture = InitFixture::with_peak_concurrency(0, 1).with_session_buckets(4);
+    let mut handle = ptr::null_mut();
+    let mut error = KapslOwnedBuffer::empty();
+    // SAFETY: fixture storage outlives initialization.
+    let status =
+        unsafe { api.initialize.expect("initialize")(&fixture.config, &mut handle, &mut error) };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+
+    let model_path = fixture.root.path().join("identity-buckets.onnx");
+    std::fs::write(&model_path, IDENTITY_EMBED_ONNX).unwrap();
+    let model_text = model_path.to_str().unwrap().as_bytes();
+    let mut error = KapslOwnedBuffer::empty();
+    // SAFETY: handle and model-path storage are live.
+    let status = unsafe {
+        api.load_model.expect("load")(handle, KapslSlice::from_bytes(model_text), &mut error)
+    };
+    assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+
+    // Lengths 2, 100 and 200 fall in the 64, 128 and 256 buckets; 60 reuses 64.
+    for (request_id, seq) in [(1_u64, 2_i64), (2, 100), (3, 200), (4, 60)] {
+        let shape = [1_i64, seq, 2];
+        let input_bytes = (0..seq * 2)
+            .flat_map(|value| (value as f32).to_ne_bytes())
+            .collect::<Vec<_>>();
+        let input = tensor_view("input", KAPSL_DTYPE_F32, &shape, &input_bytes);
+        let request = KapslInferenceRequestV1 {
+            struct_size: std::mem::size_of::<KapslInferenceRequestV1>() as u32,
+            wire_format: KAPSL_BACKEND_WIRE_FORMAT_TENSORS_V1,
+            request_id,
+            inputs: &input,
+            input_count: 1,
+            reserved: 0,
+            metadata_json: KapslSlice::empty(),
+            cancellation_context: ptr::null_mut(),
+            is_cancelled: None,
+        };
+        let mut result = KapslInferenceResultV1::empty();
+        let mut error = KapslOwnedBuffer::empty();
+        // SAFETY: request storage is live until infer returns.
+        let status =
+            unsafe { api.infer.expect("infer")(handle, &request, &mut result, &mut error) };
+        assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(api, error));
+        // SAFETY: result storage remains owned until this matching release.
+        let output = unsafe { &*result.outputs };
+        let output_data = unsafe {
+            std::slice::from_raw_parts(
+                output.tensor.data.cast::<u8>(),
+                output.tensor.byte_len as usize,
+            )
+        };
+        assert_eq!(output_data, input_bytes);
+        unsafe { api.release_result.expect("release")(handle, &mut result) };
+    }
+
+    let metrics: EngineMetrics = json_report(api, api.metrics.expect("metrics"), handle);
+    assert_eq!(metrics.onnx_session_pool_total, 3);
     assert_eq!(metrics.error_rate, 0.0);
     unsafe { api.shutdown.expect("shutdown")(handle) };
 }
@@ -1477,8 +1837,7 @@ impl InitFixture {
                 "session_buckets": 1,
                 "bucket_dim_granularity": 64,
                 "bucket_max_dims": 4,
-                "peak_concurrency_hint": peak_concurrency,
-                "intra_op_threads": 1
+                "peak_concurrency_hint": peak_concurrency
             }
         }))
         .unwrap();
@@ -1511,5 +1870,13 @@ impl InitFixture {
             _host: host,
             config,
         }
+    }
+
+    fn with_session_buckets(mut self, session_buckets: usize) -> Self {
+        let mut options: serde_json::Value = serde_json::from_slice(&self._options).unwrap();
+        options["onnx_tuning"]["session_buckets"] = session_buckets.into();
+        self._options = serde_json::to_vec(&options).unwrap();
+        self.config.options_json = KapslSlice::from_bytes(&self._options);
+        self
     }
 }

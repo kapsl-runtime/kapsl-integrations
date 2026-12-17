@@ -2,7 +2,7 @@
 
 This crate is the out-of-tree, in-process ONNX Runtime backend pack for Kapsl.
 It exports the backend-neutral `kapsl_backend_v1` C function table from the
-published `kapsl-backend-abi = "=0.2.0"` crate. It does not depend on a sibling
+published `kapsl-backend-abi = "=0.2.1"` crate. It does not depend on a sibling
 SDK checkout, a Cargo path patch, or the legacy `kapsl-backends` ORT module.
 
 ## Implemented phase
@@ -14,7 +14,9 @@ generation across the CPU, CUDA 12, and TensorRT 10 profiles:
 - one retained process-wide ORT environment plus clean model load, unload,
   reload, health, and shutdown lifecycle;
 - bounded, prewarmed session pools with shape-bucket LRU behavior matching the
-  embedded CPU path;
+  embedded CPU path; CUDA and TensorRT keep one session pool for every input
+  shape, because each extra bucket session would upload another copy of the
+  weights into the governed device pool;
 - contiguous borrowed host tensor inputs without JSON or Base64 payloads;
 - `float16`, `float32`, `float64`, `int32`, `int64`, and `uint8` tensors;
 - named multi-input models and one primary raw ONNX output; as on the embedded
@@ -38,7 +40,7 @@ generation across the CPU, CUDA 12, and TensorRT 10 profiles:
   filters, log compression, feature normalization, layouts, and optional
   derived frame-count inputs, or into the waveform itself;
 - autoregressive generation through the exact published
-  `kapsl-llm = "=0.3.10"` crate, without a path patch or sibling checkout;
+  `kapsl-llm = "=0.6.1"` crate, without a path patch or sibling checkout;
 - bounded request-metadata decoding, UTF-8 prompt validation, request-scoped
   cancellation, continuous-batching policy, one-shot compatibility output, and
   repeated borrowed UTF-8 callbacks from the generation decode stream;
@@ -113,18 +115,93 @@ explicit ABI scope IDs plus model/replica/request ownership into the same
 governed allocator. Invalid, missing, or foreign scope ownership fails closed;
 the adapter never substitutes the CPU provider.
 
-No CUDA/TensorRT archive is published yet. Reproducible assembly and the exact
-engine handoff contract now exist, but Vast provisioning and real GPU execution
-remain deferred to the official stable-release gate.
+Stateless CUDA/TensorRT sessions use one intra-op CPU thread. Execution stays on
+the accelerator, while request concurrency comes from the adapter's session
+pool. This prevents idle ORT CPU workers from consuming the engine's CPU budget
+for every prewarmed session.
+
+`onnx_tuning.intra_op_threads` sets the intra-op thread count of every session
+a CPU pack opens for a stateless model. The adapter opens up to
+`peak_concurrency_hint` sessions and each has a thread pool of its own, so the
+count applies to each session, not to the model as a whole. Without it each
+session keeps ONNX Runtime's default of one thread per physical core. CUDA and
+TensorRT sessions keep their one thread.
+
+A host-only regression counts actual ORT worker creation across four sessions
+per profile and verifies tensor output without registering a GPU provider.
+
+Unload drops sessions and generation state before synchronizing and freeing
+any retained allocations for that model/replica. Failed synchronization or frees
+fail unload and preserve allocation identities for retry. Terminal shutdown
+detaches callback pointers even when reclamation fails; the host retains its
+authoritative handles for final reclamation or quarantine. Host-only regressions
+cover retained allocations, failed frees, failed synchronization, replica
+isolation, and cleanup before reload. CPU ABI tests also verify that a real
+generation failure after one token returns an error and recovers after reload.
+
+Signed `0.2.0` CPU/CUDA/TensorRT archives have been published for Linux x86-64.
+The manual Vast trial found accelerator generation and allocation-cleanup
+failures; it did not qualify a release. The `0.2.1` source includes cleanup and
+published SDK error-propagation fixes. Accelerator graph execution and signed
+packs for the other retained platforms still require qualification. PR checks
+remain host-only; the 1.5× startup threshold is unchanged.
 
 The engine host calls the adapter's `cancel(request_id)` hook when its request
 token fires. The adapter keeps each request registered from preprocessing
 through postprocessing and attaches a private, non-preallocated ORT
 `RunOptions` handle during graph execution. Cancellation before attachment is
-remembered; cancellation during a run invokes ORT termination immediately;
-unknown or already-completed IDs are treated idempotently to make completion
-races harmless. Cancelling one request in a coalesced ABI batch cancels the
+remembered, and cancellation during a run invokes ORT termination immediately.
+Cancelling a completed request succeeds. An unknown request ID returns
+`KAPSL_STATUS_INVALID_ARGUMENT`. Cancelling one request in a coalesced ABI batch cancels the
 whole all-or-nothing batch result.
+
+## TensorRT generation shape profiles
+
+TensorRT generation requires versioned configuration in the model manifest's
+`metadata.ort.tensorrt` field. Its `version` is `1`; `models` maps each ONNX file's
+path relative to the package's model root to an array of profiles. Each profile
+contains `min`, `opt` and `max` maps from input names to shape arrays. Every stage
+needs its own exact path entry. A missing entry is a load error.
+
+[The tiny GPT-2 example](examples/tiny-gpt2-tensorrt-metadata.json) covers the
+two-layer model used in the Vast diagnostic. Merge those fields into the
+manifest's existing `metadata`, and use the actual relative ONNX filename.
+Its dimensions are specific to that model; other models need their own head,
+layer, width, sequence and batch dimensions. Ranges must cover the configured
+scheduler and request limits. ONNX/TensorRT validates the graph's remaining
+shape relationships during loading.
+
+Each profile must name the same inputs in all three bounds, with matching
+ranks and `0 <= min <= opt <= max <= i32::MAX`. Zero past length is supported.
+For standard decoder inputs, mask length must equal sequence plus past length,
+positions must match tokens, and KV inputs must agree on past length and batch.
+This rejects the inconsistent implicit profile found during the Vast trial.
+Multiple profiles preserve their order using the
+[pinned ORT parser's repeated-input encoding](https://github.com/microsoft/onnxruntime/blob/a83fc4d58cb48eb68890dd689f94f28288cf2278/onnxruntime/core/providers/tensorrt/tensorrt_execution_provider_utils.h).
+
+The integration binds these options to the actual model/stage path, provider
+and device. It does not mutate `ORT_TENSORRT_*` environment variables or reuse
+another model's settings. Provider registration errors abort loading. The
+published SDK reapplies governed allocator use and disabled CPU fallback after
+provider configuration.
+
+## Which ONNX Runtime the GPU packs carry
+
+Published CUDA and TensorRT packs carry Microsoft's official ONNX Runtime 1.23.2
+GPU libraries, pinned by size and SHA-256. Session memory still comes from the
+engine: ORT takes it from the governed environment allocator above. Three things
+in the official libraries are outside that allocator's control:
+
+- TensorRT allocates an output whose shape depends on the data itself;
+- an allocation that the engine refuses reaches some ORT kernels as a null
+  pointer instead of an error;
+- two ONNX packs in one process (for example CPU and CUDA) share whichever
+  `libonnxruntime.so.1` was loaded first, because Linux matches it by name.
+
+The [integration-owned provider runtime](runtime/README.md) is a patched build of
+ORT that closes these gaps. It has not been qualified on a GPU and its libraries
+are not released, so it is opt-in: the `scoped-provider-runtime` feature, and
+`KAPSL_ORT_GOVERNED_RUNTIME_ROOT` for packaging.
 
 ## Runtime topology
 
@@ -144,22 +221,15 @@ configuration. Tensor bytes cross as direct borrowed views and outputs are
 copied once into the engine's existing tensor packet, matching the embedded
 path's ownership model.
 
-`onnx_tuning.intra_op_threads` sets the intra-op thread count of every session
-the adapter opens for a stateless model. The adapter opens up to
-`peak_concurrency_hint` sessions and each has a thread pool of its own, so the
-count applies to each session, not to the model as a whole. The host sends the
-key only when the operator set a count (`--onnx-intra-op-threads`). Without it
-each session keeps ONNX Runtime's default of one thread per physical core.
-
 ## Manifest task contract
 
 The adapter resolves `format`, `model_type`, and `task` through the published
-`kapsl-core = "=0.3.0"` contract. Every profile accepts `forward`, `embed`,
+`kapsl-core = "=0.4.0"` contract. Every profile accepts `forward`, `embed`,
 `classify`, `detect`, `transcribe`, and `generate` for `model_type: causal-lm`.
 Task-specific knobs remain in `metadata.embed`, `metadata.classify`,
 `metadata.detect`, and `metadata.transcribe`, matching the embedded
-implementation apart from the audio additions listed at the end of this
-section.
+implementation apart from the audio additions described at the end
+of this section.
 
 `metadata.detect` requires `num_classes` and accepts `score_threshold`,
 `iou_threshold`, `max_detections`, `box_format` (`xywh` or `xyxy`),
@@ -198,6 +268,11 @@ Generation packages require `tokenizer.json` beside the ONNX model or at the
 package root; normal `generation_config.json`, `config.json`, and manifest LLM
 metadata remain owned by the published LLM implementation.
 
+The [CPU generation case](tests/fixtures/generation/case.json) exercises the packaged
+native adapter with the [conformance kit](../../contract/conformance/README.md).
+It uses a small ONNX graph that repeats the prompt token, so the kit can check the
+exact output and cancel a longer stream after its first chunk.
+
 Input preprocessing is optional. With no `metadata.preprocess`, the first ABI
 tensor is sent directly to ORT. `kind: vision` accepts a uint8 packet containing
 JPEG/PNG bytes and supports `width`, `height`, `resize`, `layout`, `scale`,
@@ -233,12 +308,6 @@ the model loads. Decoding drops special tokens written as `<...>` or `[...]`,
 writes the word delimiter and SentencePiece's `▁` as spaces, and collapses
 runs of whitespace.
 
-WAV input, `features: waveform`, `normalize: per_utterance`, and the
-`metadata.transcribe` keys `vocabulary` and `word_delimiter` exist only in
-this adapter. Under the embedded ORT rollback (`KAPSL_GENERIC_NATIVE_PACKS=0`)
-a WAV packet is refused, `features` and the two transcribe keys are ignored
-(log-mel features, int32 `tokens`), and `per_utterance` fails initialization.
-
 ## Validation
 
 ```bash
@@ -265,24 +334,33 @@ it from the same exact integrations commit used to build the candidate pack.
 
 The Linux x86_64 archives are assembled by the reproducible, fail-closed
 workflow in [`packaging/`](packaging/README.md). It verifies the ABI symbol and
-pack-local dynamic dependency closure, authenticates Microsoft's exact official
-ORT distribution, includes complete Kapsl/ORT/Rust/NVIDIA/zlib notices and
-build provenance, enforces the GLIBC 2.35 compatibility ceiling, emits engine
-manifest templates, and can create detached domain-separated Ed25519 signatures
-without ever placing the private key in a pack.
+pack-local dynamic dependency closure, authenticates the official CPU and GPU
+runtimes, includes Kapsl/ORT/Rust/NVIDIA/zlib notices and build provenance,
+enforces the GLIBC 2.35 compatibility ceiling, emits engine manifest templates,
+and can create detached domain-separated Ed25519 signatures without ever placing
+the private key in a pack.
+
+A Rust dependency update can reuse a governed C++ runtime only when the
+artifact lock explicitly records the exact build and packaging Cargo manifest
+hashes as compatible. Every other native recipe hash, the runtime namespace,
+the original provenance hash and every library hash still must match. The
+`kapsl-llm` updates from `0.3.6` to `0.3.7`, to `0.3.11`, to `0.4.0` (together
+with `kapsl-core` `0.4.0`), to `0.4.1` and to `0.6.1`, and the change that made
+the runtime opt-in, each have such a record; they leave the adapter version and
+all C++ build inputs unchanged.
 
 ## Remaining migration gates
 
-1. Run CPU embedded-versus-packaged generation parity and retain correctness,
-   streaming, concurrency, cancellation, memory, and teardown evidence.
-2. Rebuild the CUDA 12 and TensorRT 10 handoff in the pinned official-release
-   environment and retain byte-for-byte reproducibility evidence.
-3. Prove on a stable-release GPU run that ORT allocator callbacks remain in
-   the scoped path, every device allocation belongs to the intended model and
-   replica, the accelerator provider is active, and all memory returns on unload.
-4. Exercise packaged accelerator unload/reload accounting and independent rebuild
-   reproducibility as part of stable-release qualification.
-5. Enable real GPU conformance only on an official stable release. The release
-   must prove allocation ownership and unconditional ephemeral teardown.
-6. Change the engine default and remove embedded ORT only after every required
-   profile has a certified rollback and stable-release evidence.
+1. Compile the integration-owned governed CUDA/TensorRT runtimes on Linux,
+   review immutable artifact locks and build signed candidate packs.
+2. Verify the actual engine route on the authorized manual Vast instance:
+   model/replica allocation ownership, mixed-backend isolation, generation,
+   streaming, batching, cancellation, unload/reload, reclamation, output and
+   existing performance gates. Retain loaded-library paths and hashes.
+3. Preserve every retained platform and task before retiring embedded ORT.
+   Complete llama.cpp, managed-backend and remaining compute migrations before
+   claiming engine neutrality.
+4. Publish the final engine release only after neutrality and qualification.
+   Automatic real-GPU release workflows remain stable-tag-only; PR workflows
+   remain host-only. Keep the 1.5× startup threshold and 30-second polling, and
+   verify all instance/storage/firewall/runner teardown.

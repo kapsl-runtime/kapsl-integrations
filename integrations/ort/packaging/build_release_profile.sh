@@ -46,6 +46,8 @@ case "$profile" in
       KAPSL_ORT_PACK_BUILD_DIR="$scratch/build"
       KAPSL_CUDA_RUNTIME_ROOT="$cuda_runtime"
       KAPSL_CUDA_RUNTIME_PROVENANCE="$cuda_provenance"
+      # Releases carry the official ONNX Runtime GPU libraries.
+      KAPSL_ORT_GOVERNED_RUNTIME_ROOT=
     )
     if [ "$profile" = "tensorrt10" ]; then
       tensorrt_runtime="$scratch/tensorrt-runtime"

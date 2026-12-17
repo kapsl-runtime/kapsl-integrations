@@ -32,6 +32,14 @@ class SharedPoolImportError(RuntimeError):
     """A shared-pool descriptor cannot be imported without weakening safety."""
 
 
+class SharedPoolTailBusyError(SharedPoolImportError):
+    """A shrink found referenced tail blocks and left the block pool untouched.
+
+    The connector no longer raises this: a shrink drains a busy tail instead
+    (see ``VllmElasticBlockPool.retire``). The name stays importable.
+    """
+
+
 def vllm_backing_geometry(kv_cache_config: Any) -> tuple[int, int, int]:
     """Return ``(allocation bytes, blocks, bytes per block)``.
 
@@ -1236,17 +1244,62 @@ class VllmSharedPoolHook:
 
 
 class VllmElasticBlockPool:
-    """Narrow adapter around pinned vLLM's native block allocator."""
+    """Narrow adapter around pinned vLLM's native block allocator.
 
-    def __init__(self, initial_blocks: int, maximum_blocks: int) -> None:
+    Growth appends blocks to vLLM's free queue. A shrink retires the tail of
+    the block list, and requests may still be using part of it: vLLM places
+    blocks itself and cycles through every mapped block. ``retire`` therefore
+    drains the tail instead of waiting for it to be free as a whole:
+
+    1. Free tail blocks leave the free queue and the prefix cache at once, so
+       no request can be given them again.
+    2. Tail blocks still in use leave the prefix cache, so no new request can
+       share them through a prefix hit, and stay with their requests.
+    3. When vLLM frees one of them, the ``free_blocks`` hook takes it out of
+       the free queue in the same call, before anything can allocate it.
+
+    The shrink is complete once the whole tail is out of the free queue.
+    """
+
+    def __init__(
+        self,
+        initial_blocks: int,
+        maximum_blocks: int,
+        *,
+        minimum_blocks: int | None = None,
+    ) -> None:
         if initial_blocks <= 1 or initial_blocks > maximum_blocks:
             raise SharedPoolImportError(
                 "elastic block pool requires room for vLLM's null block"
             )
+        if minimum_blocks is None:
+            minimum_blocks = initial_blocks
+        if minimum_blocks < 1 or minimum_blocks > initial_blocks:
+            raise SharedPoolImportError(
+                "elastic block pool minimum exceeds its startup capacity"
+            )
+        self.minimum_blocks = minimum_blocks
         self.initial_blocks = initial_blocks
         self.maximum_blocks = maximum_blocks
         self.current_blocks = initial_blocks
         self._pool: Any | None = None
+        # The retirement under way: its target, the tail blocks already out
+        # of the free queue, and the tail blocks requests still hold.
+        self._retire_target: int | None = None
+        self._retired: list[Any] = []
+        self._draining: dict[int, Any] = {}
+
+    @property
+    def retiring(self) -> bool:
+        """Whether a tail retirement has started and not finished."""
+
+        return self._retire_target is not None
+
+    @property
+    def draining_blocks(self) -> int:
+        """Tail blocks of the retirement under way that requests still hold."""
+
+        return len(self._draining)
 
     def bind(self, pool: Any) -> None:
         if self._pool is not None:
@@ -1260,6 +1313,7 @@ class VllmElasticBlockPool:
             or queue is None
             or not callable(getattr(queue, "remove", None))
             or not callable(getattr(queue, "append_n", None))
+            or not callable(getattr(pool, "free_blocks", None))
         ):
             raise SharedPoolImportError(
                 "this vLLM build has no certified resizable BlockPool surface"
@@ -1287,64 +1341,166 @@ class VllmElasticBlockPool:
                 "vLLM inactive-block setup could not update the free queue"
             ) from error
         pool.num_gpu_blocks = self.initial_blocks
+        # Every path that returns a block to vLLM's free queue goes through
+        # BlockPool.free_blocks, looked up on the instance at each call.
+        original_free_blocks = pool.free_blocks
+
+        def free_blocks(ordered_blocks: Any) -> None:
+            freed = list(ordered_blocks)
+            original_free_blocks(freed)
+            if self._draining:
+                self._collect_drained(freed)
+
+        pool.free_blocks = free_blocks
         self._pool = pool
 
-    def apply(self, target_blocks: int) -> None:
+    def _bound_pool(self) -> Any:
         pool = self._pool
         if pool is None:
             raise SharedPoolImportError("vLLM block pool is not bound")
+        return pool
+
+    def apply(self, target_blocks: int) -> None:
+        """Grow to ``target_blocks``. A shrink goes through ``retire``."""
+
+        pool = self._bound_pool()
         if target_blocks <= 1 or target_blocks > self.maximum_blocks:
             raise SharedPoolImportError("resize target is outside virtual block capacity")
         if target_blocks == self.current_blocks:
             return
-        blocks = pool.blocks
-        queue = pool.free_block_queue
-        if target_blocks > self.current_blocks:
-            activated = blocks[self.current_blocks : target_blocks]
-            if any(int(getattr(block, "ref_cnt", -1)) != 0 for block in activated):
-                raise SharedPoolImportError(
-                    "inactive vLLM tail block became referenced before activation"
-                )
-            queue.append_n(activated)
-        else:
-            retired = blocks[target_blocks : self.current_blocks]
-            if any(
-                int(getattr(block, "ref_cnt", -1)) != 0
-                or bool(getattr(block, "is_null", False))
-                for block in retired
-            ):
-                raise SharedPoolImportError(
-                    "vLLM cannot retire a live or null cache block"
-                )
-            evict = getattr(pool, "_maybe_evict_cached_block", None)
-            if not callable(evict):
-                raise SharedPoolImportError(
-                    "this vLLM build lacks the certified cache-eviction seam"
-                )
-            removed: list[Any] = []
-            try:
-                # Remove the complete tail before evicting prefix metadata. If
-                # any queue mutation fails, every successful removal can be
-                # restored without changing the advertised block capacity.
-                for block in retired:
-                    queue.remove(block)
-                    removed.append(block)
-                for block in retired:
-                    evict(block)
-            except Exception as error:
-                try:
-                    queue.append_n(removed)
-                except Exception as rollback_error:
-                    raise SharedPoolImportError(
-                        "vLLM tail retirement failed and its free-queue "
-                        "rollback was ambiguous; the engine must restart"
-                    ) from rollback_error
-                raise SharedPoolImportError(
-                    "vLLM tail retirement was rolled back before resize "
-                    "acknowledgement"
-                ) from error
+        if target_blocks < self.current_blocks:
+            raise SharedPoolImportError("a KV shrink must drain its tail through retire")
+        if self._retire_target is not None:
+            raise SharedPoolImportError(
+                "vLLM block pool cannot grow while a tail retirement is under way"
+            )
+        activated = pool.blocks[self.current_blocks : target_blocks]
+        if any(int(getattr(block, "ref_cnt", -1)) != 0 for block in activated):
+            raise SharedPoolImportError(
+                "inactive vLLM tail block became referenced before activation"
+            )
+        pool.free_block_queue.append_n(activated)
         pool.num_gpu_blocks = target_blocks
         self.current_blocks = target_blocks
+
+    def retire(self, target_blocks: int) -> bool:
+        """Drain the tail beyond ``target_blocks``. True once all of it is out.
+
+        The first call starts the retirement; later calls report whether it
+        has finished, and the last one shrinks vLLM's advertised capacity.
+        Repeating a finished retirement is harmless.
+        """
+
+        pool = self._bound_pool()
+        if self._retire_target is None:
+            if target_blocks <= 1:
+                raise SharedPoolImportError(
+                    "shrink target leaves no room for vLLM's null block"
+                )
+            if target_blocks >= self.current_blocks:
+                # Nothing above the target is in use: a finished retirement
+                # repeated, or capacity vLLM already gave up.
+                return True
+            self._start_retirement(pool, target_blocks)
+        elif target_blocks != self._retire_target:
+            raise SharedPoolImportError(
+                "a different KV tail retirement is already under way"
+            )
+        if self._draining:
+            # A block a running request fills is cached again; keep it out of
+            # reach of prefix hits so that only its current holders remain.
+            self._evict_cached(pool, self._draining.values())
+            return False
+        pool.num_gpu_blocks = target_blocks
+        self.current_blocks = target_blocks
+        self._retire_target = None
+        self._retired = []
+        return True
+
+    def cancel_retire(self) -> None:
+        """Give an unfinished retirement's tail back to vLLM.
+
+        Blocks already drained return to the free queue; blocks requests still
+        hold go back to it the ordinary way when they are freed.
+        """
+
+        if self._retire_target is None:
+            return
+        pool = self._bound_pool()
+        retired, self._retired = self._retired, []
+        self._draining = {}
+        self._retire_target = None
+        pool.free_block_queue.append_n(retired)
+
+    def _start_retirement(self, pool: Any, target_blocks: int) -> None:
+        retiring = pool.blocks[target_blocks : self.current_blocks]
+        if any(bool(getattr(block, "is_null", False)) for block in retiring):
+            raise SharedPoolImportError("vLLM cannot retire its null cache block")
+        evict = getattr(pool, "_maybe_evict_cached_block", None)
+        if not callable(evict):
+            raise SharedPoolImportError(
+                "this vLLM build lacks the certified cache-eviction seam"
+            )
+        free = [block for block in retiring if int(getattr(block, "ref_cnt", -1)) == 0]
+        busy = [block for block in retiring if int(getattr(block, "ref_cnt", -1)) != 0]
+        queue = pool.free_block_queue
+        removed: list[Any] = []
+        try:
+            # Remove every free tail block before evicting prefix metadata. If
+            # any queue mutation fails, every successful removal can be
+            # restored without changing the advertised block capacity.
+            for block in free:
+                queue.remove(block)
+                removed.append(block)
+            for block in free:
+                evict(block)
+            # vLLM's evict_blocks does the same to blocks in use: they keep
+            # their data and their requests, and leave the prefix cache.
+            self._evict_cached(pool, busy)
+        except Exception as error:
+            try:
+                queue.append_n(removed)
+            except Exception as rollback_error:
+                raise SharedPoolImportError(
+                    "vLLM tail retirement failed and its free-queue "
+                    "rollback was ambiguous; the engine must restart"
+                ) from rollback_error
+            raise SharedPoolImportError(
+                "vLLM tail retirement was rolled back before resize "
+                "acknowledgement"
+            ) from error
+        self._retire_target = target_blocks
+        self._retired = removed
+        self._draining = {int(block.block_id): block for block in busy}
+
+    def _collect_drained(self, freed: list[Any]) -> None:
+        """Take tail blocks vLLM has just freed back out of its free queue."""
+
+        pool = self._bound_pool()
+        for block in freed:
+            block_id = int(getattr(block, "block_id", -1))
+            if (
+                self._draining.get(block_id) is not block
+                or int(getattr(block, "ref_cnt", -1)) != 0
+            ):
+                continue
+            try:
+                pool.free_block_queue.remove(block)
+                pool._maybe_evict_cached_block(block)
+            except Exception as error:
+                raise SharedPoolImportError(
+                    "vLLM freed a draining tail block that could not leave its "
+                    "free queue; the engine must restart"
+                ) from error
+            del self._draining[block_id]
+            self._retired.append(block)
+
+    @staticmethod
+    def _evict_cached(pool: Any, blocks: Any) -> None:
+        evict = pool._maybe_evict_cached_block
+        for block in blocks:
+            if getattr(block, "block_hash", None) is not None:
+                evict(block)
 
 
 def _tensor_span_bytes(tensor: Any) -> int:

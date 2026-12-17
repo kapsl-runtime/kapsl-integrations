@@ -24,9 +24,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fetch_ort_notices import (
     NOTICE_SHA256,
@@ -45,7 +46,6 @@ from native_binary import (
     read_macho,
     read_pe,
 )
-
 
 SCHEMA_VERSION = 1
 RUNTIME_ABI = 1
@@ -244,10 +244,7 @@ def capability_contract(governed_device_allocator: bool) -> dict[str, bool]:
 
 def memory_behavior(governed_device_allocator: bool) -> dict[str, Any]:
     """Describe memory ownership without embedding backend implementation types."""
-    return {
-        "allocation_scope": (
-            "kapsl-scoped-device-allocator-v1" if governed_device_allocator else None
-        ),
+    behabvior = {
         "device_allocation": (
             "host-governed-scoped" if governed_device_allocator else "none"
         ),
@@ -256,6 +253,10 @@ def memory_behavior(governed_device_allocator: bool) -> dict[str, Any]:
         "request_reporting": True,
         "synchronize_before_free": governed_device_allocator,
     }
+
+    if governed_device_allocator:
+        behabvior["allocation_scope"] = "kapsl-scoped-device-allocator-v1"
+    return behabvior
 
 
 def artifact_authentication() -> dict[str, Any]:
@@ -269,14 +270,43 @@ def artifact_authentication() -> dict[str, Any]:
     }
 
 
+def ort_settings_schema() -> dict[str, Any]:
+    provider = {"type": "string", "enum": ["cpu", "cuda", "tensorrt"]}
+
+    positive_int = {"type": "integer", "minimum": 1}
+
+    one_to_64 = {**positive_int, "maximum": 64}
+
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "preferred_provider": provider,
+            "fallback_providers": {"type": "array", "items": provider},
+            "onnx_tuning": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "memory_pattern": {"type": "boolean"},
+                    "disable_cpu_mem_arena": {"type": "boolean"},
+                    "session_buckets": one_to_64,
+                    "peak_concurrency_hint": one_to_64,
+                    "bucket_dim_granularity": positive_int,
+                    "bucket_max_dims": positive_int,
+                    "intra_op_threads": positive_int,
+                },
+            },
+        },
+    }
+
+
 def common_pack_contract(governed_device_allocator: bool) -> dict[str, Any]:
     return {
         "formats": list(SUPPORTED_FORMATS),
         "tasks": list(SUPPORTED_TASKS),
         "capabilities": capability_contract(governed_device_allocator),
         "memory_behavior": memory_behavior(governed_device_allocator),
-        "artifact_authentication": artifact_authentication(),
-        "provenance": {"path": PROVENANCE_PATH, "schema_version": 1},
+        "settings_schema": ort_settings_schema(),
     }
 
 
@@ -295,8 +325,7 @@ PACK_CONTRACT_FIELDS = (
     "capabilities",
     "accelerator_requirements",
     "memory_behavior",
-    "artifact_authentication",
-    "provenance",
+    "settings_schema",
 )
 
 
@@ -382,8 +411,12 @@ def inspect_elf_header(path: Path, label: str, expected: int = EM_X86_64) -> Non
 
 
 def inspect_glibc_contract(
-    path: Path, label: str, maximum_glibc: tuple[int, ...] = MAX_GLIBC_VERSION
-) -> str:
+    path: Path,
+    label: str,
+    maximum_glibc: tuple[int, ...] = MAX_GLIBC_VERSION,
+    *,
+    allow_dependency_free: bool = False,
+) -> str | None:
     version_info = run_tool(
         ["readelf", "--version-info", "--wide", str(path)],
         f"inspect {label} glibc versions",
@@ -393,6 +426,27 @@ def inspect_glibc_contract(
         for raw in re.findall(r"\bGLIBC_([0-9]+(?:\.[0-9]+)+)\b", version_info)
     }
     if not versions:
+        if allow_dependency_free:
+            needed, _, _ = parse_dynamic_contract(path, label)
+            unresolved = run_tool(
+                ["nm", "-D", "--undefined-only", str(path)],
+                f"inspect {label} unresolved symbols",
+            )
+            # ORT's shared-provider host can contain only pointer accessors,
+            # with no libc dependency. Permit the optional compiler CRT hooks,
+            # but never infer compatibility for required unversioned imports.
+            crt_hooks = {
+                "_ITM_deregisterTMCloneTable",
+                "_ITM_registerTMCloneTable",
+                "__cxa_finalize",
+                "__gmon_start__",
+            }
+            imports = [line.split() for line in unresolved.splitlines() if line.strip()]
+            if not needed and all(
+                len(fields) == 2 and fields[0] in {"w", "v"} and fields[1] in crt_hooks
+                for fields in imports
+            ):
+                return None
         raise PackageError(f"{label} declares no versioned glibc requirements")
     maximum = max(versions)
     if maximum > maximum_glibc:
@@ -797,25 +851,20 @@ def validate_source_contract(
     manifest = read_bounded(
         repository_root / "integrations/ort/Cargo.toml", "ORT Cargo manifest"
     ).decode("utf-8")
-    missing = missing_manifest_literals(manifest)
+    required_literals = (
+        f'version = "{ADAPTER_VERSION}"',
+        f'ort = {{ version = "={ORT_BINDING_VERSION}"',
+        'kapsl-backend-abi = "=0.2.1"',
+        'kapsl-core = "=0.4.0"',
+        'kapsl-engine-api = "=0.3.3"',
+        'kapsl-llm = { version = "=0.6.1"',
+    )
+    missing = [literal for literal in required_literals if literal not in manifest]
     if missing:
         raise PackageError(
             "ORT source manifest does not match packaging constants: "
             + ", ".join(missing)
         )
-
-
-def missing_manifest_literals(manifest: str) -> list[str]:
-    """Pins the packaging constants require in integrations/ort/Cargo.toml."""
-    required_literals = (
-        f'version = "{ADAPTER_VERSION}"',
-        f'ort = {{ version = "={ORT_BINDING_VERSION}"',
-        'kapsl-backend-abi = "=0.2.0"',
-        'kapsl-core = "=0.3.0"',
-        'kapsl-engine-api = "=0.3.0"',
-        'kapsl-llm = { version = "=0.3.10"',
-    )
-    return [literal for literal in required_literals if literal not in manifest]
 
 
 def json_bytes(value: Mapping[str, Any]) -> bytes:
@@ -1027,37 +1076,39 @@ def write_archive(
     os.close(descriptor)
     temporary_path = Path(temporary)
     try:
-        with temporary_path.open("wb") as output:
-            with gzip.GzipFile(
+        with (
+            temporary_path.open("wb") as output,
+            gzip.GzipFile(
                 filename="",
                 mode="wb",
                 compresslevel=9,
                 fileobj=output,
                 mtime=source_date_epoch,
-            ) as compressed:
-                with tarfile.open(
-                    fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
-                ) as archive:
-                    for directory in directories:
-                        info = tarfile.TarInfo(directory)
-                        info.type = tarfile.DIRTYPE
-                        info.mode = 0o755
-                        info.uid = 0
-                        info.gid = 0
-                        info.uname = "root"
-                        info.gname = "root"
-                        info.mtime = source_date_epoch
-                        archive.addfile(info)
-                    for name, (payload, mode) in sorted(entries.items()):
-                        info = tarfile.TarInfo(name)
-                        info.size = len(payload)
-                        info.mode = mode
-                        info.uid = 0
-                        info.gid = 0
-                        info.uname = "root"
-                        info.gname = "root"
-                        info.mtime = source_date_epoch
-                        archive.addfile(info, io.BytesIO(payload))
+            ) as compressed,
+            tarfile.open(
+                fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
+            ) as archive,
+        ):
+            for directory in directories:
+                info = tarfile.TarInfo(directory)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = source_date_epoch
+                archive.addfile(info)
+            for name, (payload, mode) in sorted(entries.items()):
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                info.mode = mode
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = source_date_epoch
+                archive.addfile(info, io.BytesIO(payload))
         os.replace(temporary_path, path)
     finally:
         if temporary_path.exists():

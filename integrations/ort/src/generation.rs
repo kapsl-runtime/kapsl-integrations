@@ -13,7 +13,10 @@ use crate::{
     allocator::{AllocationScopeBridge, AllocatorLease, ClientKey, HostDeviceCallbacks},
     profile::COMPILED_PROFILE,
 };
-use crate::{backend_error, cancelled_error, invalid_argument, result_owner, FfiResult};
+use crate::{
+    backend_error, callback_error, cancelled_error, invalid_argument, result_owner, FfiResult,
+    TensorWithMetadata,
+};
 use futures::StreamExt;
 use kapsl_backend_abi::{
     KapslBackendStreamChunkFn, KapslInferenceRequestV1, KapslInferenceResultV1, KAPSL_DTYPE_UTF8,
@@ -30,13 +33,26 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-use std::sync::Arc;
-use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::{self, ThreadId};
 
 const MAX_METADATA_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 4 * 1024;
 const MAX_STOP_TOKEN_IDS: usize = 4 * 1024;
+
+/// How the request's generation ended, as a result's `metadata_json`
+/// (CONTRACT.md section 5). The engine reports it on the request's
+/// cancellation token. Empty when there is no report.
+fn generation_json(request: &CancellationToken) -> Vec<u8> {
+    request
+        .generation()
+        .map(|outcome| {
+            serde_json::json!({ "generation": outcome })
+                .to_string()
+                .into_bytes()
+        })
+        .unwrap_or_default()
+}
 
 #[derive(Default, Deserialize)]
 struct RequestEnvelope {
@@ -46,41 +62,49 @@ struct RequestEnvelope {
     metadata: Option<RequestMetadata>,
 }
 
-struct RequestRegistration<'a> {
-    active: &'a Mutex<HashMap<u64, CancellationToken>>,
-    request_id: u64,
+struct RunningRequest {
     cancellation: CancellationToken,
+    owner: ThreadId,
 }
 
-impl RequestRegistration<'_> {
-    fn cancellation(&self) -> CancellationToken {
-        self.cancellation.clone()
-    }
+enum RequestStatus {
+    Running(Arc<RunningRequest>),
+    Finished,
+}
 
-    fn cancel(&self) {
-        self.cancellation.cancel();
-    }
+#[derive(Default)]
+struct GenerationRequests {
+    entries: Mutex<HashMap<u64, RequestStatus>>,
+    quiet: Condvar,
+}
 
-    fn is_cancelled(&self) -> bool {
-        self.cancellation.is_cancelled()
-    }
+struct RequestRegistration<'a> {
+    requests: &'a GenerationRequests,
+    request_id: u64,
+    running: Arc<RunningRequest>,
 }
 
 impl Drop for RequestRegistration<'_> {
     fn drop(&mut self) {
-        self.active
+        self.requests
+            .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.request_id);
+            .insert(self.request_id, RequestStatus::Finished);
+        self.requests.quiet.notify_all();
     }
 }
 
 pub(crate) struct GenerationBackend {
     engine: Mutex<Option<LLMBackend>>,
-    active_requests: Mutex<HashMap<u64, CancellationToken>>,
+    active_requests: GenerationRequests,
     loaded_model: Mutex<Option<PathBuf>>,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-    _allocator_lease: AllocatorLease,
+    allocator_lease: AllocatorLease,
+    #[cfg(feature = "profile-tensorrt10")]
+    generation_profiles: Arc<crate::tensorrt_profiles::GenerationProfiles>,
+    #[cfg(feature = "profile-tensorrt10")]
+    device_id: i32,
 }
 
 impl GenerationBackend {
@@ -89,7 +113,7 @@ impl GenerationBackend {
         generation_load_runtime()?;
         Ok(Self {
             engine: Mutex::new(Some(LLMBackend::with_device("cpu".to_string(), 0))),
-            active_requests: Mutex::new(HashMap::new()),
+            active_requests: GenerationRequests::default(),
             loaded_model: Mutex::new(None),
         })
     }
@@ -100,7 +124,15 @@ impl GenerationBackend {
         model_id: u32,
         replica_id: u32,
         callbacks: HostDeviceCallbacks,
+        _manifest: &kapsl_core::Manifest,
     ) -> FfiResult<Self> {
+        #[cfg(feature = "profile-tensorrt10")]
+        let generation_profiles = Arc::new(
+            crate::tensorrt_profiles::GenerationProfiles::from_metadata(
+                _manifest.metadata.as_ref(),
+            )
+            .map_err(invalid_argument)?,
+        );
         generation_load_runtime()?;
         let device_id = i32::try_from(device_id)
             .map_err(|_| invalid_argument("ORT CUDA device ID exceeds i32"))?;
@@ -112,9 +144,13 @@ impl GenerationBackend {
             .with_device_allocation_scope_provider(model_id, replica_id, scope_provider);
         Ok(Self {
             engine: Mutex::new(Some(engine)),
-            active_requests: Mutex::new(HashMap::new()),
+            active_requests: GenerationRequests::default(),
             loaded_model: Mutex::new(None),
-            _allocator_lease: allocator_lease,
+            allocator_lease,
+            #[cfg(feature = "profile-tensorrt10")]
+            generation_profiles,
+            #[cfg(feature = "profile-tensorrt10")]
+            device_id,
         })
     }
 
@@ -139,13 +175,35 @@ impl GenerationBackend {
                 "ORT generation model is already loaded; unload it before loading another model",
             ));
         }
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        self.allocator_lease.reclaim().map_err(backend_error)?;
 
+        #[cfg(feature = "profile-tensorrt10")]
+        let configurator = crate::generation_session::GenerationSessionConfigurator::new(
+            Arc::clone(&self.generation_profiles),
+            &kapsl_llm::model_paths::find_model_root(&canonical),
+            self.device_id,
+        )
+        .map_err(backend_error)?;
+        #[cfg(all(feature = "profile-tensorrt10", feature = "scoped-provider-runtime"))]
+        let configurator =
+            configurator.with_allocator_address(self.allocator_lease.provider_allocator_address());
+        #[cfg(feature = "profile-tensorrt10")]
+        let configurator = Arc::new(configurator);
+        #[cfg(feature = "profile-tensorrt10")]
+        configurator
+            .validate_model(&canonical)
+            .map_err(invalid_argument)?;
         let mut engine = self
             .engine
             .lock()
             .map_err(|_| backend_error("ORT generation engine lock is poisoned"))?
             .take()
             .ok_or_else(|| backend_error("ORT generation engine is busy"))?;
+        #[cfg(feature = "profile-tensorrt10")]
+        {
+            engine = engine.with_onnx_session_configurator(configurator);
+        }
         let load_path = canonical.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         generation_load_runtime()?.spawn(async move {
@@ -182,13 +240,40 @@ impl GenerationBackend {
     pub(crate) unsafe fn infer(
         &self,
         request: *const KapslInferenceRequestV1,
-    ) -> FfiResult<OwnedTensor> {
-        let (request_id, registration) = unsafe { self.register_request(request) }?;
-        let inference_request = unsafe { decode_request(request, registration.cancellation()) }?;
+    ) -> FfiResult<TensorWithMetadata> {
+        let (request_id, _) = unsafe { request_tensors(request) }?;
+        let registrations = self.register_requests(&[request_id])?;
+        unsafe { self.infer_registered(request, &registrations[0]) }
+    }
+
+    pub(crate) unsafe fn infer_batch(
+        &self,
+        requests: &[*const KapslInferenceRequestV1],
+        request_ids: &[u64],
+    ) -> FfiResult<Vec<TensorWithMetadata>> {
+        let registrations = self.register_requests(request_ids)?;
+        requests
+            .iter()
+            .zip(registrations)
+            .map(|(&request, registration)| {
+                // Each member keeps its ABI request ID and normal generation lifecycle.
+                unsafe { self.infer_registered(request, &registration) }
+            })
+            .collect()
+    }
+
+    unsafe fn infer_registered(
+        &self,
+        request: *const KapslInferenceRequestV1,
+        registration: &RequestRegistration<'_>,
+    ) -> FfiResult<TensorWithMetadata> {
+        let request_id = registration.request_id;
+        let cancellation = &registration.running.cancellation;
+        let inference_request = unsafe { decode_request(request, cancellation.clone()) }?;
         if unsafe { crate::request_is_cancelled(request, request_id) } {
-            registration.cancel();
+            cancellation.cancel();
         }
-        if registration.is_cancelled() {
+        if cancellation.is_cancelled() {
             return Err(cancelled_error(format!(
                 "native ORT generation request {request_id} was cancelled before execution"
             )));
@@ -200,14 +285,14 @@ impl GenerationBackend {
             let mut saw_chunk = false;
             while let Some(chunk) = stream.next().await {
                 if unsafe { crate::request_is_cancelled(request, request_id) } {
-                    registration.cancel();
+                    cancellation.cancel();
                 }
                 let chunk = chunk.map_err(engine_error)?;
                 let tensor = packet_tensor(chunk)?;
                 saw_chunk = true;
                 output.extend_from_slice(&tensor.data);
             }
-            if registration.is_cancelled() {
+            if cancellation.is_cancelled() {
                 return Err(cancelled_error(format!(
                     "native ORT generation request {request_id} was cancelled during execution"
                 )));
@@ -215,12 +300,13 @@ impl GenerationBackend {
             if !saw_chunk {
                 return Err(backend_error("ORT generation produced no output chunks"));
             }
-            Ok(OwnedTensor {
+            let tensor = OwnedTensor {
                 name: "token".to_string(),
                 dtype: KAPSL_DTYPE_UTF8,
                 shape: vec![1, output.len() as i64],
                 data: output,
-            })
+            };
+            Ok((tensor, generation_json(cancellation)))
         });
         result
     }
@@ -231,30 +317,40 @@ impl GenerationBackend {
         user_data: *mut c_void,
         on_chunk: KapslBackendStreamChunkFn,
     ) -> FfiResult<()> {
-        let (request_id, registration) = unsafe { self.register_request(request) }?;
-        let inference_request = unsafe { decode_request(request, registration.cancellation()) }?;
+        let (request_id, _) = unsafe { request_tensors(request) }?;
+        let registrations = self.register_requests(&[request_id])?;
+        let cancellation = &registrations[0].running.cancellation;
+        let inference_request = unsafe { decode_request(request, cancellation.clone()) }?;
         if unsafe { crate::request_is_cancelled(request, request_id) } {
-            registration.cancel();
+            cancellation.cancel();
         }
-        if registration.is_cancelled() {
+        if cancellation.is_cancelled() {
             return Err(cancelled_error(format!(
                 "native ORT generation request {request_id} was cancelled before execution"
             )));
         }
 
+        // SAFETY: each caller keeps the result's storage for the callback.
+        let send = |result: &KapslInferenceResultV1| {
+            catch_unwind(AssertUnwindSafe(|| unsafe {
+                on_chunk(user_data, request_id, result)
+            }))
+            .unwrap_or(KAPSL_STATUS_PANIC)
+        };
         let mut stream = self.engine_stream(&inference_request, request_id)?;
         futures::executor::block_on(async {
             while let Some(chunk) = stream.next().await {
                 if unsafe { crate::request_is_cancelled(request, request_id) } {
-                    registration.cancel();
+                    cancellation.cancel();
                 }
-                if registration.is_cancelled() {
+                if cancellation.is_cancelled() {
                     await_cancellation_acknowledgement(&mut stream).await;
                     return Err(cancelled_error(format!(
                         "native ORT generation request {request_id} was cancelled during execution"
                     )));
                 }
-                let owner = result_owner(packet_tensor(chunk.map_err(engine_error)?)?)?;
+                let tensor = packet_tensor(chunk.map_err(engine_error)?)?;
+                let owner = result_owner((tensor, Vec::new()))?;
                 let result = KapslInferenceResultV1 {
                     struct_size: std::mem::size_of::<KapslInferenceResultV1>() as u32,
                     output_count: 1,
@@ -262,34 +358,52 @@ impl GenerationBackend {
                     metadata_json: kapsl_backend_abi::KapslSlice::empty(),
                     owner_context: std::ptr::null_mut(),
                 };
-                let callback_status = catch_unwind(AssertUnwindSafe(|| {
-                    // SAFETY: the owner retains all borrowed result storage for
-                    // this callback invocation.
-                    unsafe { on_chunk(user_data, request_id, &result) }
-                }))
-                .unwrap_or(KAPSL_STATUS_PANIC);
+                let callback_status = send(&result);
                 if callback_status != KAPSL_STATUS_OK {
-                    registration.cancel();
+                    cancellation.cancel();
                     await_cancellation_acknowledgement(&mut stream).await;
                     return Err(callback_error(callback_status));
                 }
             }
-            if registration.is_cancelled() {
+            if cancellation.is_cancelled() {
                 return Err(cancelled_error(format!(
                     "native ORT generation request {request_id} was cancelled during execution"
                 )));
+            }
+            // The last chunk has no output. It says how the generation ended,
+            // and a host that is gone by now does not need it.
+            let generation = generation_json(cancellation);
+            if !generation.is_empty() {
+                let mut report = KapslInferenceResultV1::empty();
+                report.metadata_json = kapsl_backend_abi::KapslSlice::from_bytes(&generation);
+                send(&report);
             }
             Ok(())
         })
     }
 
     pub(crate) fn cancel(&self, request_id: u64) -> FfiResult<()> {
-        let requests = self
-            .active_requests
+        let registry = &self.active_requests;
+        let entries = registry
+            .entries
             .lock()
             .map_err(|_| backend_error("ORT generation cancellation registry is poisoned"))?;
-        if let Some(cancellation) = requests.get(&request_id) {
-            cancellation.cancel();
+        let running = match entries.get(&request_id) {
+            None => {
+                return Err(invalid_argument(format!(
+                    "unknown generation request ID {request_id}"
+                )))
+            }
+            Some(RequestStatus::Finished) => return Ok(()),
+            Some(RequestStatus::Running(request)) => Arc::clone(request),
+        };
+        running.cancellation.cancel();
+        // A chunk callback may cancel its own request. It must return to let
+        // the inference thread finish draining the stream.
+        if running.owner != thread::current().id() {
+            drop(registry.quiet.wait_while(entries, |entries| {
+                matches!(entries.get(&request_id), Some(RequestStatus::Running(current)) if Arc::ptr_eq(current, &running))
+            }).map_err(|_| backend_error("ORT generation cancellation registry is poisoned"))?);
         }
         Ok(())
     }
@@ -302,9 +416,8 @@ impl GenerationBackend {
         self.with_engine(|engine| Ok(engine.metrics()))
     }
 
-    pub(crate) fn model_info(&self) -> FfiResult<EngineModelInfo> {
-        self.with_engine(|engine| engine.health_check())?;
-        Ok(EngineModelInfo {
+    pub(crate) fn model_info(&self) -> EngineModelInfo {
+        EngineModelInfo {
             input_names: vec!["input".to_string()],
             output_names: vec!["token".to_string()],
             input_shapes: vec![vec![-1, -1]],
@@ -314,7 +427,7 @@ impl GenerationBackend {
             framework: Some("onnx".to_string()),
             model_version: None,
             peak_concurrency: Some(1),
-        })
+        }
     }
 
     pub(crate) fn is_loaded(&self) -> FfiResult<bool> {
@@ -326,13 +439,16 @@ impl GenerationBackend {
     }
 
     pub(crate) fn unload(&self) -> FfiResult<()> {
-        for cancellation in self
+        for status in self
             .active_requests
+            .entries
             .lock()
             .map_err(|_| backend_error("ORT generation cancellation registry is poisoned"))?
             .values()
         {
-            cancellation.cancel();
+            if let RequestStatus::Running(request) = status {
+                request.cancellation.cancel();
+            }
         }
         let mut slot = self
             .engine
@@ -342,6 +458,8 @@ impl GenerationBackend {
             .as_mut()
             .ok_or_else(|| backend_error("ORT generation engine is busy"))?;
         engine.unload();
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        self.allocator_lease.reclaim().map_err(backend_error)?;
         *self
             .loaded_model
             .lock()
@@ -349,40 +467,41 @@ impl GenerationBackend {
         Ok(())
     }
 
-    unsafe fn register_request(
-        &self,
-        request: *const KapslInferenceRequestV1,
-    ) -> FfiResult<(u64, RequestRegistration<'_>)> {
-        let (request_id, _) = unsafe { request_tensors(request) }?;
-        if request_id == 0 {
-            return Err(invalid_argument(
-                "native ORT generation requires a non-zero request ID",
-            ));
-        }
-        let cancellation = CancellationToken::new();
-        let mut active = self
+    fn register_requests(&self, ids: &[u64]) -> FfiResult<Vec<RequestRegistration<'_>>> {
+        let mut entries = self
             .active_requests
+            .entries
             .lock()
             .map_err(|_| backend_error("ORT generation cancellation registry is poisoned"))?;
-        match active.entry(request_id) {
-            std::collections::hash_map::Entry::Occupied(_) => {
-                return Err(invalid_argument(format!(
-                    "native ORT generation request ID {request_id} is already active"
-                )))
+        for (index, id) in ids.iter().enumerate() {
+            if *id == 0 {
+                return Err(invalid_argument(
+                    "native ORT generation requires a non-zero request ID",
+                ));
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(cancellation.clone());
+            if ids[..index].contains(id)
+                || matches!(entries.get(id), Some(RequestStatus::Running(_)))
+            {
+                return Err(invalid_argument(format!(
+                    "duplicate active generation request ID {id}"
+                )));
             }
         }
-        drop(active);
-        Ok((
-            request_id,
-            RequestRegistration {
-                active: &self.active_requests,
-                request_id,
-                cancellation,
-            },
-        ))
+        Ok(ids
+            .iter()
+            .map(|&request_id| {
+                let running = Arc::new(RunningRequest {
+                    cancellation: CancellationToken::new(),
+                    owner: thread::current().id(),
+                });
+                entries.insert(request_id, RequestStatus::Running(Arc::clone(&running)));
+                RequestRegistration {
+                    requests: &self.active_requests,
+                    request_id,
+                    running,
+                }
+            })
+            .collect())
     }
 
     fn engine_stream(
@@ -438,13 +557,16 @@ fn generation_load_runtime() -> FfiResult<&'static tokio::runtime::Runtime> {
 
 impl Drop for GenerationBackend {
     fn drop(&mut self) {
-        for cancellation in self
+        for status in self
             .active_requests
+            .entries
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
         {
-            cancellation.cancel();
+            if let RequestStatus::Running(request) = status {
+                request.cancellation.cancel();
+            }
         }
         if let Some(engine) = self
             .engine
@@ -597,19 +719,6 @@ fn engine_error(error: EngineError) -> crate::FfiError {
         _ => KAPSL_STATUS_BACKEND_ERROR,
     };
     (status, error.to_string())
-}
-
-fn callback_error(status: i32) -> crate::FfiError {
-    let mapped = match status {
-        KAPSL_STATUS_CANCELLED => KAPSL_STATUS_CANCELLED,
-        KAPSL_STATUS_INVALID_ARGUMENT => KAPSL_STATUS_INVALID_ARGUMENT,
-        KAPSL_STATUS_PANIC => KAPSL_STATUS_PANIC,
-        _ => KAPSL_STATUS_BACKEND_ERROR,
-    };
-    (
-        mapped,
-        format!("native ORT stream consumer returned status {status}"),
-    )
 }
 
 #[cfg(test)]

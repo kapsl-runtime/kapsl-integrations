@@ -15,9 +15,10 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
 from fetch_ort_gpu_runtime import (
     GPU_RUNTIME_ARCHIVE_SHA256,
@@ -30,6 +31,8 @@ from fetch_ort_notices import (
     NoticeFetchError,
     validate_notice,
 )
+from governed_runtime import PROVENANCE_NAME, runtime_names
+from governed_runtime import verify as verify_governed_runtime
 from package_cpu import (
     ADAPTER_ABI,
     ADAPTER_VERSION,
@@ -62,10 +65,8 @@ from package_cpu import (
     validate_source_contract,
 )
 
-
 MINIMUM_CUDA = "12.0"
 MINIMUM_DRIVER = "560.28.03"
-MINIMUM_TENSORRT = "10.9"
 RUNPATH = "$ORIGIN"
 DRIVER_LIBRARY = re.compile(r"(?:libcuda\.so(?:\..*)?|libnvidia-[^/]+\.so(?:\..*)?)")
 
@@ -76,6 +77,7 @@ class AcceleratorProfile:
     feature: str
     accelerator: str
     ort_libraries: tuple[str, ...]
+    governed_runtime: bool = False
 
 
 PROFILES: Mapping[str, AcceleratorProfile] = {
@@ -103,18 +105,25 @@ PROFILES: Mapping[str, AcceleratorProfile] = {
 }
 
 
+def with_governed_runtime(profile: AcceleratorProfile) -> AcceleratorProfile:
+    """The same profile on the source-built runtime of ../runtime/README.md."""
+    return replace(
+        profile,
+        feature=f"{profile.feature},scoped-provider-runtime",
+        ort_libraries=tuple(runtime_names(profile.name).values()),
+        governed_runtime=True,
+    )
+
+
 def accelerator_requirements(profile: AcceleratorProfile) -> dict[str, Any]:
     providers = ["cuda"]
     requirements: dict[str, Any] = {
         "execution_providers": providers,
         "implicit_cpu_fallback": False,
         "kind": profile.accelerator,
-        "minimum_cuda": MINIMUM_CUDA,
-        "minimum_driver": MINIMUM_DRIVER,
     }
     if profile.name == "tensorrt10":
         requirements["execution_providers"] = ["tensorrt", "cuda"]
-        requirements["minimum_tensorrt"] = MINIMUM_TENSORRT
     return requirements
 
 
@@ -178,7 +187,7 @@ def runtime_library_paths(directory: Path, origin: str) -> list[CandidateLibrary
             raise PackageError(
                 f"{origin} runtime input must be flattened to regular files: {path}"
             )
-        if path.name.startswith("libonnxruntime"):
+        if path.name.startswith(("libonnxruntime", "libkapsl_ort_")):
             continue
         if is_driver_library(path.name):
             raise PackageError(
@@ -197,6 +206,16 @@ def runtime_library_paths(directory: Path, origin: str) -> list[CandidateLibrary
 def verified_ort_libraries(
     directory: Path, profile: AcceleratorProfile
 ) -> list[CandidateLibrary]:
+    if profile.governed_runtime:
+        manifest = verify_governed_runtime(directory, profile.name)
+        return [
+            CandidateLibrary(
+                (directory / name).absolute(),
+                "onnx-runtime",
+                manifest["files"][name]["sha256"],
+            )
+            for name in profile.ort_libraries
+        ]
     result: list[CandidateLibrary] = []
     for name in profile.ort_libraries:
         expected = GPU_RUNTIME_FILES[name]
@@ -333,7 +352,9 @@ def stage_and_normalize(
     return result
 
 
-def inspect_staged_libraries(paths: Mapping[str, Path]) -> dict[str, dict[str, Any]]:
+def inspect_staged_libraries(
+    paths: Mapping[str, Path], *, governed_runtime: bool = False
+) -> dict[str, dict[str, Any]]:
     result: dict[str, dict[str, Any]] = {}
     for name, path in sorted(paths.items()):
         inspect_elf_header(path, name)
@@ -355,7 +376,11 @@ def inspect_staged_libraries(paths: Mapping[str, Path]) -> dict[str, dict[str, A
             "sha256": sha256_file(path),
             "soname": soname,
             "needed_libraries": needed,
-            "maximum_required_glibc": inspect_glibc_contract(path, name),
+            "maximum_required_glibc": inspect_glibc_contract(
+                path,
+                name,
+                allow_dependency_free=governed_runtime and name != ENTRYPOINT,
+            ),
             "runpath": RUNPATH,
         }
     symbols = run_tool(
@@ -366,7 +391,16 @@ def inspect_staged_libraries(paths: Mapping[str, Path]) -> dict[str, dict[str, A
         raise PackageError(
             "ORT accelerator entrypoint does not export kapsl_backend_v1"
         )
-    if RUNTIME_SONAME not in result[ENTRYPOINT]["needed_libraries"]:
+    entrypoint_needs = result[ENTRYPOINT]["needed_libraries"]
+    if governed_runtime:
+        if any(
+            name.startswith(("libonnxruntime", "libkapsl_ort_"))
+            for name in entrypoint_needs
+        ):
+            raise PackageError(
+                "ORT accelerator entrypoint must explicitly load its governed runtime without a shared ORT link dependency"
+            )
+    elif RUNTIME_SONAME not in entrypoint_needs:
         raise PackageError(
             f"ORT accelerator entrypoint must link the pack-local {RUNTIME_SONAME}"
         )
@@ -497,14 +531,31 @@ def build_entries(
         "accelerator_requirements": accelerator_requirements(profile),
         **common_pack_contract(True),
     }
-    official_files = {
-        name: {
-            "archive_member": GPU_RUNTIME_FILES[name].member,
-            "upstream_sha256": GPU_RUNTIME_FILES[name].sha256,
-            "packaged_sha256": inspections[name]["sha256"],
+    if profile.governed_runtime:
+        built = runtime_distributions["onnx-runtime"]["files"]
+        onnx_runtime_source: dict[str, Any] = {
+            "governance_version": 1,
+            "files": {
+                name: {
+                    "build_sha256": built[name]["sha256"],
+                    "packaged_sha256": inspections[name]["sha256"],
+                }
+                for name in profile.ort_libraries
+            },
         }
-        for name in profile.ort_libraries
-    }
+    else:
+        onnx_runtime_source = {
+            "distribution_url": GPU_RUNTIME_ARCHIVE_URL,
+            "distribution_sha256": GPU_RUNTIME_ARCHIVE_SHA256,
+            "official_files": {
+                name: {
+                    "archive_member": GPU_RUNTIME_FILES[name].member,
+                    "upstream_sha256": GPU_RUNTIME_FILES[name].sha256,
+                    "packaged_sha256": inspections[name]["sha256"],
+                }
+                for name in profile.ort_libraries
+            },
+        }
     provenance = {
         "schema_version": 1,
         "source_repository": "https://github.com/kapsl-runtime/kapsl-integrations",
@@ -525,9 +576,7 @@ def build_entries(
             "version": ORT_RUNTIME_VERSION,
             "binding_crate": "ort",
             "binding_version": ORT_BINDING_VERSION,
-            "distribution_url": GPU_RUNTIME_ARCHIVE_URL,
-            "distribution_sha256": GPU_RUNTIME_ARCHIVE_SHA256,
-            "official_files": official_files,
+            **onnx_runtime_source,
         },
         "accelerator_runtime_distributions": dict(runtime_distributions),
         "build": {
@@ -621,8 +670,6 @@ def manifest_template(
         "licenses": licenses,
         "priority": 200,
     }
-    if profile.name == "tensorrt10":
-        template["minimum_tensorrt"] = MINIMUM_TENSORRT
     return template
 
 
@@ -646,40 +693,42 @@ def write_streaming_archive(
     os.close(descriptor)
     temporary_path = Path(temporary)
     try:
-        with temporary_path.open("wb") as output:
-            with gzip.GzipFile(
+        with (
+            temporary_path.open("wb") as output,
+            gzip.GzipFile(
                 filename="",
                 mode="wb",
                 compresslevel=9,
                 fileobj=output,
                 mtime=source_date_epoch,
-            ) as compressed:
-                with tarfile.open(
-                    fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
-                ) as archive:
-                    for directory in directories:
-                        info = tarfile.TarInfo(directory)
-                        info.type = tarfile.DIRTYPE
-                        info.mode = 0o755
-                        info.uid = 0
-                        info.gid = 0
-                        info.uname = "root"
-                        info.gname = "root"
-                        info.mtime = source_date_epoch
-                        archive.addfile(info)
-                    for name, entry in sorted(entries.items()):
-                        info = tarfile.TarInfo(name)
-                        info.size = entry.size
-                        info.mode = entry.mode
-                        info.uid = 0
-                        info.gid = 0
-                        info.uname = "root"
-                        info.gname = "root"
-                        info.mtime = source_date_epoch
-                        with entry.stream() as stream:
-                            archive.addfile(info, stream)
-                        if consume_paths and entry.path is not None:
-                            entry.path.unlink()
+            ) as compressed,
+            tarfile.open(
+                fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
+            ) as archive,
+        ):
+            for directory in directories:
+                info = tarfile.TarInfo(directory)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = source_date_epoch
+                archive.addfile(info)
+            for name, entry in sorted(entries.items()):
+                info = tarfile.TarInfo(name)
+                info.size = entry.size
+                info.mode = entry.mode
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = source_date_epoch
+                with entry.stream() as stream:
+                    archive.addfile(info, stream)
+                if consume_paths and entry.path is not None:
+                    entry.path.unlink()
         os.replace(temporary_path, path)
     finally:
         if temporary_path.exists():
@@ -795,6 +844,11 @@ def create_pack(
     if source_date_epoch <= 0 or source_date_epoch > 0xFFFF_FFFF:
         raise PackageError("source-date-epoch must fit the gzip timestamp field")
 
+    # The source-built runtime always comes with its provenance record; the
+    # official GPU archive has none. Both are checked against their own pins.
+    if (ort_runtime_dir / PROVENANCE_NAME).exists():
+        profile = with_governed_runtime(profile)
+
     adapter = CandidateLibrary(
         library_path.resolve(), "adapter", sha256_file(library_path)
     )
@@ -806,7 +860,7 @@ def create_pack(
             raise PackageError("TensorRT profile requires a TensorRT runtime directory")
         tensorrt = runtime_library_paths(tensorrt_runtime_dir, "tensorrt")
     candidates = merge_candidates([[adapter], ort, cuda, tensorrt])
-    runtime_distributions = {
+    runtime_distributions: dict[str, Mapping[str, Any]] = {
         "cuda": validate_runtime_provenance(
             cuda_runtime_provenance_path,
             "cuda",
@@ -815,8 +869,12 @@ def create_pack(
                 "NVIDIA-CONTAINER-LICENSE": nvidia_license_path,
                 "ZLIB-COPYRIGHT": zlib_license_path,
             },
-        )
+        ),
     }
+    if profile.governed_runtime:
+        runtime_distributions["onnx-runtime"] = verify_governed_runtime(
+            ort_runtime_dir, profile.name
+        )
     if profile.name == "tensorrt10":
         if tensorrt_runtime_provenance_path is None:
             raise PackageError(
@@ -843,7 +901,9 @@ def create_pack(
             Path(temporary) / "normalized",
             consume_sources=consume_input_libraries,
         )
-        inspections = inspect_staged_libraries(staged)
+        inspections = inspect_staged_libraries(
+            staged, governed_runtime=profile.governed_runtime
+        )
         entries = build_entries(
             profile=profile,
             staged=staged,
