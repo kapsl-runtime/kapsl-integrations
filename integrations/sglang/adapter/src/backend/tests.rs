@@ -18,6 +18,8 @@ const GIB: usize = 1024 * 1024 * 1024;
 struct FakeGrants {
     events: Mutex<Vec<String>>,
     refuse: bool,
+    /// The device cannot map a pool in pieces.
+    refuse_alignment: bool,
 }
 
 impl KvGrants for FakeGrants {
@@ -27,6 +29,9 @@ impl KvGrants for FakeGrants {
         _: &BTreeSet<KvMemoryDomain>,
         bytes_per_block: u64,
     ) -> Result<u64, Failure> {
+        if self.refuse_alignment {
+            return Err(failure(ErrorCode::BackendError, "no virtual memory"));
+        }
         Ok((2 * 1024 * 1024) / bytes_per_block)
     }
 
@@ -408,6 +413,116 @@ async fn an_elastic_backend_leaves_its_pool_to_the_engine() {
             KvBackendCapabilities::cuda_vmm_shared_pool()
         );
     }
+}
+
+/// Whether SGLang would run with an elastic pool for a package that does not
+/// say, with `options` and a config.json like [`model_dir`]'s plus `config`.
+async fn elastic_by_default(
+    options: serde_json::Value,
+    config: serde_json::Value,
+    grants: FakeGrants,
+) -> bool {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let path = model.path().join("config.json");
+    let mut merged: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    merged["architectures"] = serde_json::json!(["Qwen2ForCausalLM"]);
+    merged["max_position_embeddings"] = serde_json::json!(32768);
+    for (key, value) in config.as_object().unwrap() {
+        merged[key] = value.clone();
+    }
+    std::fs::write(&path, merged.to_string()).unwrap();
+
+    let backend = with_grants(Arc::new(grants), PathBuf::from("python"), runtime.path());
+    let mut config = initialize(options);
+    // Four requests of 4,096 tokens: the pool the engine's defaults give.
+    config.kv_connection.as_mut().unwrap()["target_concurrency"] = serde_json::json!(4);
+    backend.initialize(owner(), config).await.unwrap();
+    let report = backend
+        .planned_memory(model.path().display().to_string())
+        .await
+        .unwrap();
+    let pool_is_planned = report
+        .allocations
+        .iter()
+        .any(|allocation| allocation.class == MemoryAllocationClass::KvCache);
+    let elastic =
+        backend.kv_capabilities().await.unwrap() == KvBackendCapabilities::cuda_vmm_shared_pool();
+    // An elastic pool is charged to its grant, SGLang's own to the load.
+    assert_ne!(elastic, pool_is_planned);
+    elastic
+}
+
+#[tokio::test]
+async fn a_package_that_does_not_say_gets_an_elastic_pool_where_that_saves_memory() {
+    let grants = FakeGrants::default;
+    let short = || serde_json::json!({"context_length": 4096});
+    assert!(elastic_by_default(short(), serde_json::json!({}), grants()).await);
+    // The model's own longest request counts when the package sets none.
+    assert!(
+        elastic_by_default(
+            serde_json::json!({}),
+            serde_json::json!({"max_position_embeddings": 2048}),
+            grants()
+        )
+        .await
+    );
+    // One full context of 32,768 tokens is more than the 16,384 SGLang
+    // would allocate itself.
+    assert!(!elastic_by_default(serde_json::json!({}), serde_json::json!({}), grants()).await);
+    // More than half of them, and the pool could hardly shrink.
+    let long = serde_json::json!({"context_length": 8193});
+    assert!(!elastic_by_default(long, serde_json::json!({}), grants()).await);
+    // A larger pool makes room for it.
+    let large = serde_json::json!({"context_length": 8193, "max_total_tokens": 65536});
+    assert!(elastic_by_default(large, serde_json::json!({}), grants()).await);
+}
+
+#[tokio::test]
+async fn sglang_keeps_its_own_pool_where_an_elastic_one_might_not_work() {
+    let options = || serde_json::json!({"context_length": 4096});
+    for config in [
+        serde_json::json!({"architectures": ["DeepseekV3ForCausalLM"]}),
+        serde_json::json!({"num_hidden_layers": 127}),
+    ] {
+        assert!(
+            !elastic_by_default(options(), config.clone(), FakeGrants::default()).await,
+            "{config}"
+        );
+    }
+    let no_virtual_memory = FakeGrants {
+        refuse_alignment: true,
+        ..FakeGrants::default()
+    };
+    assert!(!elastic_by_default(options(), serde_json::json!({}), no_virtual_memory).await);
+    // A package that sizes the pool itself, or turns elastic KV off.
+    for options in [
+        serde_json::json!({"context_length": 4096, "kv_pool_bytes": 268435456}),
+        serde_json::json!({"context_length": 4096, "live_resize": false}),
+    ] {
+        assert!(
+            !elastic_by_default(
+                options.clone(),
+                serde_json::json!({}),
+                FakeGrants::default()
+            )
+            .await,
+            "{options}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_package_that_turns_elastic_kv_off_keeps_sglang_s_own_pool() {
+    let runtime = tempfile::tempdir().unwrap();
+    let backend = new_backend(PathBuf::from("python"), runtime.path());
+    let config = elastic(
+        serde_json::json!({"context_length": 4096}),
+        serde_json::json!(false),
+    );
+    backend.initialize(owner(), config).await.unwrap();
+    assert_eq!(backend.configured().unwrap().tier, Tier::Opaque);
 }
 
 #[cfg(unix)]
