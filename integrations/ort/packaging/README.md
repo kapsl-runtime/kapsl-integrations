@@ -97,6 +97,13 @@ NVIDIA runtime image, authenticates the complete TensorRT 10.9.0.34 wheel, and
 extracts only its Linux inference, plugin, parser, and builder-resource objects.
 The similarly named Windows builder resource is explicitly excluded.
 
+To build a candidate pack with the source-built runtime of the
+[integration runtime recipe](../runtime/README.md) instead, put that runtime under
+`cuda12/` and `tensorrt10/` in one directory (`fetch_governed_runtime.py` downloads
+a released one) and set `KAPSL_ORT_GOVERNED_RUNTIME_ROOT` to it. The wrapper then
+checks the runtime against its reviewed artifact lock, and the adapter loads the
+namespaced core beside its entrypoint. `build_release_profile.sh` never does this.
+
 The source commit and `SOURCE_DATE_EPOCH` are derived from `HEAD`. Packaging a
 dirty checkout, a different stated commit, or a different timestamp fails.
 Build inputs and output directories stay outside the checkout, and Python
@@ -122,10 +129,10 @@ same three-file handoff for both `cuda12` and `tensorrt10`.
 
 The archive contains:
 
-- `libkapsl_backend_ort.so`, linked only to the signed pack-local ORT runtime
-  and the allowlisted host system libraries;
-- `libonnxruntime.so.1`, extracted from Microsoft's exact official CPU release
-  asset and covered by the manifest's installed-file digest map;
+- `libkapsl_backend_ort.so`, linked only to the pack-local ORT runtime and the
+  allowlisted host system libraries;
+- `libonnxruntime.so.1`, extracted from Microsoft's exact official CPU or GPU
+  release asset and covered by the manifest's installed-file digest map;
 - `backend-pack.json`, explicitly marked with `adapter_abi:
   kapsl-backend-v1` and the profile's formats, tasks, provider requirements,
   capabilities, memory-ownership behavior, detached-signature contract, and
@@ -215,3 +222,11 @@ suite from the same exact integrations commit. Preserve the archive, template,
 signature/index, captures, logs, and teardown evidence together. Merely
 assembling an accelerator archive is not GPU certification. Embedded ORT remains
 the rollback until every required CPU task profile and accelerator gate passes.
+
+## Optional signed BLAKE3 installed-file map
+
+`release.py prepare-profile --installed-blake3` authenticates the existing archive, streams every regular archive member, checks it against the original SHA-256 `files` map, and adds a complete `files_blake3` map to the published manifest. It rejects missing, extra, duplicate, linked or unsafe entries, SHA-256 mismatches and conflicting existing BLAKE3 metadata. The original handoff manifest, archive, artifact signature and native provenance are preserved. The signed profile catalog binds the enriched manifest by its SHA-256 and size.
+
+The reproducible Linux release wrapper enables the extension for CPU, CUDA 12 and TensorRT 10. Install `integrations/ort/packaging/requirements-hashes.txt` for this packaging step. Direct `prepare-profile` callers can omit the flag for legacy publication. The engine must verify the complete map from its signed runtime index; a local sidecar is not an authenticated substitute. Engine support is tracked separately in the signed-pack BLAKE3 change. Old engines continue using the original SHA-256 map.
+
+This is metadata generation from exact archive bytes. It does not relax the governed-runtime manifest compatibility pair, recipe validation, binary hashes or adapter SDK pins. It can prepare authenticated unchanged native inputs without recompiling ORT. No performance gate is claimed; qualification still uses the saved startup timer, logging, workload and thresholds.

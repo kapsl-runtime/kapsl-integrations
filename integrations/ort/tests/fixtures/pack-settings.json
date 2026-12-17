@@ -1,0 +1,52 @@
+{
+  "valid": [
+    {},
+    {"onnx_tuning": {}},
+    {"onnx_tuning": {
+      "memory_pattern": false,
+      "disable_cpu_mem_arena": true,
+      "session_buckets": 1,
+      "bucket_dim_granularity": 16,
+      "bucket_max_dims": 3,
+      "peak_concurrency_hint": 2,
+      "intra_op_threads": 1
+    }}
+  ],
+  "valid_by_profile": {
+    "cpu": [
+      {"preferred_provider": "cpu"},
+      {"preferred_provider": "cuda", "fallback_providers": ["cpu"]},
+      {"onnx_tuning": {"session_buckets": 64, "peak_concurrency_hint": 64}}
+    ],
+    "cuda12": [
+      {"preferred_provider": "cuda"}
+    ],
+    "tensorrt10": [
+      {"preferred_provider": "tensorrt", "fallback_providers": ["cuda"]}
+    ]
+  },
+  "invalid": [
+    [],
+    {"unknown_setting": true},
+    {"pack_root": "/operator-supplied"},
+    {"device_id": 1},
+    {"preferred_provider": null},
+    {"preferred_provider": 1},
+    {"preferred_provider": "unknown-provider"},
+    {"fallback_providers": "cpu"},
+    {"fallback_providers": [123]},
+    {"onnx_tuning": null},
+    {"onnx_tuning": []},
+    {"onnx_tuning": {"unknown_setting": true}},
+    {"onnx_tuning": {"memory_pattern": null}},
+    {"onnx_tuning": {"memory_pattern": "false"}},
+    {"onnx_tuning": {"disable_cpu_mem_arena": 1}},
+    {"onnx_tuning": {"session_buckets": 0}},
+    {"onnx_tuning": {"session_buckets": 65}},
+    {"onnx_tuning": {"bucket_dim_granularity": 0}},
+    {"onnx_tuning": {"bucket_max_dims": 0}},
+    {"onnx_tuning": {"peak_concurrency_hint": 0}},
+    {"onnx_tuning": {"peak_concurrency_hint": 65}},
+    {"onnx_tuning": {"intra_op_threads": 0}}
+  ]
+}

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kapsl-managed-adapter"
+dynamic = ["version"]
+description = "Base package for Kapsl managed backends written in Python: the abstract backend class, the kapsl-managed-v1 messages and the protocol loop"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Kapsl contributors" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+# The standard library only: a pack carries this package into whatever
+# environment its backend needs.
+dependencies = []
+
+[tool.setuptools.dynamic]
+version = { attr = "kapsl_managed_adapter.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+kapsl_managed_adapter = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,22 @@
+{
+  "model": "model",
+  "invalid_model": "no-model",
+  "devices": [{"kind": "cuda", "device_id": 0}],
+  "settings": {"startup_timeout_seconds": 60},
+  "model_manifest": {"project_name": "chat"},
+  "kv_connection": {
+    "kapsl_control_endpoint": "unix:///tmp/kapsl-conformance-kv.sock",
+    "kapsl_participant_id": "kapsl-chat-1-0",
+    "lease_ttl_ms": 30000,
+    "target_concurrency": 4
+  },
+  "request": {
+    "input": {"shape": [5], "dtype": "utf8", "data_base64": "aGVsbG8="},
+    "metadata": {"max_new_tokens": 8}
+  },
+  "stream_request": {
+    "input": {"shape": [5], "dtype": "utf8", "data_base64": "aGVsbG8="},
+    "metadata": {"max_new_tokens": 200}
+  },
+  "expect_output": {"shape": [1, 5], "dtype": "utf8", "data_base64": "aGVsbG8="}
+}

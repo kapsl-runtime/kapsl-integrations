@@ -1,0 +1,271 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:kapsl:contract:backend-pack:v1",
+  "title": "Kapsl backend pack manifest, contract v1",
+  "description": "What a pack producer writes for one pack: identity, where it runs, what it serves and how. The signed index entry adds the artifact fields (see backend-index.v1.json). Rules JSON Schema cannot express are checked by contract/tools/check_pack_manifest.py and listed in contract/schema/README.md.",
+  "$ref": "#/$defs/packFields",
+  "unevaluatedProperties": false,
+  "$defs": {
+    "backendId": {
+      "description": "An opaque backend id. The engine compares it only with ids that users and model packages name.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+    },
+    "contractValue": {
+      "description": "A model format, model type or task, written in lower case.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "relativePath": {
+      "description": "A path inside the installed pack, with forward slashes, no leading slash and no '..' segment.",
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "anyOf": [
+          { "pattern": "^/" },
+          { "pattern": "\\\\" },
+          { "pattern": "(^|/)\\.\\.(/|$)" },
+          { "pattern": "^[A-Za-z]:" }
+        ]
+      }
+    },
+    "hexDigest": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+    "byteCount": { "type": "integer", "minimum": 0 },
+    "capabilities": {
+      "type": "object",
+      "properties": {
+        "batching": { "type": "boolean" },
+        "streaming": { "type": "boolean" },
+        "cancellation": { "type": "boolean" },
+        "memory_reporting": { "const": true, "description": "Required: every backend reports its memory." },
+        "governed_device_allocator": { "type": "boolean" },
+        "scoped_device_allocator": { "type": "boolean" },
+        "kv_participation": { "type": "boolean" },
+        "concurrent_inference": { "type": "boolean" },
+        "openai_wire": { "type": "boolean", "default": false, "description": "Managed packs only: the adapter accepts OpenAI API requests unchanged." }
+      },
+      "required": [
+        "batching", "streaming", "cancellation", "memory_reporting",
+        "governed_device_allocator", "scoped_device_allocator",
+        "kv_participation", "concurrent_inference"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "streaming": { "const": true } } },
+          "then": { "properties": { "cancellation": { "const": true } } }
+        },
+        {
+          "if": { "properties": { "scoped_device_allocator": { "const": true } } },
+          "then": { "properties": { "governed_device_allocator": { "const": true } } }
+        }
+      ]
+    },
+    "packFields": {
+      "type": "object",
+      "properties": {
+        "schema_version": { "const": 1 },
+        "backend": { "$ref": "#/$defs/backendId" },
+        "aliases": {
+          "description": "Other ids that name this backend, for example ids written by older model packages.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/backendId" },
+          "uniqueItems": true
+        },
+        "profile": {
+          "description": "Which build of the backend this pack is, for example `cpu`, `cuda12` or `cu130-flash-attn`.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._/+-]*$"
+        },
+        "pack_version": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "runtime_abi": { "const": 1 },
+        "adapter_abi": {
+          "description": "The transport the pack speaks: `kapsl-backend-v1` for native packs, `kapsl-managed-v1` for managed packs.",
+          "enum": ["kapsl-backend-v1", "kapsl-managed-v1"]
+        },
+        "compatible_kapsl": {
+          "description": "A semver requirement on the Kapsl engine version.",
+          "type": "string",
+          "minLength": 1
+        },
+        "platform": {
+          "description": "Operating system and architecture, for example `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`.",
+          "type": "string",
+          "minLength": 1
+        },
+        "architecture": { "type": "string", "minLength": 1 },
+        "accelerator_profile": { "enum": ["cpu", "cuda", "tensorrt"] },
+        "accelerator_requirements": {
+          "type": "object",
+          "properties": {
+            "kind": { "enum": ["cpu", "cuda", "tensorrt"] },
+            "execution_providers": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^\\S(.*\\S)?$" },
+              "uniqueItems": true
+            },
+            "implicit_cpu_fallback": { "type": "boolean" }
+          },
+          "required": ["kind"],
+          "additionalProperties": false
+        },
+        "minimum_cuda": { "type": "string", "pattern": "[0-9]" },
+        "minimum_driver": { "type": "string", "pattern": "[0-9]" },
+        "execution_mode": {
+          "description": "`native`: a library loaded into the engine. `managed`: an executable the engine starts as a child process.",
+          "enum": ["native", "managed"]
+        },
+        "kv_mode": {
+          "description": "How the backend's KV memory is provided: by the backend itself (`native`) or from a pool the engine owns (`shared_pool`).",
+          "enum": ["native", "shared_pool"]
+        },
+        "formats": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contractValue" },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "model_types": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contractValue" },
+          "uniqueItems": true
+        },
+        "tasks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contractValue" },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "capabilities": { "$ref": "#/$defs/capabilities" },
+        "memory_behavior": {
+          "type": "object",
+          "properties": {
+            "allocation_scope": { "type": "string", "minLength": 1 },
+            "device_allocation": { "type": "string", "minLength": 1 },
+            "planned_reporting": { "const": true },
+            "live_reporting": { "const": true },
+            "request_reporting": { "const": true },
+            "synchronize_before_free": { "type": "boolean" }
+          },
+          "required": ["planned_reporting", "live_reporting", "request_reporting", "synchronize_before_free"],
+          "additionalProperties": false
+        },
+        "memory": {
+          "description": "Memory the engine can estimate before downloading the pack.",
+          "type": "object",
+          "properties": {
+            "host_bytes": { "$ref": "#/$defs/byteCount" },
+            "accelerator_bytes": { "$ref": "#/$defs/byteCount" },
+            "workspace_weight_ppm": { "$ref": "#/$defs/byteCount" },
+            "minimum_workspace_bytes": { "$ref": "#/$defs/byteCount" }
+          },
+          "additionalProperties": false
+        },
+        "limits": {
+          "description": "The largest topology the pack supports. A missing value means the pack sets no limit.",
+          "type": "object",
+          "properties": {
+            "tensor_parallel": { "type": "integer", "minimum": 1 },
+            "replicas": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "settings_schema": {
+          "description": "A JSON Schema (draft 2020-12) for the pack's settings: `metadata.serving.<backend>` in a model package plus operator overrides.",
+          "type": "object"
+        },
+        "priority": {
+          "description": "Rank for automatic selection. The highest compatible pack wins; equal ranks are an error at selection time.",
+          "type": "integer",
+          "default": 0
+        },
+        "entrypoint": { "$ref": "#/$defs/relativePath" },
+        "installed_bytes": { "type": "integer", "minimum": 1 },
+        "installer": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": { "kind": { "const": "extract" } },
+              "required": ["kind"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": { "kind": { "const": "bootstrap" }, "path": { "$ref": "#/$defs/relativePath" } },
+              "required": ["kind", "path"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "files": {
+          "description": "SHA-256 of installed files, keyed by relative path. Must include the entrypoint and every packaged license.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/relativePath" },
+          "additionalProperties": { "$ref": "#/$defs/hexDigest" },
+          "minProperties": 1
+        },
+        "files_blake3": {
+          "description": "BLAKE3 of the same files; when present its keys equal those of `files`.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/relativePath" },
+          "additionalProperties": { "$ref": "#/$defs/hexDigest" }
+        },
+        "licenses": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string", "pattern": "\\S" },
+              "path": { "$ref": "#/$defs/relativePath" },
+              "url": { "type": "string", "minLength": 1 }
+            },
+            "required": ["name"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "schema_version", "backend", "profile", "pack_version", "runtime_abi", "adapter_abi",
+        "compatible_kapsl", "platform", "architecture", "accelerator_profile",
+        "accelerator_requirements", "execution_mode", "formats", "tasks", "capabilities",
+        "memory_behavior", "entrypoint", "installed_bytes", "files", "licenses"
+      ],
+      "allOf": [
+        {
+          "if": { "properties": { "execution_mode": { "const": "native" } } },
+          "then": {
+            "properties": {
+              "adapter_abi": { "const": "kapsl-backend-v1" },
+              "accelerator_requirements": {
+                "properties": {
+                  "execution_providers": { "minItems": 1 },
+                  "implicit_cpu_fallback": { "const": false }
+                },
+                "required": ["execution_providers", "implicit_cpu_fallback"]
+              },
+              "memory_behavior": { "required": ["device_allocation"] },
+              "capabilities": { "properties": { "openai_wire": { "const": false } } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "execution_mode": { "const": "managed" } } },
+          "then": {
+            "properties": {
+              "adapter_abi": { "const": "kapsl-managed-v1" },
+              "capabilities": {
+                "properties": {
+                  "governed_device_allocator": { "const": false },
+                  "scoped_device_allocator": { "const": false }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

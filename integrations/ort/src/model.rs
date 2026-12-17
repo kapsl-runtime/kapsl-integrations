@@ -1,11 +1,10 @@
-use crate::tensor::{dtype_bytes, from_ort_value, to_session_input, BorrowedTensor, OwnedTensor};
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-use crate::{
-    allocator::{
-        AllocationScope, AllocationScopeBridge, AllocatorLease, ClientKey, HostDeviceCallbacks,
-    },
-    profile::COMPILED_PROFILE,
+use crate::allocator::{
+    AllocationScope, AllocationScopeBridge, AllocatorLease, ClientKey, HostDeviceCallbacks,
 };
+use crate::profile::{ProviderProfile, COMPILED_PROFILE};
+use crate::request_profile::{RequestProfile, RequestTiming};
+use crate::tensor::{dtype_bytes, from_ort_value, to_session_input, BorrowedTensor, OwnedTensor};
 use crate::{backend_error, cancelled_error, invalid_argument, FfiResult};
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 use kapsl_backend_abi::{KAPSL_ALLOCATION_CLASS_WEIGHTS, KAPSL_ALLOCATION_CLASS_WORKSPACE};
@@ -17,11 +16,12 @@ use ort::tensor::TensorElementType;
 use ort::value::ValueType;
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 const MAX_SESSION_BUCKETS: usize = 64;
@@ -29,6 +29,7 @@ static ORT_ENVIRONMENT: OnceLock<Result<Arc<ort::environment::Environment>, Stri
     OnceLock::new();
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct OrtTuning {
     pub(crate) memory_pattern: Option<bool>,
     pub(crate) disable_cpu_mem_arena: Option<bool>,
@@ -36,13 +37,10 @@ pub(crate) struct OrtTuning {
     pub(crate) bucket_dim_granularity: Option<usize>,
     pub(crate) bucket_max_dims: Option<usize>,
     pub(crate) peak_concurrency_hint: Option<u32>,
-    /// Intra-op threads of each session. The adapter opens up to
-    /// `peak_concurrency_hint` sessions, each with a thread pool of its own;
-    /// without a count every one of them takes a thread per physical core.
     pub(crate) intra_op_threads: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ModelMetadata {
     input_names: Vec<String>,
     output_names: Vec<String>,
@@ -252,23 +250,32 @@ impl Drop for PooledSession<'_> {
 }
 
 pub(crate) struct OrtBackend {
+    pub(crate) request_profile: RequestProfile,
     tuning: OrtTuning,
     loaded: RwLock<Option<Arc<LoadedModel>>>,
-    active_requests: ActiveRequests,
+    active_requests: Requests,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     device_id: i32,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     allocation_scopes: AllocationScopeBridge,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-    _allocator_lease: AllocatorLease,
+    allocator_lease: AllocatorLease,
 }
 
 #[derive(Default)]
-struct ActiveRequests {
-    requests: Mutex<HashMap<u64, ActiveRequest>>,
+struct RequestsPool {
+    active: HashMap<u64, ActiveRequest>,
+    finished: HashSet<u64>,
+}
+
+#[derive(Default)]
+struct Requests {
+    requests: Mutex<RequestsPool>,
+    quiet: Condvar,
 }
 
 struct ActiveRequest {
+    owner: Arc<ThreadId>,
     cancelled: bool,
     terminator: Option<Arc<dyn RunTerminator>>,
 }
@@ -323,7 +330,7 @@ impl RunTerminator for CancellableRunOptions {
 }
 
 pub(crate) struct RequestRegistration<'a> {
-    active: &'a ActiveRequests,
+    active: &'a Requests,
     request_ids: Vec<u64>,
 }
 
@@ -333,13 +340,14 @@ impl RequestRegistration<'_> {
     }
 
     pub(crate) fn is_cancelled(&self) -> FfiResult<bool> {
-        let requests = self
+        let requests_pool = self
             .active
             .requests
             .lock()
             .map_err(|_| backend_error("native ORT cancellation registry is poisoned"))?;
         Ok(self.request_ids.iter().any(|request_id| {
-            requests
+            requests_pool
+                .active
                 .get(request_id)
                 .is_some_and(|request| request.cancelled)
         }))
@@ -347,14 +355,14 @@ impl RequestRegistration<'_> {
 
     fn attach(&self, terminator: Arc<dyn RunTerminator>) -> FfiResult<()> {
         let should_terminate = {
-            let mut requests = self
+            let mut requests_pool = self
                 .active
                 .requests
                 .lock()
                 .map_err(|_| backend_error("native ORT cancellation registry is poisoned"))?;
             let mut should_terminate = false;
             for request_id in &self.request_ids {
-                let request = requests.get_mut(request_id).ok_or_else(|| {
+                let request = requests_pool.active.get_mut(request_id).ok_or_else(|| {
                     backend_error(format!(
                         "native ORT request {request_id} left the cancellation registry during inference"
                     ))
@@ -373,22 +381,24 @@ impl RequestRegistration<'_> {
 
 impl Drop for RequestRegistration<'_> {
     fn drop(&mut self) {
-        if let Ok(mut requests) = self.active.requests.lock() {
+        if let Ok(mut requests_pool) = self.active.requests.lock() {
             for request_id in &self.request_ids {
-                requests.remove(request_id);
+                requests_pool.active.remove(request_id);
+                requests_pool.finished.insert(*request_id);
             }
         }
+        self.active.quiet.notify_all();
     }
 }
 
-impl ActiveRequests {
+impl Requests {
     fn register(&self, request_ids: &[u64]) -> FfiResult<RequestRegistration<'_>> {
         if request_ids.is_empty() {
             return Err(invalid_argument(
                 "native ORT cancellation registration requires a request ID",
             ));
         }
-        let mut requests = self
+        let mut requests_pool = self
             .requests
             .lock()
             .map_err(|_| backend_error("native ORT cancellation registry is poisoned"))?;
@@ -399,22 +409,24 @@ impl ActiveRequests {
                     "native ORT batch repeats request ID {request_id}"
                 )));
             }
-            if requests.contains_key(request_id) {
+            if requests_pool.active.contains_key(request_id) {
                 return Err(invalid_argument(format!(
                     "native ORT request ID {request_id} is already active"
                 )));
             }
         }
+        let owner = Arc::new(thread::current().id());
         for request_id in request_ids {
-            requests.insert(
+            requests_pool.active.insert(
                 *request_id,
                 ActiveRequest {
+                    owner: Arc::clone(&owner),
                     cancelled: false,
                     terminator: None,
                 },
             );
         }
-        drop(requests);
+        drop(requests_pool);
         Ok(RequestRegistration {
             active: self,
             request_ids: request_ids.to_vec(),
@@ -422,21 +434,41 @@ impl ActiveRequests {
     }
 
     fn cancel(&self, request_id: u64) -> FfiResult<()> {
-        let terminator = {
-            let mut requests = self
+        let (terminator, owner) = {
+            let mut requests_pool = self
                 .requests
                 .lock()
                 .map_err(|_| backend_error("native ORT cancellation registry is poisoned"))?;
-            let Some(request) = requests.get_mut(&request_id) else {
-                // Completion and cancellation may race. Treat an already-finished
-                // or not-yet-dispatched request as an idempotent cancellation.
-                return Ok(());
+            let Some(request) = requests_pool.active.get_mut(&request_id) else {
+                if requests_pool.finished.contains(&request_id) {
+                    return Ok(());
+                }
+                return Err(invalid_argument(format!("unknown request ID {request_id}")));
             };
             request.cancelled = true;
-            request.terminator.clone()
+            (request.terminator.clone(), Arc::clone(&request.owner))
         };
         if let Some(terminator) = terminator {
             terminator.terminate()?;
+        }
+        // A stream callback can cancel its own request. Only another thread can
+        // wait for the callback and inference to finish. The allocation identifies
+        // this registration even if the host immediately reuses its request ID.
+        if *owner != thread::current().id() {
+            let requests = self
+                .requests
+                .lock()
+                .map_err(|_| backend_error("native ORT cancellation registry is poisoned"))?;
+            drop(
+                self.quiet
+                    .wait_while(requests, |requests| {
+                        requests
+                            .active
+                            .get(&request_id)
+                            .is_some_and(|request| Arc::ptr_eq(&request.owner, &owner))
+                    })
+                    .map_err(|_| backend_error("native ORT cancellation registry is poisoned"))?,
+            );
         }
         Ok(())
     }
@@ -448,8 +480,9 @@ impl OrtBackend {
         retain_ort_environment()?;
         Ok(Self {
             tuning,
+            request_profile: RequestProfile::new("ort", 0, 0),
             loaded: RwLock::new(None),
-            active_requests: ActiveRequests::default(),
+            active_requests: Requests::default(),
         })
     }
 
@@ -470,11 +503,12 @@ impl OrtBackend {
                 .map_err(backend_error)?;
         Ok(Self {
             tuning,
+            request_profile: RequestProfile::new("ort", model_id, replica_id),
             loaded: RwLock::new(None),
-            active_requests: ActiveRequests::default(),
+            active_requests: Requests::default(),
             device_id,
             allocation_scopes: AllocationScopeBridge::new(device_id, allocation_client),
-            _allocator_lease: allocator_lease,
+            allocator_lease,
         })
     }
 
@@ -509,6 +543,8 @@ impl OrtBackend {
                 "ORT model is already loaded; unload it before loading another model",
             ));
         }
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        self.allocator_lease.reclaim().map_err(backend_error)?;
         let canonical = model_path.canonicalize().map_err(|error| {
             backend_error(format!(
                 "resolve ONNX model {}: {error}",
@@ -545,6 +581,9 @@ impl OrtBackend {
         inputs: &[BorrowedTensor<'_>],
         registration: &RequestRegistration<'_>,
     ) -> FfiResult<OwnedTensor> {
+        let mut timing = self
+            .request_profile
+            .start("ort.infer", registration.request_ids()[0]);
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
         let _allocation_scope = self
             .enter_allocation_scope(KAPSL_ALLOCATION_CLASS_WORKSPACE, registration.request_ids())?;
@@ -561,11 +600,19 @@ impl OrtBackend {
         registration.attach(Arc::new(SessionWaitTerminator {
             pool: Arc::clone(&pool),
         }))?;
+        timing.mark("scope_and_session_selection");
         let mut session = pool.acquire(
             || self.create_session(&loaded.model_path, registration.request_ids()),
             || registration.is_cancelled(),
         )?;
-        infer_with_session(&mut session, inputs, &loaded.metadata, registration)
+        timing.mark("session_acquire");
+        infer_with_session(
+            &mut session,
+            inputs,
+            &loaded.metadata,
+            registration,
+            &mut timing,
+        )
     }
 
     pub(crate) fn infer_batch(
@@ -573,6 +620,7 @@ impl OrtBackend {
         requests: &[Vec<BorrowedTensor<'_>>],
         registration: &RequestRegistration<'_>,
     ) -> FfiResult<Vec<OwnedTensor>> {
+        let can_stack = self.supports_request_coalescing();
         let mut results = (0..requests.len()).map(|_| None).collect::<Vec<_>>();
         let mut groups: HashMap<BatchKey, Vec<usize>> = HashMap::new();
 
@@ -582,7 +630,7 @@ impl OrtBackend {
                     "native ORT batch request {index} has no primary input"
                 )));
             };
-            if inputs.len() != 1 || primary.shape.len() < 2 {
+            if !can_stack || inputs.len() != 1 || primary.shape.len() < 2 {
                 results[index] = Some(self.infer(inputs, registration)?);
                 continue;
             }
@@ -613,8 +661,8 @@ impl OrtBackend {
                     if registration.is_cancelled()? {
                         return Err(error);
                     }
-                    // Fixed-batch graphs and unusual output layouts may reject
-                    // an otherwise compatible stack. Preserve correctness by
+                    // Unusual output layouts may reject an otherwise
+                    // compatible stack. Preserve correctness by
                     // using the same per-request path as embedded ORT.
                     for index in indices {
                         results[index] = Some(self.infer(&requests[index], registration)?);
@@ -659,6 +707,9 @@ impl OrtBackend {
             .write()
             .map_err(|_| backend_error("native ORT model state lock is poisoned"))?;
         *loaded = None;
+        drop(loaded);
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        self.allocator_lease.reclaim().map_err(backend_error)?;
         Ok(())
     }
 
@@ -681,6 +732,17 @@ impl OrtBackend {
         self.loaded_model()
             .map(|loaded| collect_pool_stats(&loaded))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn supports_request_coalescing(&self) -> bool {
+        self.loaded_model().is_ok_and(|model| {
+            model.metadata.input_names.len() == 1
+                && model
+                    .metadata
+                    .input_shapes
+                    .first()
+                    .is_some_and(|shape| shape.len() >= 2 && shape[0] < 0)
+        })
     }
 
     /// Request-transient bytes for the conventional inputs this request
@@ -731,14 +793,20 @@ impl OrtBackend {
     }
 
     pub(crate) fn model_info(&self) -> FfiResult<EngineModelInfo> {
-        let model = self.loaded_model()?;
+        let metadata = self
+            .loaded
+            .read()
+            .map_err(|_| backend_error("native ORT model state lock is poisoned"))?
+            .as_ref()
+            .map(|model| model.metadata.clone())
+            .unwrap_or_default();
         Ok(EngineModelInfo {
-            input_names: model.metadata.input_names.clone(),
-            output_names: model.metadata.output_names.clone(),
-            input_shapes: model.metadata.input_shapes.clone(),
-            output_shapes: model.metadata.output_shapes.clone(),
-            input_dtypes: model.metadata.input_dtypes.clone(),
-            output_dtypes: model.metadata.output_dtypes.clone(),
+            input_names: metadata.input_names,
+            output_names: metadata.output_names,
+            input_shapes: metadata.input_shapes,
+            output_shapes: metadata.output_shapes,
+            input_dtypes: metadata.input_dtypes,
+            output_dtypes: metadata.output_dtypes,
             framework: Some("onnx".to_string()),
             model_version: None,
             peak_concurrency: Some(self.session_pool_size() as u32),
@@ -758,10 +826,7 @@ impl OrtBackend {
     }
 
     fn max_bucket_sessions(&self) -> usize {
-        self.tuning
-            .session_buckets
-            .unwrap_or(4)
-            .clamp(1, MAX_SESSION_BUCKETS)
+        bucket_session_limit(COMPILED_PROFILE, self.tuning.session_buckets)
     }
 
     fn pool_for_request(
@@ -844,6 +909,13 @@ impl OrtBackend {
         let builder = session_builder(&self.tuning)?;
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
         let builder = configure_accelerator_provider(builder, self.device_id)?;
+        #[cfg(feature = "scoped-provider-runtime")]
+        let builder = builder
+            .with_config_entry(
+                crate::allocator::provider::SESSION_ALLOCATOR_KEY,
+                self.allocator_lease.provider_allocator_address(),
+            )
+            .map_err(|error| backend_error(format!("bind ORT provider allocator: {error}")))?;
         builder
             .commit_from_file(model_path)
             .map_err(|error| backend_error(format!("load ONNX model: {error}")))
@@ -859,6 +931,38 @@ impl OrtBackend {
             .enter_adapter_scope(allocation_class, request_ids)
             .map_err(backend_error)
     }
+}
+
+/// How many session pools a model may keep: the primary pool plus one per
+/// extra input-shape bucket.
+///
+/// On CPU, a bucket pool keeps a session whose memory pattern fits that shape
+/// range. On CUDA/TensorRT every extra session uploads another full copy of the
+/// weights through the governed device allocator, so a few distinct input
+/// lengths fill a fixed device pool (kapsl-engine#250). ORT already serves
+/// dynamic shapes from one session, so accelerators keep a single pool and
+/// ignore `session_buckets`.
+fn bucket_session_limit(profile: ProviderProfile, configured: Option<usize>) -> usize {
+    if profile != ProviderProfile::Cpu {
+        return 1;
+    }
+    configured.unwrap_or(4).clamp(1, MAX_SESSION_BUCKETS)
+}
+
+fn configure_session_threads(
+    builder: ort::session::builder::SessionBuilder,
+    profile: ProviderProfile,
+    configured: Option<usize>,
+) -> FfiResult<ort::session::builder::SessionBuilder> {
+    let threads = match (profile, configured) {
+        (ProviderProfile::Cpu, None) => return Ok(builder),
+        (ProviderProfile::Cpu, Some(count)) => count,
+        // Accelerator sessions keep one thread to avoid idle CPU workers in every pool.
+        _ => 1,
+    };
+    builder
+        .with_intra_threads(threads)
+        .map_err(|error| backend_error(format!("configure ORT session threads: {error}")))
 }
 
 /// Options shared by every session this adapter creates, before an
@@ -884,15 +988,11 @@ fn session_builder(tuning: &OrtTuning) -> FfiResult<ort::session::builder::Sessi
         .map_err(|error| backend_error(format!("configure ORT optimization: {error}")))?
         .with_memory_pattern(tuning.memory_pattern.unwrap_or(true))
         .map_err(|error| backend_error(format!("configure ORT memory pattern: {error}")))?;
+    builder = configure_session_threads(builder, COMPILED_PROFILE, tuning.intra_op_threads)?;
     if tuning.disable_cpu_mem_arena.unwrap_or(false) {
         builder = builder
             .with_config_entry("session.disable_cpu_mem_arena", "1")
             .map_err(|error| backend_error(format!("disable ORT CPU arena: {error}")))?;
-    }
-    if let Some(threads) = tuning.intra_op_threads {
-        builder = builder
-            .with_intra_threads(threads)
-            .map_err(|error| backend_error(format!("configure ORT intra-op threads: {error}")))?;
     }
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     {
@@ -950,6 +1050,8 @@ fn configure_accelerator_provider(
 }
 
 fn retain_ort_environment() -> FfiResult<()> {
+    #[cfg(feature = "scoped-provider-runtime")]
+    crate::provider_runtime::initialize().map_err(backend_error)?;
     match ORT_ENVIRONMENT.get_or_init(|| {
         ort::environment::get_environment()
             .map_err(|error| format!("initialize shared ORT environment: {error}"))
@@ -1053,6 +1155,7 @@ fn infer_with_session(
     inputs: &[BorrowedTensor<'_>],
     metadata: &ModelMetadata,
     registration: &RequestRegistration<'_>,
+    timing: &mut RequestTiming<'_>,
 ) -> FfiResult<OwnedTensor> {
     let primary = inputs
         .first()
@@ -1063,6 +1166,7 @@ fn infer_with_session(
         .ok_or_else(|| backend_error("ONNX model declares no outputs"))?;
     let run_options = Arc::new(CancellableRunOptions::primary(primary_output_name)?);
     registration.attach(Arc::clone(&run_options) as Arc<dyn RunTerminator>)?;
+    timing.mark("run_options");
 
     // The engine ABI bridge names the primary tensor `input`; as with embedded
     // ORT it maps positionally to model input zero and every other model input
@@ -1072,6 +1176,7 @@ fn infer_with_session(
     // for a graph that has no such input.
     let output_result = if metadata.input_names.len() == 1 {
         let value = to_session_input(primary)?;
+        timing.mark("tensor_conversion");
         session.run_with_options([value], run_options.options())
     } else {
         let mut values: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
@@ -1094,8 +1199,10 @@ fn infer_with_session(
             };
             values.push((Cow::Borrowed(model_name.as_str()), value));
         }
+        timing.mark("tensor_conversion");
         session.run_with_options(values, run_options.options())
     };
+    timing.mark("ort_run");
     let outputs = match output_result {
         Ok(outputs) => outputs,
         Err(error) if registration.is_cancelled()? => {
@@ -1113,7 +1220,9 @@ fn infer_with_session(
     if outputs.len() == 0 {
         return Err(backend_error("ORT returned no primary output"));
     }
-    from_ort_value(&outputs[0], primary_output_name)
+    let result = from_ort_value(&outputs[0], primary_output_name);
+    timing.mark("output_conversion");
+    result
 }
 
 fn collect_pool_stats(loaded: &LoadedModel) -> SessionPoolStats {
@@ -1211,6 +1320,94 @@ fn tensor_element_name(element_type: TensorElementType) -> &'static str {
 }
 
 #[cfg(test)]
+mod bucket_policy_tests {
+    use super::*;
+
+    #[test]
+    fn accelerators_keep_one_session_pool_whatever_the_bucket_tuning() {
+        for profile in ProviderProfile::ALL {
+            for configured in [None, Some(1), Some(4), Some(MAX_SESSION_BUCKETS)] {
+                let limit = bucket_session_limit(profile, configured);
+                if profile == ProviderProfile::Cpu {
+                    assert_eq!(limit, configured.unwrap_or(4), "{profile:?} {configured:?}");
+                } else {
+                    assert_eq!(limit, 1, "{profile:?} {configured:?}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod threading_tests {
+    use super::*;
+    use ort::environment::ThreadManager;
+    use ort::value::Tensor;
+    use std::thread::{self, JoinHandle};
+
+    struct CountingThreads(Arc<AtomicUsize>);
+
+    impl ThreadManager for CountingThreads {
+        type Thread = JoinHandle<()>;
+
+        fn create(&self, work: impl FnOnce() + Send + 'static) -> ort::Result<Self::Thread> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(thread::spawn(work))
+        }
+
+        fn join(thread: Self::Thread) -> ort::Result<()> {
+            thread.join().expect("ORT worker panicked");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn session_pools_apply_cpu_thread_tuning_and_keep_accelerator_workers_disabled() {
+        // Use the real CPU runtime and count actual ORT worker creations.
+        // No GPU provider is registered and no timing threshold is involved.
+        // Two threads also make the CPU control meaningful on a one-core host.
+        retain_ort_environment().unwrap();
+        for (profile, configured, expected_workers) in [
+            (ProviderProfile::Cpu, None, 4),
+            (ProviderProfile::Cpu, Some(1), 0),
+            (ProviderProfile::Cuda12, Some(2), 0),
+            (ProviderProfile::TensorRt10, Some(2), 0),
+        ] {
+            let created = Arc::new(AtomicUsize::new(0));
+            let mut sessions = Vec::new();
+            for _ in 0..4 {
+                let builder = Session::builder()
+                    .unwrap()
+                    .with_independent_thread_pool()
+                    .unwrap()
+                    .with_intra_threads(2)
+                    .unwrap()
+                    .with_thread_manager(CountingThreads(Arc::clone(&created)))
+                    .unwrap();
+                let mut session = configure_session_threads(builder, profile, configured)
+                    .unwrap()
+                    .commit_from_memory(include_bytes!("../tests/fixtures/profile-matmul.onnx"))
+                    .unwrap();
+                let input = Tensor::from_array(([1, 4], vec![1.0_f32, 2.0, 3.0, 4.0])).unwrap();
+                {
+                    let output = session.run(ort::inputs![input]).unwrap();
+                    let (shape, values) = output[0].try_extract_tensor::<f32>().unwrap();
+                    assert_eq!(shape.as_ref(), &[1, 4]);
+                    assert_eq!(values, &[2.0, 4.0, 6.0, 8.0]);
+                }
+                sessions.push(session);
+            }
+            assert_eq!(
+                created.load(Ordering::SeqCst),
+                expected_workers,
+                "{profile:?} with {configured:?} intra-op threads"
+            );
+            drop(sessions);
+        }
+    }
+}
+
+#[cfg(test)]
 mod cancellation_tests {
     use super::*;
 
@@ -1228,7 +1425,7 @@ mod cancellation_tests {
 
     #[test]
     fn cancelling_any_batch_member_terminates_the_shared_run() {
-        let active = ActiveRequests::default();
+        let active = Requests::default();
         let registration = active.register(&[41, 42]).unwrap();
         let counter = Arc::new(CountingTerminator::default());
         let terminator: Arc<dyn RunTerminator> = counter.clone();
@@ -1244,8 +1441,46 @@ mod cancellation_tests {
     }
 
     #[test]
+    fn cancellation_waits_for_the_registered_batch_to_finish() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct SignalTerminator(mpsc::Sender<()>);
+        impl RunTerminator for SignalTerminator {
+            fn terminate(&self) -> FfiResult<()> {
+                self.0.send(()).unwrap();
+                Ok(())
+            }
+        }
+
+        let active = Requests::default();
+        thread::scope(|scope| {
+            let registration = active.register(&[41, 42]).unwrap();
+            let (terminated, termination) = mpsc::channel();
+            let (completed, completion) = mpsc::channel();
+            registration
+                .attach(Arc::new(SignalTerminator(terminated)))
+                .unwrap();
+            let active = &active;
+            scope.spawn(move || completed.send(active.cancel(42)).unwrap());
+            termination.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(registration.is_cancelled().unwrap());
+            assert_eq!(
+                completion.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            drop(registration);
+            completion
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        });
+        active.cancel(41).unwrap();
+    }
+
+    #[test]
     fn cancellation_before_graph_dispatch_terminates_on_attach() {
-        let active = ActiveRequests::default();
+        let active = Requests::default();
         let registration = active.register(&[73]).unwrap();
         active.cancel(73).unwrap();
         let counter = Arc::new(CountingTerminator::default());
@@ -1258,7 +1493,7 @@ mod cancellation_tests {
 
     #[test]
     fn cancellation_registration_rejects_ambiguous_request_ids() {
-        let active = ActiveRequests::default();
+        let active = Requests::default();
         let duplicate = active.register(&[9, 9]).err().unwrap();
         assert_eq!(
             duplicate.0,
