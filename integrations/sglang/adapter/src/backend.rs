@@ -349,8 +349,10 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "SGLang")
             .map_err(invalid)?;
         // The engine's switch and the 0.3.2 spelling in the settings ask
-        // for the same thing.
-        let elastic = settings.live_resize.is_some() || kv.live_resize.is_some();
+        // for the same thing. A package that does not say gets the pool
+        // SGLang allocates itself: the smallest pool the engine can resize
+        // holds one full context, more than SGLang needs by default.
+        let elastic = settings.live_resize.is_some() || kv.live_resize.on().is_some();
         if elastic && settings.kv_pool_bytes.is_some() {
             return Err(invalid(
                 "metadata.serving.sglang.kv_pool_bytes sizes the pool SGLang allocates itself; with elastic KV the engine sizes and owns the pool, so remove one of them",
@@ -580,7 +582,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
 /// to when the package says so, else the engine's target.
 fn maximum_concurrency(kv: &KvConnection) -> Option<usize> {
     kv.live_resize
-        .as_ref()
+        .on()
         .and_then(|live_resize| live_resize.maximum_concurrency)
         .or(kv.target_concurrency)
 }

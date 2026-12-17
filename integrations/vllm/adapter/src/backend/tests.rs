@@ -17,6 +17,8 @@ const GIB: usize = 1024 * 1024 * 1024;
 struct FakeGrants {
     events: Mutex<Vec<String>>,
     refuse: bool,
+    /// The device cannot map a pool in pieces.
+    refuse_alignment: bool,
 }
 
 impl KvGrants for FakeGrants {
@@ -26,6 +28,9 @@ impl KvGrants for FakeGrants {
         _: &BTreeSet<KvMemoryDomain>,
         _: u64,
     ) -> Result<u64, Failure> {
+        if self.refuse_alignment {
+            return Err(failure(ErrorCode::BackendError, "no virtual memory"));
+        }
         Ok(1)
     }
 
@@ -36,9 +41,13 @@ impl KvGrants for FakeGrants {
     ) -> Result<KvProvisionalGrant, Failure> {
         request.validate().unwrap();
         lock(&self.events).push(format!(
-            "reserve {} candidates for {}",
+            "reserve {} candidates for {}{}",
             request.candidates.len(),
-            request.participant_base
+            request.participant_base,
+            request
+                .maximum_block_count
+                .map(|maximum| format!(", up to {maximum} blocks"))
+                .unwrap_or_default()
         ));
         if self.refuse {
             return Err(failure(ErrorCode::ResourceExhausted, "no room"));
@@ -95,11 +104,26 @@ fn initialize(options: serde_json::Value) -> Initialize {
     }
 }
 
+/// A backend with a connector that declares nothing.
 fn new_backend<G: KvGrants>(grants: Arc<G>, python: PathBuf, runtime_dir: &Path) -> VllmBackend<G> {
+    backend_with(
+        grants,
+        python,
+        runtime_dir,
+        ConnectorCapabilities::default(),
+    )
+}
+
+fn backend_with<G: KvGrants>(
+    grants: Arc<G>,
+    python: PathBuf,
+    runtime_dir: &Path,
+    capabilities: ConnectorCapabilities,
+) -> VllmBackend<G> {
     let find: Arc<FindPython> = Arc::new(move || {
         Ok(CertifiedPython {
             python: python.clone(),
-            capabilities: ConnectorCapabilities::default(),
+            capabilities,
         })
     });
     VllmBackend::new(grants, find, runtime_dir.to_path_buf())
@@ -182,8 +206,11 @@ async fn initialize_refuses_what_vllm_cannot_serve() {
 
     // Elastic KV from the engine is checked like the package's own.
     let mut elastic = initialize(auto.clone());
-    elastic.kv_connection.as_mut().unwrap()["live_resize"] = serde_json::json!({});
-    assert!(refused(elastic).await.contains("maximum_concurrency"));
+    elastic.kv_connection.as_mut().unwrap()["live_resize"] =
+        serde_json::json!({"maximum_concurrency": 2});
+    assert!(refused(elastic)
+        .await
+        .contains("cannot be below target_concurrency"));
 
     // Automatic sizing needs a target from the package or the engine.
     let no_target = initialize(serde_json::json!({}));
@@ -295,15 +322,32 @@ async fn a_vllm_that_cannot_start_leaves_nothing_loaded() {
 /// vLLM server records its arguments in `vllm-args` and exits.
 #[cfg(unix)]
 fn stub_python(directory: &Path, plan: &str) -> PathBuf {
+    stub_python_with(directory, plan, None)
+}
+
+/// Like [`stub_python`]. Asked for an elastic pool, the planner prints
+/// `elastic`, or without one refuses as it does for a model whose cache
+/// layout vLLM cannot change.
+#[cfg(unix)]
+fn stub_python_with(directory: &Path, plan: &str, elastic: Option<&str>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
+
+    const REFUSAL: &str = r#"{"error": {"kind": "planning_failed", "message": "live-resize runtime geometry must use BLNHC layout"}, "schema_version": 1, "status": "error", "supported": false}"#;
 
     let plan_path = directory.join("plan-fixture.json");
     std::fs::write(&plan_path, plan).unwrap();
+    let elastic_path = directory.join("elastic-plan-fixture.json");
+    std::fs::write(&elastic_path, elastic.unwrap_or(REFUSAL)).unwrap();
+    let print_elastic = if elastic.is_some() {
+        format!("cat '{}'; exit 0", elastic_path.display())
+    } else {
+        format!("cat '{}' >&2; exit 2", elastic_path.display())
+    };
     let script = directory.join("python");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\ncase \"$2\" in\n  kapsl_vllm_connector.plan) cat '{}' ;;\n  *) printf '%s\\n' \"$@\" > '{}'; echo 'stub vLLM stops' >&2; exit 3 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$2\" in\n  kapsl_vllm_connector.plan)\n    case \" $* \" in *' --live-resize '*) {print_elastic} ;; esac\n    cat '{}' ;;\n  *) printf '%s\\n' \"$@\" > '{}'; echo 'stub vLLM stops' >&2; exit 3 ;;\nesac\n",
             plan_path.display(),
             directory.join("vllm-args").display()
         ),
@@ -323,6 +367,173 @@ fn plan_for(model_root: &Path) -> String {
     plan["geometry_digest"] =
         serde_json::json!(crate::planner::geometry_digest(&plan["geometry"]).unwrap());
     plan.to_string()
+}
+
+/// The same plan for an elastic pool that holds the target concurrency.
+#[cfg(unix)]
+fn elastic_plan_for(model_root: &Path) -> String {
+    let mut plan: serde_json::Value = serde_json::from_str(&plan_for(model_root)).unwrap();
+    plan["geometry"]["identity"]["profile_id"] =
+        serde_json::json!(crate::environment::ELASTIC_PROFILE_ID);
+    plan["geometry"]["layout_id"] = serde_json::json!("BLNHC");
+    plan["policy"]["maximum_concurrency"] = plan["policy"]["target_concurrency"].clone();
+    plan["geometry_digest"] =
+        serde_json::json!(crate::planner::geometry_digest(&plan["geometry"]).unwrap());
+    plan.to_string()
+}
+
+/// One load of a package that sets a target of 4 requests, on one GPU.
+#[cfg(unix)]
+struct Started {
+    failure: Failure,
+    grants: Vec<String>,
+    /// What vLLM was started with, if it was.
+    vllm: Option<Vec<String>>,
+    kv: KvBackendCapabilities,
+    max_requests: usize,
+}
+
+#[cfg(unix)]
+impl Started {
+    fn argument(&self, name: &str) -> &str {
+        let arguments = self.vllm.as_ref().expect("vLLM was started");
+        let at = arguments.iter().position(|argument| argument == name);
+        &arguments[at.expect("the argument is there") + 1]
+    }
+
+    /// Whether vLLM's connector registers a pool the engine can resize.
+    fn elastic(&self) -> bool {
+        let transfer: serde_json::Value =
+            serde_json::from_str(self.argument("--kv-transfer-config")).unwrap();
+        transfer["kv_connector_extra_config"]["kapsl_live_resize"]
+            .as_bool()
+            .unwrap()
+    }
+}
+
+/// `live_resize` is what the engine passes on from the package;
+/// `elastic_plans` says whether the planner plans an elastic pool.
+#[cfg(unix)]
+async fn start(
+    live_resize: Option<serde_json::Value>,
+    grants: FakeGrants,
+    elastic_plans: bool,
+) -> Started {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let elastic = elastic_plans.then(|| elastic_plan_for(model.path()));
+    let python = stub_python_with(runtime.path(), &plan_for(model.path()), elastic.as_deref());
+    let grants = Arc::new(grants);
+    let connector = ConnectorCapabilities {
+        live_resize_async_scheduling: true,
+        live_resize_drains_tail: true,
+    };
+    let backend = backend_with(grants.clone(), python, runtime.path(), connector);
+    let mut config = initialize(serde_json::json!({}));
+    let connection = config.kv_connection.as_mut().unwrap();
+    connection["target_concurrency"] = serde_json::json!(4);
+    if let Some(live_resize) = live_resize {
+        connection["live_resize"] = live_resize;
+    }
+    backend.initialize(owner(), config).await.unwrap();
+    let failure = backend
+        .load(model.path().display().to_string(), admission(64 * GIB))
+        .await
+        .unwrap_err();
+    let events = lock(&grants.events)
+        .iter()
+        .filter(|event| event.starts_with("reserve"))
+        .cloned()
+        .collect();
+    Started {
+        failure,
+        grants: events,
+        vllm: std::fs::read_to_string(runtime.path().join("vllm-args"))
+            .ok()
+            .map(|arguments| arguments.lines().map(str::to_string).collect()),
+        kv: backend.kv_capabilities().await.unwrap(),
+        max_requests: backend.batching_policy().max_requests,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_package_that_does_not_say_gets_an_elastic_pool_of_the_fixed_size() {
+    let started = start(None, FakeGrants::default(), true).await;
+    assert!(started.failure.message.contains("exited during startup"));
+    assert!(started.elastic());
+    // The pool may grow to the size a fixed one has, and no further.
+    assert_eq!(started.argument("--kv-cache-memory-bytes"), "316416");
+    assert_eq!(
+        started.grants,
+        ["reserve 8 candidates for kapsl-chat-7-0, up to 309 blocks"]
+    );
+    assert!(!started
+        .vllm
+        .as_ref()
+        .unwrap()
+        .contains(&"--no-async-scheduling".to_string()));
+    assert_eq!(started.kv, KvBackendCapabilities::cuda_vmm_shared_pool());
+    assert_eq!(started.max_requests, 4);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_package_that_turns_elastic_kv_off_gets_a_fixed_pool() {
+    let started = start(Some(serde_json::json!(false)), FakeGrants::default(), true).await;
+    assert!(!started.elastic());
+    assert_eq!(started.argument("--kv-cache-memory-bytes"), "316416");
+    assert_eq!(started.grants, ["reserve 8 candidates for kapsl-chat-7-0"]);
+    assert_eq!(started.kv, KvBackendCapabilities::cuda_ipc_shared_pool());
+    assert_eq!(started.max_requests, 4);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_model_that_cannot_have_the_default_elastic_pool_gets_a_fixed_one() {
+    let no_virtual_memory = FakeGrants {
+        refuse_alignment: true,
+        ..FakeGrants::default()
+    };
+    for (grants, elastic_plans) in [(FakeGrants::default(), false), (no_virtual_memory, true)] {
+        let started = start(None, grants, elastic_plans).await;
+        assert!(
+            started.failure.message.contains("exited during startup"),
+            "{:?}",
+            started.failure
+        );
+        assert!(!started.elastic());
+        assert_eq!(started.grants, ["reserve 8 candidates for kapsl-chat-7-0"]);
+        // The engine is told what the model has, not what was tried first.
+        assert_eq!(started.kv, KvBackendCapabilities::cuda_ipc_shared_pool());
+        assert_eq!(started.max_requests, 4);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn elastic_kv_a_package_asks_for_is_never_replaced_by_a_fixed_pool() {
+    let started = start(Some(serde_json::json!({})), FakeGrants::default(), false).await;
+    assert!(
+        started.failure.message.contains("must use BLNHC layout"),
+        "{:?}",
+        started.failure
+    );
+    assert!(started.vllm.is_none());
+    assert!(started.grants.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_device_is_not_asked_for_another_kind_of_pool() {
+    let full = FakeGrants {
+        refuse: true,
+        ..FakeGrants::default()
+    };
+    let started = start(None, full, true).await;
+    assert_eq!(started.failure.code, ErrorCode::ResourceExhausted);
+    assert!(started.vllm.is_none());
+    assert_eq!(started.grants.len(), 1, "{:?}", started.grants);
 }
 
 #[cfg(unix)]
