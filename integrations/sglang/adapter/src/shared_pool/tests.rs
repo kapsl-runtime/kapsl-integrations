@@ -20,6 +20,7 @@ const GEOMETRY: KvGeometry = KvGeometry {
     row_bytes: 256,
     bytes_per_token: 48 * 256,
     max_position_embeddings: Some(32768),
+    plain_attention: true,
 };
 
 fn plan<'a>(connection: &'a KvConnection, geometry: &'a KvGeometry) -> PoolPlan<'a> {

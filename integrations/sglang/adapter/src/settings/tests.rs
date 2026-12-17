@@ -47,6 +47,15 @@ fn an_unknown_or_out_of_range_setting_is_refused() {
 }
 
 #[test]
+fn elastic_kv_turned_off_in_the_0_3_2_spelling_is_not_the_same_as_not_set() {
+    let off = |options| parse(options).unwrap().live_resize_off;
+    assert!(off(serde_json::json!({"live_resize": false})));
+    assert!(off(serde_json::json!({"live_resize": {"enabled": false}})));
+    assert!(!off(serde_json::json!({"live_resize": true})));
+    assert!(!off(serde_json::json!({})));
+}
+
+#[test]
 fn live_resize_is_a_switch_or_a_policy() {
     let on = parse(serde_json::json!({"live_resize": true})).unwrap();
     assert_eq!(

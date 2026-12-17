@@ -43,6 +43,8 @@ pub struct SglangSettings {
     /// The elastic shared-pool tier, under this policy, instead of the
     /// opaque tier.
     pub live_resize: Option<LiveResizePolicy>,
+    /// The package turns elastic KV off in the 0.3.2 spelling.
+    pub live_resize_off: bool,
 }
 
 impl Default for SglangSettings {
@@ -53,6 +55,7 @@ impl Default for SglangSettings {
             kv_pool_bytes: None,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             live_resize: None,
+            live_resize_off: false,
         }
     }
 }
@@ -85,6 +88,7 @@ impl SglangSettings {
                 }
                 "live_resize" => {
                     settings.live_resize = parse_live_resize(value, &path)?;
+                    settings.live_resize_off = settings.live_resize.is_none();
                 }
                 // A misspelled limit must not silently launch with a default.
                 _ => {
