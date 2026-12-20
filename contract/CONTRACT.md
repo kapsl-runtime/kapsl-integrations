@@ -83,12 +83,15 @@ engines refuse a manifest with `container`.
   It *must* run in the image's userland.
 - The installed pack and the model package are mounted read-only, and the
   replica's working directory read-write, at the same paths as on the host.
-  Every path the engine sends stays valid.
-- The container runs as the engine's user and group, without added
-  privileges, and has no network apart from loopback. Like every pack, it
-  *must* work offline.
+  Every path the engine sends stays valid. The working directory is the only
+  writable path, and `HOME` points at it.
+- The container runs as the engine's user and group, with every Linux
+  capability dropped and no new privileges, and has no network apart from
+  loopback. Like every pack, it *must* work offline.
+- A small init is the container's process 1 and starts the entrypoint. The
+  adapter *must not* rely on being process 1.
 - The adapter speaks `kapsl-managed-v1` on the container's stdin and stdout.
-  Its stderr is the adapter log.
+  Its stderr is the adapter log. Docker keeps no log of the container.
 - The container sees only the replica's GPUs, chosen by UUID. Inside, they are
   numbered from 0 in the order of `devices` in initialize, and each
   `device_id` the engine sends is that number.
