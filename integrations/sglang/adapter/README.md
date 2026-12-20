@@ -25,14 +25,28 @@ concurrency), so the pool is part of the memory the engine admits at load,
 sized from `config.json` or `kv_pool_bytes`. The plugin registers that pool
 with the engine's KV control socket as an opaque participant.
 
-With elastic KV (`metadata.serving.kv.live_resize`) the engine owns the pool
-and grows or shrinks it while SGLang serves. Before each start the adapter asks
+With elastic KV the engine owns the pool and grows or shrinks it while SGLang
+serves. Before each start the adapter asks
 for the memory of the smallest pool, one full context, over the KV control
 socket (KV ABI 1.7,
 [`grants.rs`](../../managed-adapter/src/grants.rs)). The pool may grow to
 `max_total_tokens`, or to 4096 tokens for each of `maximum_concurrency`
 requests. A start the engine has no memory for fails with
 `resource_exhausted`.
+
+| `metadata.serving.kv.live_resize` | Pool |
+|---|---|
+| not set | elastic where that saves memory, else SGLang's own |
+| `true` or an object | elastic |
+| `false` | SGLang's own |
+
+When the package does not set it, the pool is elastic if one full context
+(`context_length`, or the model's own) fits in half of the pool SGLang would
+allocate itself. The model also has to be of an architecture whose KV pool is
+known to work (`LlamaForCausalLM`, `MistralForCausalLM`, `Qwen2ForCausalLM`,
+`Qwen3ForCausalLM`), `kv_pool_bytes` must not be set, and the GPU must map memory
+in pieces. With the default pool of 16,384 tokens that mostly means a package
+that sets `context_length` to 8,192 or less.
 
 ## Package
 

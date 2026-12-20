@@ -205,7 +205,9 @@ replacements are listed in the design review.
    `hardware_requirements` become pack settings. Operators override any pack
    setting with one generic option, checked by the pack's settings schema.
 6. **Elastic KV switch.** `metadata.serving.kv.live_resize`. The 0.3.2 keys
-   under a backend's name are read for one release, with a warning.
+   under a backend's name are read for one release, with a warning. Where a
+   package does not set it, the backend chooses: vLLM is elastic on one GPU,
+   and SGLang is for a model whose longest request fits in half of its pool.
 7. **A safetensors model that names no backend** is served by `auto`, which
    gives vLLM on a CUDA host. 0.3.2 refused it.
 8. **`metadata.serving.backend_pack`** is folded into `backend`.

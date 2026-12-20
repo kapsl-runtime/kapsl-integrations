@@ -15,7 +15,6 @@ crate-type = ["cdylib", "rlib"]
 default = ["profile-cpu"]
 profile-cpu = ["dep:futures", "dep:kapsl-llm", "dep:tokio"]
 profile-cuda12 = [
-    "scoped-provider-runtime",
     "dep:futures",
     "dep:kapsl-llm",
     "dep:tokio",
@@ -23,7 +22,6 @@ profile-cuda12 = [
     "ort/cuda",
 ]
 profile-tensorrt10 = [
-    "scoped-provider-runtime",
     "dep:futures",
     "dep:kapsl-llm",
     "dep:tokio",
@@ -31,6 +29,9 @@ profile-tensorrt10 = [
     "ort/cuda",
     "ort/tensorrt",
 ]
+# Opt-in, together with an accelerator profile: load the source-built runtime of
+# runtime/README.md instead of linking the official ONNX Runtime GPU libraries.
+# No published pack uses it until that runtime is built, qualified and released.
 scoped-provider-runtime = ["ort/alternative-backend", "dep:libc", "dep:libloading"]
 
 [dependencies]
@@ -51,6 +52,7 @@ serde_yaml = "0.9"
 tokio = { version = "1.32", features = ["rt-multi-thread", "sync"], optional = true }
 
 [dev-dependencies]
+libloading = "=0.8.9"
 tempfile = "3"
 
 [lints.rust]

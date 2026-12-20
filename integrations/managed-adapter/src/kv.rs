@@ -6,9 +6,49 @@ use std::collections::BTreeMap;
 use kapsl_kv_abi::{KvMemoryDomain, KvParticipantConfig, KvParticipantMode};
 use serde::Deserialize;
 
-/// Elastic KV as the engine set it for one model, from the model package's
-/// `metadata.serving.kv.live_resize`. The backend registers a KV pool the
-/// engine can resize, or refuses initialize as unsupported.
+/// What the model package says about elastic KV, a pool the engine grows and
+/// shrinks while the model serves: its `metadata.serving.kv.live_resize`, as
+/// the engine passes it on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub enum LiveResize {
+    /// The package does not say. The backend chooses, and the engine resizes
+    /// a pool that can be resized.
+    #[default]
+    Unset,
+    /// The package turns it off: the pool keeps its size.
+    Off,
+    /// The package turns it on. The backend registers a KV pool the engine
+    /// can resize, or refuses initialize as unsupported.
+    On(KvLiveResize),
+}
+
+impl LiveResize {
+    /// How the package wants the pool resized, when it turns elastic KV on.
+    pub fn on(&self) -> Option<&KvLiveResize> {
+        match self {
+            Self::On(live_resize) => Some(live_resize),
+            Self::Unset | Self::Off => None,
+        }
+    }
+}
+
+impl TryFrom<serde_json::Value> for LiveResize {
+    type Error = String;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        match value {
+            serde_json::Value::Null => Ok(Self::Unset),
+            serde_json::Value::Bool(false) => Ok(Self::Off),
+            serde_json::Value::Object(_) => serde_json::from_value(value)
+                .map(Self::On)
+                .map_err(|error| format!("live_resize: {error}")),
+            _ => Err("live_resize must be an object or false".to_string()),
+        }
+    }
+}
+
+/// How a pool is resized, in a package that turns elastic KV on.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct KvLiveResize {
     /// The most requests at once the pool may grow to hold. Without it the
@@ -41,10 +81,9 @@ pub struct KvConnection {
     /// uses when the package sets none.
     #[serde(default)]
     pub target_concurrency: Option<usize>,
-    /// Elastic KV, when the model package turns it on. `None` for a pool
-    /// of a fixed size.
+    /// What the model package says about elastic KV.
     #[serde(default)]
-    pub live_resize: Option<KvLiveResize>,
+    pub live_resize: LiveResize,
 }
 
 impl KvConnection {
@@ -73,7 +112,7 @@ impl KvConnection {
         if connection.target_concurrency == Some(0) {
             return Err("kv_connection.target_concurrency must be positive".to_string());
         }
-        let live_resize = connection.live_resize.as_ref();
+        let live_resize = connection.live_resize.on();
         if live_resize.is_some_and(|resize| resize.maximum_concurrency == Some(0)) {
             return Err(
                 "kv_connection.live_resize.maximum_concurrency must be positive".to_string(),
@@ -137,7 +176,7 @@ mod tests {
                 participant_base: "kapsl-chat-7-0".to_string(),
                 lease_ttl_ms: 30_000,
                 target_concurrency: None,
-                live_resize: None,
+                live_resize: LiveResize::Unset,
             }
         );
         assert!(KvConnection::from_initialize(None, "SGLang")
@@ -155,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn elastic_kv_comes_with_the_connection_when_the_package_turns_it_on() {
+    fn what_the_package_says_about_elastic_kv_comes_with_the_connection() {
         let with = |live_resize: serde_json::Value| {
             let mut value = value();
             value["live_resize"] = live_resize;
@@ -171,7 +210,7 @@ mod tests {
             }))
             .unwrap()
             .live_resize,
-            Some(KvLiveResize {
+            LiveResize::On(KvLiveResize {
                 maximum_concurrency: Some(16),
                 grow_utilization_percent: Some(70),
                 shrink_utilization_percent: Some(10),
@@ -181,13 +220,26 @@ mod tests {
         // The switch alone: the backend chooses the size of the range.
         assert_eq!(
             with(serde_json::json!({})).unwrap().live_resize,
-            Some(KvLiveResize::default())
+            LiveResize::On(KvLiveResize::default())
         );
-        assert_eq!(with(serde_json::Value::Null).unwrap().live_resize, None);
+        // Off is not the same as not said.
+        assert_eq!(
+            with(serde_json::json!(false)).unwrap().live_resize,
+            LiveResize::Off
+        );
+        assert_eq!(
+            with(serde_json::Value::Null).unwrap().live_resize,
+            LiveResize::Unset
+        );
         assert!(with(serde_json::json!({"maximum_concurrency": 0}))
             .unwrap_err()
             .contains("live_resize.maximum_concurrency"));
-        assert!(with(serde_json::json!(true)).is_err());
+        assert!(with(serde_json::json!({"maximum_concurrency": "many"}))
+            .unwrap_err()
+            .contains("live_resize: "));
+        assert!(with(serde_json::json!(true))
+            .unwrap_err()
+            .contains("an object or false"));
     }
 
     #[test]

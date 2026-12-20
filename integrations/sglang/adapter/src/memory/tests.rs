@@ -47,8 +47,38 @@ fn the_geometry_comes_from_config_json() {
             row_bytes: 2 * 64 * 2,
             bytes_per_token: 24 * 2 * 256,
             max_position_embeddings: Some(32768),
+            plain_attention: false,
         }
     );
+}
+
+#[test]
+fn only_architectures_with_a_plain_attention_pool_are_known_to_suit_an_elastic_one() {
+    let plain = |architectures: serde_json::Value| {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = serde_json::json!({
+            "num_hidden_layers": 24,
+            "num_attention_heads": 14,
+            "num_key_value_heads": 2,
+            "hidden_size": 896,
+        });
+        if !architectures.is_null() {
+            config["architectures"] = architectures;
+        }
+        std::fs::write(directory.path().join("config.json"), config.to_string()).unwrap();
+        kv_geometry(directory.path()).unwrap().plain_attention
+    };
+    assert!(plain(serde_json::json!(["Qwen2ForCausalLM"])));
+    assert!(plain(serde_json::json!(["LlamaForCausalLM"])));
+    for other in [
+        serde_json::Value::Null,
+        serde_json::json!([]),
+        serde_json::json!(["DeepseekV3ForCausalLM"]),
+        serde_json::json!(["Gemma4ForCausalLM"]),
+        serde_json::json!(["LlamaForCausalLM", "SomethingElse"]),
+    ] {
+        assert!(!plain(other.clone()), "{other}");
+    }
 }
 
 #[test]

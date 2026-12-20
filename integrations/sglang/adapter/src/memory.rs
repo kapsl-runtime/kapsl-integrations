@@ -22,8 +22,21 @@ pub const KV_PADDING_TOKENS: u64 = 1;
 /// The smallest workspace charge.
 const WORKSPACE_MIN_BYTES: usize = 256 * 1024 * 1024;
 
+/// Architectures whose KV SGLang keeps in its plain multi-head-attention
+/// pool, the one pool the elastic tier takes. SGLang finds out only after it
+/// has loaded the weights, too late for the engine's admission, so a model
+/// of another architecture gets an elastic pool only if its package asks.
+const PLAIN_ATTENTION: &[&str] = &[
+    "LlamaForCausalLM",
+    "MistralForCausalLM",
+    "Qwen2ForCausalLM",
+    "Qwen3ForCausalLM",
+];
+
 #[derive(Debug, Deserialize)]
 struct ModelConfig {
+    #[serde(default)]
+    architectures: Vec<String>,
     num_hidden_layers: Option<u64>,
     num_attention_heads: Option<u64>,
     num_key_value_heads: Option<u64>,
@@ -44,6 +57,8 @@ pub struct KvGeometry {
     /// Bytes of one token over every buffer.
     pub bytes_per_token: u64,
     pub max_position_embeddings: Option<u64>,
+    /// Every architecture config.json names is one of [`PLAIN_ATTENTION`].
+    pub plain_attention: bool,
 }
 
 impl KvGeometry {
@@ -106,6 +121,11 @@ pub fn kv_geometry(model_root: &Path) -> Result<KvGeometry, String> {
         row_bytes,
         bytes_per_token,
         max_position_embeddings: config.max_position_embeddings.filter(|value| *value > 0),
+        plain_attention: !config.architectures.is_empty()
+            && config
+                .architectures
+                .iter()
+                .all(|architecture| PLAIN_ATTENTION.contains(&architecture.as_str())),
     })
 }
 
