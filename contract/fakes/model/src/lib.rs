@@ -57,16 +57,19 @@ pub enum Fault {
     LeakAfterUnload,
     /// Settings the pack does not know are ignored instead of rejected.
     AcceptUnknownSettings,
+    /// Native: a stream reports how it ended before its last chunk.
+    EarlyReport,
 }
 
 impl Fault {
-    pub const ALL: [(&'static str, Fault); 6] = [
+    pub const ALL: [(&'static str, Fault); 7] = [
         ("describe-mismatch", Fault::DescribeMismatch),
         ("infer-before-load", Fault::InferBeforeLoad),
         ("stream-order", Fault::StreamOrder),
         ("ignore-cancel", Fault::IgnoreCancel),
         ("leak-after-unload", Fault::LeakAfterUnload),
         ("accept-unknown-settings", Fault::AcceptUnknownSettings),
+        ("early-report", Fault::EarlyReport),
     ];
 
     /// The fault named by `KAPSL_FAKE_PACK_FAULT`, if any. An unknown name

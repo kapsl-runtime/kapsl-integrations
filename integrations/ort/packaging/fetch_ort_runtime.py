@@ -134,9 +134,8 @@ def atomic_write(path: Path, payload: bytes) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary_path = Path(temporary)
     try:
-        if os.name == "nt":
-            os.chmod(temporary_path, 0o700)
-        else:
+        # Windows has no POSIX modes; only POSIX hosts mark the library executable.
+        if os.name != "nt":
             os.fchmod(descriptor, 0o700)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)

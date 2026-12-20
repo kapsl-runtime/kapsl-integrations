@@ -16,14 +16,14 @@ use kapsl_managed_adapter::kv::KvConnection;
 /// will govern it, then hands over to `sglang.launch_server`.
 pub const LAUNCH_MODULE: &str = "kapsl_sglang_adapter.launch";
 
-/// Everything one opaque-tier SGLang launch needs.
+/// Everything one SGLang launch needs.
 #[derive(Clone, Debug)]
 pub struct Launch<'a> {
     pub python: &'a Path,
     pub model_root: &'a Path,
     pub served_model_name: &'a str,
     pub port: u16,
-    /// The KV pool in tokens.
+    /// The KV pool in tokens; the most an elastic pool may grow to.
     pub max_total_tokens: u64,
     pub context_length: Option<u64>,
     pub cuda_visible_devices: &'a str,

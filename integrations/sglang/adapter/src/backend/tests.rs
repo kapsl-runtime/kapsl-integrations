@@ -1,5 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kapsl_kv_abi::{
+    KvMemoryDomain, KvProvisionalGrant, KvProvisionalGrantRequest, KvProvisioningGrant,
+};
 use kapsl_managed_adapter::kapsl_engine_api::{
     MemoryAllocation, MemoryAllocationClass, MemoryAllocationSource, MemoryDomain,
 };
@@ -8,6 +11,55 @@ use kapsl_managed_adapter::kapsl_managed_abi::DeviceAssignment;
 use super::*;
 
 const GIB: usize = 1024 * 1024 * 1024;
+
+/// Records what the backend asked of the engine's KV reservation. Blocks are
+/// aligned as on CUDA: 2 MiB of 256-byte rows.
+#[derive(Default)]
+struct FakeGrants {
+    events: Mutex<Vec<String>>,
+    refuse: bool,
+}
+
+impl KvGrants for FakeGrants {
+    fn alignment_blocks(
+        &self,
+        _: &KvConnection,
+        _: &BTreeSet<KvMemoryDomain>,
+        bytes_per_block: u64,
+    ) -> Result<u64, Failure> {
+        Ok((2 * 1024 * 1024) / bytes_per_block)
+    }
+
+    fn reserve(
+        &self,
+        connection: &KvConnection,
+        request: &KvProvisionalGrantRequest,
+    ) -> Result<KvProvisionalGrant, Failure> {
+        request.validate().unwrap();
+        lock(&self.events).push(format!(
+            "reserve {} of {:?} for {}",
+            request.candidates[0].block_count,
+            request.maximum_block_count,
+            connection.participant_base
+        ));
+        if self.refuse {
+            return Err(failure(ErrorCode::ResourceExhausted, "no room"));
+        }
+        Ok(KvProvisionalGrant {
+            proof: KvProvisioningGrant {
+                token: "opaque-token".to_string(),
+                geometry_digest: request.geometry_digest.clone(),
+                authority_generation: 3,
+                expires_at_unix_ms: 42,
+            },
+            selected_candidate_index: 0,
+        })
+    }
+
+    fn cancel(&self, connection: &KvConnection) {
+        lock(&self.events).push(format!("cancel {}", connection.participant_base));
+    }
+}
 
 fn owner() -> InstanceIdentity {
     InstanceIdentity {
@@ -46,9 +98,24 @@ fn initialize(options: serde_json::Value) -> Initialize {
     }
 }
 
-fn new_backend(python: PathBuf, runtime_dir: &Path) -> SglangBackend {
+fn new_backend(python: PathBuf, runtime_dir: &Path) -> SglangBackend<EngineKvGrants> {
+    with_grants(Arc::new(EngineKvGrants), python, runtime_dir)
+}
+
+fn with_grants<G: KvGrants>(
+    grants: Arc<G>,
+    python: PathBuf,
+    runtime_dir: &Path,
+) -> SglangBackend<G> {
     let find: Arc<FindPython> = Arc::new(move || Ok(python.clone()));
-    SglangBackend::new(find, runtime_dir.to_path_buf())
+    SglangBackend::new(grants, find, runtime_dir.to_path_buf())
+}
+
+/// An initialize with elastic KV turned on by the engine.
+fn elastic(options: serde_json::Value, live_resize: serde_json::Value) -> Initialize {
+    let mut config = initialize(options);
+    config.kv_connection.as_mut().unwrap()["live_resize"] = live_resize;
+    config
 }
 
 /// A model directory with Qwen2.5-0.5B's attention shape.
@@ -130,18 +197,14 @@ async fn initialize_refuses_what_sglang_cannot_serve() {
     .contains("not an SGLang setting"));
 
     assert!(refused(
-        initialize(serde_json::json!({"live_resize": true})),
-        ErrorCode::Unsupported
+        elastic(
+            serde_json::json!({"kv_pool_bytes": 1024}),
+            serde_json::json!({})
+        ),
+        ErrorCode::InvalidArgument
     )
     .await
-    .contains("KV provisioning grant"));
-
-    let mut elastic = initialize(serde_json::json!({}));
-    elastic.kv_connection.as_mut().unwrap()["live_resize"] =
-        serde_json::json!({"maximum_concurrency": 8});
-    assert!(refused(elastic, ErrorCode::Unsupported)
-        .await
-        .contains("metadata.serving.kv.live_resize"));
+    .contains("kv_pool_bytes"));
 
     let mut no_kv = initialize(serde_json::json!({}));
     no_kv.kv_connection = None;
@@ -311,4 +374,116 @@ async fn a_load_starts_the_launcher_with_the_pool_and_an_opaque_participant() {
         backend.actual_memory().await.unwrap(),
         MemoryReport::default()
     );
+}
+
+#[tokio::test]
+async fn an_elastic_backend_leaves_its_pool_to_the_engine() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    // The engine's switch, and the 0.3.2 spelling in the package.
+    for (config, most) in [
+        (
+            elastic(
+                serde_json::json!({}),
+                serde_json::json!({"maximum_concurrency": 8}),
+            ),
+            8,
+        ),
+        (initialize(serde_json::json!({"live_resize": true})), 2),
+    ] {
+        let backend = new_backend(PathBuf::from("python"), runtime.path());
+        backend.initialize(owner(), config).await.unwrap();
+        let report = backend
+            .planned_memory(model.path().display().to_string())
+            .await
+            .unwrap();
+        assert!(report
+            .allocations
+            .iter()
+            .all(|allocation| allocation.class != MemoryAllocationClass::KvCache));
+        assert_eq!(report.allocations.len(), 2);
+        assert_eq!(backend.batching_policy().max_requests, most);
+        assert_eq!(
+            backend.kv_capabilities().await.unwrap(),
+            KvBackendCapabilities::cuda_vmm_shared_pool()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_elastic_load_starts_sglang_with_its_grant_and_gives_an_unused_one_back() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let grants = Arc::new(FakeGrants::default());
+    let backend = with_grants(grants.clone(), stub_python(runtime.path()), runtime.path());
+    backend
+        .initialize(
+            owner(),
+            elastic(
+                serde_json::json!({"max_total_tokens": 65536, "context_length": 4096}),
+                serde_json::json!({}),
+            ),
+        )
+        .await
+        .unwrap();
+    let failed = backend
+        .load(model.path().display().to_string(), admission(64 * GIB))
+        .await
+        .unwrap_err();
+    assert!(failed.message.contains("SGLang"), "{failed:?}");
+
+    let events = lock(&grants.events).clone();
+    assert_eq!(events[0], "reserve 8192 of Some(73728) for kapsl-chat-7-0");
+    assert!(events.len() > 1, "the unclaimed grant was given back");
+    assert!(events[1..]
+        .iter()
+        .all(|event| event == "cancel kapsl-chat-7-0"));
+    let arguments = std::fs::read_to_string(runtime.path().join("sglang-args")).unwrap();
+    let arguments: Vec<&str> = arguments.lines().collect();
+    // One less than the pool: SGLang adds its padding page itself.
+    assert!(arguments
+        .windows(2)
+        .any(|pair| pair == ["--max-total-tokens", "73727"]));
+    let participant: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(runtime.path().join("participant.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(participant["kapsl_kv_mode"], "shared_pool");
+    assert_eq!(participant["kapsl_live_resize"], true);
+    assert_eq!(
+        participant["kapsl_provisioning_grant"]["token"],
+        "opaque-token"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_elastic_load_without_room_or_a_context_length_starts_nothing() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    for (options, refuse, code) in [
+        (
+            serde_json::json!({"context_length": 4096}),
+            true,
+            ErrorCode::ResourceExhausted,
+        ),
+        (serde_json::json!({}), false, ErrorCode::InvalidArgument),
+    ] {
+        let grants = Arc::new(FakeGrants {
+            refuse,
+            ..FakeGrants::default()
+        });
+        let backend = with_grants(grants, stub_python(runtime.path()), runtime.path());
+        backend
+            .initialize(owner(), elastic(options, serde_json::json!({})))
+            .await
+            .unwrap();
+        let failed = backend
+            .load(model.path().display().to_string(), admission(64 * GIB))
+            .await
+            .unwrap_err();
+        assert_eq!(failed.code, code, "{failed:?}");
+        assert!(!runtime.path().join("sglang-args").exists());
+    }
 }

@@ -2,7 +2,8 @@
 //!
 //! The generic engine host deliberately does not know ORT task semantics. This
 //! module keeps embedding pooling, classification softmax, YOLO decoding/NMS,
-//! and greedy CTC decoding on the integration side of the ABI.
+//! and greedy CTC decoding (with the package's vocabulary, when it has one) on
+//! the integration side of the ABI.
 
 use crate::preprocess::ImagePlacement;
 use crate::tensor::{BorrowedTensor, OwnedTensor};
@@ -12,6 +13,11 @@ use kapsl_core::loader::Manifest;
 use kapsl_core::EngineKind;
 use kapsl_engine_api::EngineModelInfo;
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+/// Largest vocabulary file a transcription package may ship.
+const MAX_VOCABULARY_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum TaskProcessor {
@@ -20,7 +26,7 @@ pub(crate) enum TaskProcessor {
     Embed { normalize: bool },
     Classify { apply_softmax: bool },
     Detect(DetectConfig),
-    Transcribe(TranscribeConfig),
+    Transcribe(Transcriber),
 }
 
 impl TaskProcessor {
@@ -58,7 +64,10 @@ impl TaskProcessor {
                         ))
                     })?
                     .unwrap_or_default();
-                Ok(Self::Transcribe(config))
+                Ok(Self::Transcribe(Transcriber::new(
+                    config,
+                    &manifest.model_file,
+                )?))
             }
             EngineKind::OnnxGenerate => Ok(Self::Generate),
             other => Err(invalid_argument(format!(
@@ -98,7 +107,7 @@ impl TaskProcessor {
             Self::Embed { normalize } => embed(output, inputs, *normalize),
             Self::Classify { apply_softmax } => classify(output, *apply_softmax),
             Self::Detect(config) => detect(output, config, image),
-            Self::Transcribe(config) => transcribe(output, config),
+            Self::Transcribe(transcriber) => transcriber.transcribe(output),
         }
     }
 
@@ -168,6 +177,11 @@ impl TaskProcessor {
                     info.output_dtypes = vec!["float32".to_string()];
                 }
             }
+            Self::Transcribe(transcriber) if transcriber.returns_text() => {
+                info.output_names = vec!["text".to_string()];
+                info.output_shapes = vec![vec![-1]];
+                info.output_dtypes = vec!["string".to_string()];
+            }
             Self::Transcribe(_) => {
                 info.output_names = vec!["tokens".to_string()];
                 info.output_shapes = vec![vec![-1]];
@@ -178,6 +192,15 @@ impl TaskProcessor {
 
     pub(crate) const fn is_generation(&self) -> bool {
         matches!(self, Self::Generate)
+    }
+
+    /// Read the package files the task needs, once the model at `model_path`
+    /// is loaded.
+    pub(crate) fn load_assets(&self, model_path: &Path) -> FfiResult<()> {
+        match self {
+            Self::Transcribe(transcriber) => transcriber.load(model_path),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -716,12 +739,22 @@ fn default_collapse_repeats() -> bool {
     true
 }
 
+fn default_word_delimiter() -> String {
+    "|".to_string()
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct TranscribeConfig {
     #[serde(default)]
     blank_id: usize,
     #[serde(default = "default_collapse_repeats")]
     collapse_repeats: bool,
+    /// Token strings by id. With it the result is text instead of token ids.
+    #[serde(default)]
+    vocabulary: Option<VocabularySource>,
+    /// The token that separates words; it is written as a space.
+    #[serde(default = "default_word_delimiter")]
+    word_delimiter: String,
 }
 
 impl Default for TranscribeConfig {
@@ -729,11 +762,98 @@ impl Default for TranscribeConfig {
         Self {
             blank_id: 0,
             collapse_repeats: true,
+            vocabulary: None,
+            word_delimiter: default_word_delimiter(),
         }
     }
 }
 
-fn transcribe(output: OwnedTensor, config: &TranscribeConfig) -> FfiResult<OwnedTensor> {
+/// Where a transcription vocabulary comes from.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum VocabularySource {
+    /// The tokens in id order, in the manifest itself.
+    Inline(Vec<String>),
+    /// A file in the package, relative to its root: a JSON object of token to
+    /// id (Hugging Face's `vocab.json`), a JSON array of tokens in id order,
+    /// or plain text with one token per line in id order.
+    File(String),
+}
+
+/// Greedy CTC decoding, and the vocabulary that turns its token ids into text.
+#[derive(Debug)]
+pub(crate) struct Transcriber {
+    config: TranscribeConfig,
+    /// The manifest's `model_file`: the package root is the loaded model's
+    /// path without it.
+    model_file: String,
+    vocabulary: RwLock<Option<Arc<Vec<String>>>>,
+}
+
+impl Transcriber {
+    fn new(config: TranscribeConfig, model_file: &str) -> FfiResult<Self> {
+        let vocabulary = match &config.vocabulary {
+            Some(VocabularySource::Inline(tokens)) => {
+                if tokens.is_empty() {
+                    return Err(invalid_argument(
+                        "metadata.transcribe.vocabulary must not be empty",
+                    ));
+                }
+                Some(Arc::new(tokens.clone()))
+            }
+            Some(VocabularySource::File(relative)) => {
+                package_relative(relative)?;
+                None
+            }
+            None => None,
+        };
+        Ok(Self {
+            config,
+            model_file: model_file.to_string(),
+            vocabulary: RwLock::new(vocabulary),
+        })
+    }
+
+    fn returns_text(&self) -> bool {
+        self.config.vocabulary.is_some()
+    }
+
+    fn load(&self, model_path: &Path) -> FfiResult<()> {
+        let Some(VocabularySource::File(relative)) = &self.config.vocabulary else {
+            return Ok(());
+        };
+        let path = package_root(model_path, &self.model_file).join(package_relative(relative)?);
+        let tokens = read_vocabulary(&path)?;
+        *self
+            .vocabulary
+            .write()
+            .map_err(|_| backend_error("transcription vocabulary lock is poisoned"))? =
+            Some(Arc::new(tokens));
+        Ok(())
+    }
+
+    fn transcribe(&self, output: OwnedTensor) -> FfiResult<OwnedTensor> {
+        let tokens = greedy_ctc(output, &self.config)?;
+        if !self.returns_text() {
+            return Ok(i32_tensor("tokens", vec![tokens.len() as i64], tokens));
+        }
+        let vocabulary = self
+            .vocabulary
+            .read()
+            .map_err(|_| backend_error("transcription vocabulary lock is poisoned"))?
+            .clone()
+            .ok_or_else(|| backend_error("transcription vocabulary is not loaded"))?;
+        let text = detokenize(&tokens, &vocabulary, &self.config.word_delimiter)?;
+        Ok(OwnedTensor {
+            name: "text".to_string(),
+            dtype: KAPSL_DTYPE_UTF8,
+            shape: vec![text.len() as i64],
+            data: text.into_bytes(),
+        })
+    }
+}
+
+fn greedy_ctc(output: OwnedTensor, config: &TranscribeConfig) -> FfiResult<Vec<i32>> {
     let values = f32_values(&output, "transcription")?;
     let (time, vocabulary) = match output.shape.as_slice() {
         [time, vocabulary] => (
@@ -774,7 +894,137 @@ fn transcribe(output: OwnedTensor, config: &TranscribeConfig) -> FfiResult<Owned
             tokens.push(best as i32);
         }
     }
-    Ok(i32_tensor("tokens", vec![tokens.len() as i64], tokens))
+    Ok(tokens)
+}
+
+/// Token strings joined into text. Special tokens (`<pad>`, `<unk>`,
+/// `[PAD]` …) are dropped, the word delimiter and SentencePiece's `▁` become
+/// spaces, and runs of whitespace collapse to one space.
+fn detokenize(tokens: &[i32], vocabulary: &[String], delimiter: &str) -> FfiResult<String> {
+    let mut text = String::new();
+    for token in tokens {
+        let piece = usize::try_from(*token)
+            .ok()
+            .and_then(|index| vocabulary.get(index))
+            .ok_or_else(|| {
+                backend_error(format!(
+                    "transcription token {token} is outside the vocabulary of {} entries",
+                    vocabulary.len()
+                ))
+            })?;
+        if is_special_token(piece) {
+            continue;
+        }
+        if piece == delimiter {
+            text.push(' ');
+        } else {
+            text.push_str(&piece.replace('\u{2581}', " "));
+        }
+    }
+    Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn is_special_token(piece: &str) -> bool {
+    piece.len() > 2
+        && ((piece.starts_with('<') && piece.ends_with('>'))
+            || (piece.starts_with('[') && piece.ends_with(']')))
+}
+
+/// A path inside the package: relative, without `..` or a root.
+fn package_relative(relative: &str) -> FfiResult<PathBuf> {
+    let path = Path::new(relative);
+    let inside = !relative.trim().is_empty()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    if !inside {
+        return Err(invalid_argument(format!(
+            "metadata.transcribe.vocabulary `{relative}` must be a relative path inside the package"
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// The package root: the model's path without the manifest's `model_file`,
+/// or the model's directory when the path does not end with it.
+fn package_root(model_path: &Path, model_file: &str) -> PathBuf {
+    let model_file = Path::new(model_file);
+    if model_path.ends_with(model_file) {
+        let mut root = model_path;
+        for _ in model_file.components() {
+            root = root.parent().unwrap_or(root);
+        }
+        root.to_path_buf()
+    } else {
+        model_path.parent().unwrap_or(model_path).to_path_buf()
+    }
+}
+
+fn read_vocabulary(path: &Path) -> FfiResult<Vec<String>> {
+    let size = std::fs::metadata(path)
+        .map_err(|error| {
+            invalid_argument(format!(
+                "read transcription vocabulary {}: {error}",
+                path.display()
+            ))
+        })?
+        .len();
+    if size > MAX_VOCABULARY_BYTES {
+        return Err(invalid_argument(format!(
+            "transcription vocabulary {} is {size} bytes; at most {MAX_VOCABULARY_BYTES} are supported",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        invalid_argument(format!(
+            "read transcription vocabulary {}: {error}",
+            path.display()
+        ))
+    })?;
+    let tokens = parse_vocabulary(&text).map_err(|error| {
+        invalid_argument(format!(
+            "transcription vocabulary {}: {error}",
+            path.display()
+        ))
+    })?;
+    if tokens.is_empty() {
+        return Err(invalid_argument(format!(
+            "transcription vocabulary {} has no tokens",
+            path.display()
+        )));
+    }
+    Ok(tokens)
+}
+
+fn parse_vocabulary(text: &str) -> Result<Vec<String>, String> {
+    let trimmed = text.trim_start_matches('\u{feff}');
+    match trimmed.trim_start().chars().next() {
+        Some('{') => {
+            let map: std::collections::BTreeMap<String, u64> =
+                serde_json::from_str(trimmed).map_err(|error| error.to_string())?;
+            let size = map.values().max().map_or(0, |largest| largest + 1);
+            if size > map.len() as u64 * 4 + 1024 {
+                return Err(format!(
+                    "token ids run up to {size} for {} tokens",
+                    map.len()
+                ));
+            }
+            let mut tokens = vec![String::new(); size as usize];
+            for (token, id) in map {
+                let slot = &mut tokens[id as usize];
+                if !slot.is_empty() {
+                    return Err(format!("token id {id} appears twice"));
+                }
+                *slot = token;
+            }
+            Ok(tokens)
+        }
+        Some('[') => serde_json::from_str(trimmed).map_err(|error| error.to_string()),
+        _ => Ok(trimmed
+            .lines()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+            .collect()),
+    }
 }
 
 fn f32_values(output: &OwnedTensor, task: &str) -> FfiResult<Vec<f32>> {
@@ -977,23 +1227,149 @@ mod tests {
 
     #[test]
     fn transcription_collapses_repeats_and_blanks() {
-        let config = TranscribeConfig::default();
-        let output = transcribe(
-            f32_output(
+        let transcriber = Transcriber::new(TranscribeConfig::default(), "model.onnx").unwrap();
+        let output = transcriber
+            .transcribe(f32_output(
                 vec![5, 3],
                 &[
                     0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
                 ],
-            ),
-            &config,
-        )
-        .unwrap();
+            ))
+            .unwrap();
         let tokens = output
             .data
             .chunks_exact(4)
             .map(|bytes| i32::from_ne_bytes(bytes.try_into().unwrap()))
             .collect::<Vec<_>>();
         assert_eq!(tokens, vec![1, 2]);
+    }
+
+    fn ctc_output(best: &[usize], vocabulary: usize) -> OwnedTensor {
+        let mut values = vec![0.0_f32; best.len() * vocabulary];
+        for (step, token) in best.iter().enumerate() {
+            values[step * vocabulary + token] = 1.0;
+        }
+        f32_output(vec![best.len() as i64, vocabulary as i64], &values)
+    }
+
+    fn text(output: &OwnedTensor) -> &str {
+        assert_eq!(output.dtype, KAPSL_DTYPE_UTF8);
+        assert_eq!(output.shape, vec![output.data.len() as i64]);
+        std::str::from_utf8(&output.data).unwrap()
+    }
+
+    fn transcriber(yaml: &str) -> FfiResult<Transcriber> {
+        let config: TranscribeConfig = serde_yaml::from_str(yaml).unwrap();
+        Transcriber::new(config, "graphs/model.onnx")
+    }
+
+    #[test]
+    fn an_inline_vocabulary_turns_tokens_into_text() {
+        // wav2vec2's layout: <pad> is the blank, | separates words.
+        let transcriber =
+            transcriber("vocabulary: [\"<pad>\", \"<unk>\", \"|\", \"H\", \"I\", \"T\", \"E\"]")
+                .unwrap();
+        assert!(transcriber.returns_text());
+        // H H <pad> I | <unk> T H E E |
+        let output = transcriber
+            .transcribe(ctc_output(&[3, 3, 0, 4, 2, 1, 5, 3, 6, 6, 2], 7))
+            .unwrap();
+        assert_eq!(text(&output), "HI THE");
+    }
+
+    #[test]
+    fn sentencepiece_pieces_and_special_tokens_are_spelled_out() {
+        let vocabulary = ["<blk>", "▁he", "llo", "▁wor", "ld", "[UNK]"].map(String::from);
+        assert_eq!(
+            detokenize(&[1, 2, 5, 3, 4], &vocabulary, "|").unwrap(),
+            "hello world"
+        );
+        let (_, error) = detokenize(&[9], &vocabulary, "|").unwrap_err();
+        assert!(error.contains("outside the vocabulary of 6"), "{error}");
+    }
+
+    #[test]
+    fn a_vocabulary_file_is_read_from_the_package_root_once_loaded() {
+        let root = std::env::temp_dir().join(format!(
+            "kapsl-ort-vocab-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(root.join("graphs")).unwrap();
+        std::fs::write(
+            root.join("vocab.json"),
+            r#"{"<pad>": 0, "|": 1, "O": 2, "K": 3}"#,
+        )
+        .unwrap();
+        let transcriber = transcriber("vocabulary: vocab.json").unwrap();
+        let (_, error) = transcriber
+            .transcribe(ctc_output(&[2, 3], 4))
+            .err()
+            .unwrap();
+        assert!(error.contains("not loaded"), "{error}");
+        transcriber
+            .load(&root.join("graphs").join("model.onnx"))
+            .unwrap();
+        let output = transcriber
+            .transcribe(ctc_output(&[2, 3, 1, 2], 4))
+            .unwrap();
+        assert_eq!(text(&output), "OK O");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vocabulary_formats_and_refusals() {
+        assert_eq!(
+            parse_vocabulary("[\"<pad>\", \"a\"]").unwrap(),
+            vec!["<pad>", "a"]
+        );
+        assert_eq!(
+            parse_vocabulary("<blank>\r\na\r\n \r\n").unwrap(),
+            vec!["<blank>", "a", " "]
+        );
+        assert_eq!(
+            parse_vocabulary("{\"b\": 2, \"a\": 0}").unwrap(),
+            vec!["a", "", "b"]
+        );
+        assert!(parse_vocabulary("{\"a\": 0, \"b\": 0}")
+            .unwrap_err()
+            .contains("twice"));
+        assert!(parse_vocabulary("{\"a\": 99999999}").is_err());
+        for outside in ["../vocab.json", "/etc/vocab.json", ""] {
+            assert!(
+                transcriber(&format!("vocabulary: \"{outside}\"")).is_err(),
+                "{outside}"
+            );
+        }
+        assert!(transcriber("vocabulary: []").is_err());
+        assert_eq!(
+            package_root(Path::new("/pkg/graphs/model.onnx"), "graphs/model.onnx"),
+            Path::new("/pkg")
+        );
+        assert_eq!(
+            package_root(Path::new("/cache/abc.onnx"), "graphs/model.onnx"),
+            Path::new("/cache")
+        );
+    }
+
+    fn empty_model_info() -> EngineModelInfo {
+        serde_json::from_value(serde_json::json!({
+            "input_names": [], "output_names": [], "input_shapes": [], "output_shapes": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn without_a_vocabulary_the_model_info_still_promises_token_ids() {
+        let mut info = empty_model_info();
+        TaskProcessor::Transcribe(transcriber("blank_id: 0").unwrap()).adjust_model_info(&mut info);
+        assert_eq!(info.output_names, ["tokens"]);
+        assert_eq!(info.output_dtypes, ["int32"]);
+        let mut info = empty_model_info();
+        TaskProcessor::Transcribe(transcriber("vocabulary: [\"<pad>\", \"a\"]").unwrap())
+            .adjust_model_info(&mut info);
+        assert_eq!(info.output_names, ["text"]);
+        assert_eq!(info.output_dtypes, ["string"]);
     }
 }
 

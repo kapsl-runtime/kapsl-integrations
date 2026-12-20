@@ -24,6 +24,7 @@
 pub mod bridge;
 mod cancel;
 pub mod child;
+pub mod grants;
 pub mod kv;
 pub mod model;
 pub mod openai;

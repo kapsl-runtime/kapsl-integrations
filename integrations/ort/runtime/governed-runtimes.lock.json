@@ -24,6 +24,11 @@
       "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
       "packaging_sha256": "86f4b8b539c502773a072ea777fabe4e83e380a0d508a11db445835161a00481",
       "reason": "Only the kapsl-backend-abi pin changes from 0.2.0 to 0.2.1, so the workspace keeps one kapsl-backend-abi with the llama.cpp pack, which needs 0.2.1 for the host extensions of the native backend contract (kapsl-kv-native). 0.2.1 only adds those extension types; the ORT adapter uses none of them and its C ABI is unchanged. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
+    },
+    {
+      "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
+      "packaging_sha256": "4d60680a8e1d1fa0c9a40a47c71cc2d3acfce03b91a52f391f4685d637396e45",
+      "reason": "The kapsl-engine-api pin changes from 0.3.0 to 0.3.3 and the kapsl-llm pin from 0.4.1 to 0.6.1, which brings kapsl-hal 0.4.0. 0.6.1 reports why a generation stopped (kapsl-engine #434), and the workspace keeps one kapsl-llm with the llama.cpp pack. Between the two kapsl-llm releases the ONNX engine was split into modules, its KV pool owner label changed type, and the stop report was added. The adapter's accelerator builds link no cudarc before or after. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
     }
   ],
   "profiles": {

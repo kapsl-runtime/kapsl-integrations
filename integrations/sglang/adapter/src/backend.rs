@@ -1,17 +1,18 @@
 //! The SGLang backend: one SGLang server per instance, started at `load`
 //! and reached over loopback HTTP.
 //!
-//! Only the opaque tier runs here: SGLang allocates its own KV pool,
-//! bounded by `--max-total-tokens`, and the engine admits it with the
-//! weights at load. The elastic shared-pool tier (`live_resize`) needs a KV
-//! provisioning grant that `kapsl-managed-v1` cannot carry yet, so
-//! initialize refuses it as unsupported.
+//! In the opaque tier SGLang allocates its own KV pool, bounded by
+//! `--max-total-tokens`, and the engine admits it with the weights at load.
+//! In the elastic tier (`live_resize`) the engine owns the pool: the adapter
+//! gets the memory it starts with granted before each launch, and the engine
+//! grows and shrinks it while SGLang serves.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kapsl_managed_adapter::child::{reserve_loopback_port, ServerProcess};
+use kapsl_managed_adapter::grants::{selected_candidate, EngineKvGrants, KvGrants};
 use kapsl_managed_adapter::kapsl_engine_api::{
     EngineMetrics, EngineModelInfo, KvBackendCapabilities, MemoryReport,
 };
@@ -20,7 +21,7 @@ use kapsl_managed_adapter::kapsl_managed_abi::{
     Initialize, InstanceIdentity, Method, Output, Request, MANAGED_BACKEND_PROTOCOL_VERSION,
 };
 use kapsl_managed_adapter::kv::KvConnection;
-use kapsl_managed_adapter::model::{model_fingerprint, model_root};
+use kapsl_managed_adapter::model::{model_fingerprint, model_root, safetensors_bytes};
 use kapsl_managed_adapter::openai::OpenAiServer;
 use kapsl_managed_adapter::placement::{check_admission, cuda_devices, cuda_visibility};
 use kapsl_managed_adapter::{failure, Backend, Cancellation, StreamSink};
@@ -29,6 +30,7 @@ use crate::environment::find_certified_python;
 use crate::launch::{opaque_participant_config, Launch};
 use crate::memory;
 use crate::settings::SglangSettings;
+use crate::shared_pool::PoolPlan;
 
 /// The pack id.
 pub const BACKEND: &str = "sglang";
@@ -41,12 +43,12 @@ const HEALTH_PATH: &str = "/health";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long SGLang gets to exit after SIGTERM before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(10);
-const NO_SHARED_POOL: &str = "elastic KV (metadata.serving.kv.live_resize, or live_resize in the SGLang settings) needs a KV provisioning grant from the engine, which a managed SGLang adapter cannot receive yet; turn it off to run SGLang with its own KV pool";
 
 /// Finds the certified Python at initialize; replaced in tests.
 pub type FindPython = dyn Fn() -> Result<PathBuf, String> + Send + Sync;
 
-pub struct SglangBackend {
+pub struct SglangBackend<G> {
+    grants: Arc<G>,
     find_python: Arc<FindPython>,
     runtime_dir: PathBuf,
     configured: Mutex<Option<Arc<Configured>>>,
@@ -60,7 +62,9 @@ struct Configured {
     manifest: serde_json::Value,
     served_model_name: String,
     kv: KvConnection,
-    /// The KV pool in tokens (`--max-total-tokens`).
+    /// The engine owns the KV pool and resizes it.
+    elastic: bool,
+    /// The KV pool in tokens; the most an elastic pool may grow to.
     pool_tokens: u64,
     python: PathBuf,
     cuda_visible_devices: String,
@@ -72,17 +76,31 @@ struct Loaded {
     report: MemoryReport,
 }
 
-impl SglangBackend {
+/// What one launch is sized and registered with.
+struct KvLaunch {
+    /// The KV participant configuration, as JSON.
+    participant_config: String,
+    max_total_tokens: u64,
+}
+
+impl SglangBackend<EngineKvGrants> {
     /// The backend as the pack runs it, with its files in the working
     /// directory.
     pub fn from_environment() -> Result<Self, String> {
         let runtime_dir = std::env::current_dir()
             .map_err(|error| format!("read the adapter's working directory: {error}"))?;
-        Ok(Self::new(Arc::new(find_certified_python), runtime_dir))
+        Ok(Self::new(
+            Arc::new(EngineKvGrants),
+            Arc::new(find_certified_python),
+            runtime_dir,
+        ))
     }
+}
 
-    pub fn new(find_python: Arc<FindPython>, runtime_dir: PathBuf) -> Self {
+impl<G: KvGrants> SglangBackend<G> {
+    pub fn new(grants: Arc<G>, find_python: Arc<FindPython>, runtime_dir: PathBuf) -> Self {
         Self {
+            grants,
             find_python,
             runtime_dir,
             configured: Mutex::new(None),
@@ -109,6 +127,14 @@ impl SglangBackend {
                 model_path.display()
             )));
         }
+        if config.elastic {
+            // The engine charges the pool to the KV grant of each launch.
+            return safetensors_bytes(model_root(model_path))
+                .and_then(|weights| {
+                    memory::memory_report(weights, None, config.device_id, &config.owner)
+                })
+                .map_err(invalid);
+        }
         memory::planned_memory(
             model_root(model_path),
             config.pool_tokens,
@@ -121,17 +147,98 @@ impl SglangBackend {
 
     async fn stop(&self) {
         let loaded = lock(&self.loaded).take();
+        let configured = lock(&self.configured).clone();
         if let Some(loaded) = loaded {
             let server = loaded.server.clone();
             let _ = tokio::task::spawn_blocking(move || server.stop(STOP_GRACE)).await;
         }
+        if let Some(config) = configured {
+            self.cancel_grant(&config).await;
+        }
+    }
+
+    /// Gives back a grant no SGLang claimed.
+    async fn cancel_grant(&self, config: &Configured) {
+        if config.elastic {
+            let (grants, kv) = (self.grants.clone(), config.kv.clone());
+            let _ = blocking(move || grants.cancel(&kv)).await;
+        }
+    }
+
+    /// Gets the memory an elastic pool starts with granted. Every launch
+    /// needs a grant of its own: SGLang's registration uses it up.
+    async fn elastic_launch(
+        &self,
+        config: &Configured,
+        model_root: &Path,
+        fingerprint: &str,
+    ) -> Result<KvLaunch, Failure> {
+        let geometry = memory::kv_geometry(model_root).map_err(invalid)?;
+        let context_length = config
+            .settings
+            .context_length
+            .or(geometry.max_position_embeddings)
+            .ok_or_else(|| {
+                invalid("elastic KV for SGLang needs a context length, and config.json has no max_position_embeddings; set metadata.serving.sglang.context_length")
+            })?;
+        let plan = PoolPlan {
+            connection: &config.kv,
+            model_fingerprint: fingerprint,
+            device_id: u32::try_from(config.device_id).map_err(|_| {
+                invalid(format!(
+                    "CUDA device {} does not fit the KV contract",
+                    config.device_id
+                ))
+            })?,
+            geometry: &geometry,
+            context_length,
+            pool_tokens: config.pool_tokens,
+            target_concurrency: config
+                .kv
+                .target_concurrency
+                .and_then(|target| u64::try_from(target).ok())
+                .unwrap_or(1),
+            startup_timeout: config.settings.startup_timeout,
+        };
+        let (grants, kv) = (self.grants.clone(), config.kv.clone());
+        let domains = plan.memory_domains();
+        let alignment =
+            blocking(move || grants.alignment_blocks(&kv, &domains, geometry.row_bytes)).await??;
+        let request = plan.grant_request(alignment).map_err(invalid)?;
+        let maximum = request
+            .maximum_block_count
+            .ok_or_else(|| backend_error("the elastic KV plan has no maximum"))?;
+        let (grants, kv, asked) = (self.grants.clone(), config.kv.clone(), request.clone());
+        let grant = blocking(move || grants.reserve(&kv, &asked)).await??;
+        let launch = selected_candidate(&request, &grant).and_then(|selected| {
+            let participant_config = plan
+                .participant_config(&grant.proof)
+                .map_err(backend_error)?;
+            eprintln!(
+                "[sglang-memory] model={} device={} tier=shared_pool stripes={} bytes_per_token={} minimum_tokens={} maximum_tokens={maximum} alignment_tokens={alignment}",
+                config.served_model_name,
+                config.device_id,
+                geometry.stripe_count(),
+                geometry.bytes_per_token,
+                selected.block_count,
+            );
+            Ok(KvLaunch {
+                participant_config,
+                // SGLang adds its padding page itself.
+                max_total_tokens: maximum - memory::KV_PADDING_TOKENS,
+            })
+        });
+        if launch.is_err() {
+            self.cancel_grant(config).await;
+        }
+        launch
     }
 
     async fn launch(
         &self,
         config: &Configured,
         model_root: &Path,
-        participant_config: &str,
+        kv: &KvLaunch,
         report: MemoryReport,
     ) -> Result<(), Failure> {
         let port = reserve_loopback_port().map_err(backend_error)?;
@@ -140,10 +247,10 @@ impl SglangBackend {
             model_root,
             served_model_name: &config.served_model_name,
             port,
-            max_total_tokens: config.pool_tokens,
+            max_total_tokens: kv.max_total_tokens,
             context_length: config.settings.context_length,
             cuda_visible_devices: &config.cuda_visible_devices,
-            participant_config,
+            participant_config: &kv.participant_config,
         };
         let mut command = launch.command().map_err(backend_error)?;
         let log_path = self.runtime_dir.join("sglang.log");
@@ -164,8 +271,10 @@ impl SglangBackend {
             return Err(failure);
         }
         eprintln!(
-            "SGLang adapter: model {} is ready on port {port} with a {}-token KV pool",
-            config.served_model_name, config.pool_tokens
+            "SGLang adapter: model {} is ready on port {port} with {} {} KV tokens",
+            config.served_model_name,
+            if config.elastic { "up to" } else { "a pool of" },
+            kv.max_total_tokens
         );
         *lock(&self.loaded) = Some(Arc::new(Loaded {
             server,
@@ -176,7 +285,7 @@ impl SglangBackend {
     }
 }
 
-impl Backend for SglangBackend {
+impl<G: KvGrants> Backend for SglangBackend<G> {
     fn descriptor(&self) -> Descriptor {
         use Method::*;
         Descriptor {
@@ -241,11 +350,14 @@ impl Backend for SglangBackend {
             .map_err(invalid)?;
         // The engine's switch and the 0.3.2 spelling in the settings ask
         // for the same thing.
-        if settings.live_resize.is_some() || kv.live_resize.is_some() {
-            return Err(failure(ErrorCode::Unsupported, NO_SHARED_POOL));
+        let elastic = settings.live_resize.is_some() || kv.live_resize.is_some();
+        if elastic && settings.kv_pool_bytes.is_some() {
+            return Err(invalid(
+                "metadata.serving.sglang.kv_pool_bytes sizes the pool SGLang allocates itself; with elastic KV the engine sizes and owns the pool, so remove one of them",
+            ));
         }
         let pool_tokens = settings
-            .pool_tokens(kv.target_concurrency)
+            .pool_tokens(maximum_concurrency(&kv))
             .map_err(invalid)?;
         let served_model_name = config
             .manifest
@@ -269,6 +381,7 @@ impl Backend for SglangBackend {
             manifest: config.manifest,
             served_model_name,
             kv,
+            elastic,
             pool_tokens,
             python,
             cuda_visible_devices,
@@ -282,7 +395,8 @@ impl Backend for SglangBackend {
     }
 
     async fn planned_request_memory(&self, _request: Request) -> Result<MemoryReport, Failure> {
-        // A request's KV lives in the pool the load was admitted with.
+        // A request's KV lives in the pool the load was admitted with, or
+        // in the one the engine owns.
         Ok(MemoryReport::default())
     }
 
@@ -299,22 +413,36 @@ impl Backend for SglangBackend {
             )));
         }
         let fingerprint = model_fingerprint(&config.manifest, &model_root).map_err(invalid)?;
-        let participant_config =
-            opaque_participant_config(&config.kv, &fingerprint, config.device_id)
-                .map_err(backend_error)?;
-        eprintln!(
-            "[sglang-memory] model={} device={} tier=opaque pool_tokens={} planned_bytes={}",
-            config.served_model_name,
-            config.device_id,
-            config.pool_tokens,
-            planned
-                .allocations
-                .iter()
-                .map(|allocation| allocation.bytes)
-                .fold(0usize, usize::saturating_add),
-        );
-        self.launch(&config, &model_root, &participant_config, planned)
-            .await
+        let kv = if config.elastic {
+            self.elastic_launch(&config, &model_root, &fingerprint)
+                .await?
+        } else {
+            eprintln!(
+                "[sglang-memory] model={} device={} tier=opaque pool_tokens={} planned_bytes={}",
+                config.served_model_name,
+                config.device_id,
+                config.pool_tokens,
+                planned
+                    .allocations
+                    .iter()
+                    .map(|allocation| allocation.bytes)
+                    .fold(0usize, usize::saturating_add),
+            );
+            KvLaunch {
+                participant_config: opaque_participant_config(
+                    &config.kv,
+                    &fingerprint,
+                    config.device_id,
+                )
+                .map_err(backend_error)?,
+                max_total_tokens: config.pool_tokens,
+            }
+        };
+        let launched = self.launch(&config, &model_root, &kv, planned).await;
+        if launched.is_err() {
+            self.cancel_grant(&config).await;
+        }
+        launched
     }
 
     async fn infer(
@@ -384,17 +512,25 @@ impl Backend for SglangBackend {
         })
     }
 
-    /// SGLang allocates and lays out its own pool. The engine sees how
-    /// large the pool is and how long it lives, not its layout, so
+    /// In the opaque tier SGLang allocates and lays out its own pool; in the
+    /// elastic tier the engine owns a pool that is mapped in pieces. Either
+    /// way the plugin registers it with the KV control plane, so
     /// `kv_topology` has none to give (CONTRACT.md section 7).
     async fn kv_capabilities(&self) -> Result<KvBackendCapabilities, Failure> {
-        Ok(KvBackendCapabilities::opaque_connected())
+        let elastic = lock(&self.configured)
+            .as_ref()
+            .is_some_and(|config| config.elastic);
+        Ok(if elastic {
+            KvBackendCapabilities::cuda_vmm_shared_pool()
+        } else {
+            KvBackendCapabilities::opaque_connected()
+        })
     }
 
     fn batching_policy(&self) -> BatchingPolicy {
         let max_requests = lock(&self.configured)
             .as_ref()
-            .and_then(|config| config.kv.target_concurrency)
+            .and_then(|config| maximum_concurrency(&config.kv))
             .unwrap_or(1)
             .max(1);
         BatchingPolicy {
@@ -440,7 +576,16 @@ impl Backend for SglangBackend {
     }
 }
 
-/// Runs blocking work (the Python probe) off the protocol loop.
+/// The most requests at once the pool holds: what an elastic pool may grow
+/// to when the package says so, else the engine's target.
+fn maximum_concurrency(kv: &KvConnection) -> Option<usize> {
+    kv.live_resize
+        .as_ref()
+        .and_then(|live_resize| live_resize.maximum_concurrency)
+        .or(kv.target_concurrency)
+}
+
+/// Runs blocking work (the Python probe, a grant) off the protocol loop.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Failure> {

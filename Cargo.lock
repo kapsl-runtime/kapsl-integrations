@@ -844,7 +844,7 @@ dependencies = [
  "kapsl-engine-api",
  "kapsl-kv-abi",
  "kapsl-llama-cpp-sys-2",
- "kapsl-llm 0.5.0",
+ "kapsl-llm",
  "serde",
  "serde_json",
  "tokio",
@@ -860,7 +860,7 @@ dependencies = [
  "kapsl-backend-abi",
  "kapsl-core",
  "kapsl-engine-api",
- "kapsl-llm 0.4.1",
+ "kapsl-llm",
  "libc",
  "libloading",
  "ort",
@@ -895,9 +895,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-engine-api"
-version = "0.3.0"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "279a1f1abe9afc205c22bc0951df3ccd165cd3010ee4f0f360bad47f399f9931"
+checksum = "97ce081a5535128f36d66237d1ff636307f46be752ae28709b0522d83cb754b6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -939,9 +939,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-hal"
-version = "0.3.4"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4105ccd8b670a5d9240b20ce9f4f6784814a1f1be8164bbc2f88791803143057"
+checksum = "faf80afea3e007f92a45137584c90bf38425dd2795c6e265a5b0e6ed2dc84e25"
 dependencies = [
  "half",
  "log",
@@ -953,9 +953,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-kv-abi"
-version = "0.6.2"
+version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b68530c8c09f2d69e74d907604d2138092af172a77db5465f545a077e6a3f30"
+checksum = "0e2120dd90e9ede13e7c9d090188cece10ca48c309991017167303565226147d"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -963,9 +963,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llama-cpp-2"
-version = "0.1.146-kapsl.4"
+version = "0.1.146-kapsl.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a25ee29fe1b6c6bf31256aafe72bda96fe806c978fb53515e072fd05418a46d"
+checksum = "4fdfe7ba75698160d1701343f6b2292f7a6013c94253faae7b69d7b8011d0031"
 dependencies = [
  "encoding_rs",
  "enumflags2",
@@ -991,37 +991,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-llm"
-version = "0.4.1"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fb9a547aac61b0009c6af8e1755c91eb2597b195c25507b0d9eccdfa6356dd2"
-dependencies = [
- "anyhow",
- "async-stream",
- "async-trait",
- "futures",
- "half",
- "kapsl-core",
- "kapsl-engine-api",
- "kapsl-hal",
- "kapsl-kv-abi",
- "log",
- "ndarray",
- "ort",
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokenizers",
- "tokio",
- "turboquant-rs",
- "uuid",
-]
-
-[[package]]
-name = "kapsl-llm"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b980e393e25f1bb50db045151f3847f10ec07a0f618159651b9a080f041a29d"
+checksum = "36b99b6c0ba9c13b8a4056756b837107ffd5644c6e6919574cad9989ac8784ba"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1037,6 +1009,7 @@ dependencies = [
  "kapsl-loader",
  "log",
  "ndarray",
+ "ort",
  "parking_lot",
  "serde",
  "serde_json",
@@ -1049,9 +1022,9 @@ dependencies = [
 
 [[package]]
 name = "kapsl-loader"
-version = "0.3.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bec33e3d4192278ad5b8b2d1e937651d642abc341350bc7c627e695ea74189b8"
+checksum = "c1f771dfe60945b4ae049ef403ac795b33f78f3d21b1e3461a53b450acd724da"
 dependencies = [
  "half",
  "log",
@@ -1098,6 +1071,7 @@ dependencies = [
  "kapsl-managed-adapter",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

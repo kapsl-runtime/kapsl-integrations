@@ -14,16 +14,18 @@ borrow each result for the duration of the call.
 | `cuda12` | `cuda12` | Generate | Native |
 | `cuda12-shared-pool` | `cuda12` | Generate | Host-owned pool |
 
-A batch accepts up to 32 requests and returns results in input order.
+A batch accepts up to 32 requests, runs them together and returns results in
+input order. An error in one member ends the batch.
 Generation streams backend chunks, and a pooled task produces one result.
 Cancellation accepts an engine-issued request ID and waits for active work
 to drain. A callback that cancels its own request returns to the drain loop.
 
 The shared-pool profile queries `kapsl-kv-native` v1 at initialization and
 creates the pool during model loading. It verifies the device, model and replica
-owner, and uses the original ABI request ID for reservations on the GGUF
-worker thread. It serves one request at a time because the llama.cpp reserve
-callback identifies a sequence slot. Batch members are processed in order.
+owner. llama.cpp's reserve callback names only a sequence slot, so the adapter
+records which ABI request holds each slot, from the moment the GGUF scheduler
+assigns it until the request's KV use ends. Requests therefore run side by side,
+and each reservation carries its own request ID.
 Both CUDA variants reject configurations requiring governed device allocation.
 The pinned runtime exposes external KV storage, while its CUDA weights and
 workspace use the llama.cpp allocator. Release certification requires governed
@@ -34,19 +36,18 @@ allocation for those buffers as well.
 Only published crates from crates.io are used:
 
 - `kapsl-backend-abi = "=0.2.1"`: the C ABI shared with the engine host;
-- `kapsl-kv-abi = "=0.6.2"` for the optional shared pool;
-- `kapsl-engine-api = "=0.3.0"`;
-- `kapsl-llm = "=0.5.0"` with `gguf`, which provides the GGUF backends for
+- `kapsl-kv-abi = "=0.6.4"` for the optional shared pool;
+- `kapsl-engine-api = "=0.3.3"`;
+- `kapsl-llm = "=0.6.1"` with `gguf`, which provides the GGUF backends for
   generation and for the pooled tasks. Default features stay off: they include
   `gguf-metal`, and the macOS pack is CPU-only;
 - `kapsl-llama-cpp-sys-2 = "=0.1.146-kapsl.3"`, Kapsl's llama.cpp fork
   bindings, which carry the external KV pool hooks. It must match the version
   that `kapsl-llm` itself pins.
 
-The ORT adapter pins `kapsl-llm = "=0.4.1"` without `gguf`. Cargo keeps the
-two releases side by side because 0.4 and 0.5 are not semver-compatible. Only
-one `kapsl-llama-cpp-sys-2` can be in the graph (it links `llama`), so the ORT
-adapter must not enable `gguf` while the two pins differ.
+The ORT adapter pins the same `kapsl-llm` release without `gguf`. Only one
+`kapsl-llama-cpp-sys-2` can be in the graph (it links `llama`), so move both
+pins together.
 
 llama.cpp is compiled from the sources bundled in `kapsl-llama-cpp-sys-2` by
 its build script. Building requires CMake, a C/C++ toolchain, and libclang for

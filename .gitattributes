@@ -7,3 +7,4 @@ integrations/managed-adapter/tests/conformance/stub_python.py text eol=lf
 
 # Installed as a pack's entrypoint, so a CRLF checkout breaks its shebang.
 integrations/managed-adapter/python/examples/fake_pack/launcher.sh text eol=lf
+integrations/transformers/pack/launcher.sh text eol=lf

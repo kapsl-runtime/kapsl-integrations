@@ -561,7 +561,7 @@ impl Instance for ManagedInstance {
                 for allocation in &mut report.allocations {
                     allocation.allocation_id = format!("{id}/{}", allocation.allocation_id);
                 }
-                limits.extend(report);
+                limits.allocations.extend(report.allocations);
             }
         }
         let admission = self.admission(requests.iter().map(|(id, _)| *id).collect(), limits);

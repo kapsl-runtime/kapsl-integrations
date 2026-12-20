@@ -1,19 +1,23 @@
 //! Adapt the versioned native KV extension to llama.cpp's external pool.
 
 use kapsl_backend_abi::*;
+use kapsl_engine_api::EngineError;
 use kapsl_kv_abi::native::*;
 use kapsl_llm::gguf_backend::{
     GgufExternalKvPool, GgufExternalKvPoolFactory, GgufExternalKvPoolGeometry,
 };
+use kapsl_llm::GgufSequenceAdmission;
 use llama_cpp_sys_2::{llama_kapsl_kv_pool_desc, LLAMA_KAPSL_KV_DTYPE_F16};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct Host {
     table: KapslNativeKvHostV1,
-    request: AtomicU64,
+    /// The ABI request that owns each llama.cpp sequence slot. The reserve
+    /// callback names only the slot, and the host wants the request.
+    requests: Mutex<HashMap<u32, u64>>,
     pending_destroy: Mutex<Vec<u64>>,
 }
 
@@ -25,10 +29,15 @@ unsafe impl Sync for Host {}
 #[derive(Clone)]
 pub(crate) struct SharedPoolHost(Arc<Host>);
 
-pub(crate) struct RequestScope<'a>(&'a AtomicU64);
-impl Drop for RequestScope<'_> {
+/// Holds a slot for one request until its KV use has ended.
+struct SlotBinding {
+    host: SharedPoolHost,
+    slot: u32,
+}
+
+impl Drop for SlotBinding {
     fn drop(&mut self) {
-        self.0.store(0, Ordering::Release);
+        self.host.requests().remove(&self.slot);
     }
 }
 
@@ -61,27 +70,47 @@ impl SharedPoolHost {
         }
         Ok(Self(Arc::new(Host {
             table: *table,
-            request: AtomicU64::new(0),
+            requests: Mutex::default(),
             pending_destroy: Mutex::default(),
         })))
     }
 
-    // The fork calls reserve on its worker thread, without passing an ABI
-    // request id. This profile handles one request at a time, including batches.
-    pub(crate) fn enter(&self, id: u64) -> Result<RequestScope<'_>, (i32, String)> {
-        if id == 0
-            || self
-                .0
-                .request
-                .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+    fn requests(&self) -> std::sync::MutexGuard<'_, HashMap<u32, u64>> {
+        self.0.requests.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ties an ABI request to the slot the GGUF scheduler assigns it, so that
+    /// requests running side by side reserve blocks under their own ids.
+    pub(crate) fn admission(
+        &self,
+        request_id: u64,
+    ) -> Result<GgufSequenceAdmission, (i32, String)> {
+        if request_id == 0 {
             return Err((
                 KAPSL_STATUS_INVALID_ARGUMENT,
-                "native KV requires one active nonzero request ID".into(),
+                "native KV requires a nonzero request ID".into(),
             ));
         }
-        Ok(RequestScope(&self.0.request))
+        let host = self.clone();
+        Ok(GgufSequenceAdmission::new(move |slot| {
+            host.bind(slot, request_id)
+        }))
+    }
+
+    fn bind(&self, slot: u32, request_id: u64) -> Result<SlotBinding, EngineError> {
+        match self.requests().entry(slot) {
+            Entry::Occupied(entry) => Err(EngineError::backend(format!(
+                "KV slot {slot} is still in use by request {}",
+                entry.get()
+            ))),
+            Entry::Vacant(entry) => {
+                entry.insert(request_id);
+                Ok(SlotBinding {
+                    host: self.clone(),
+                    slot,
+                })
+            }
+        }
     }
 
     pub(crate) fn ensure_released(&self) -> Result<(), (i32, String)> {
@@ -268,8 +297,10 @@ impl Bridge {
         {
             return false;
         }
-        let host = &self.host.0;
-        let t = &host.table;
+        let Some(request_id) = self.host.requests().get(&slot).copied() else {
+            return false;
+        };
+        let t = &self.host.0.table;
         let mut seqs = self.sequences.lock().unwrap_or_else(|e| e.into_inner());
         let sequence = *seqs
             .entry(key)
@@ -279,7 +310,7 @@ impl Bridge {
             flags,
             model_id: t.model_id,
             replica_id: t.replica_id,
-            request_id: host.request.load(Ordering::Acquire),
+            request_id,
             sequence_id: sequence,
             sequence_slot: slot,
             tokens_needed: tokens,

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Transformers pack settings (metadata.serving.transformers)",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_batch_tokens": {
+      "description": "Tokens, padding included, that run through the model at once. Sets the workspace the engine admits. Default: 16384 on a GPU, 4096 on a CPU, and at least max_length.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "max_length": {
+      "description": "The most tokens one text (for rerank: the query and one document together) may have. Longer input is refused, not cut. Default: the model's own limit, at most 8192.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "dtype": {
+      "description": "The type the weights run in. `auto` keeps the saved type, or float32 on a CPU.",
+      "enum": ["auto", "float32", "float16", "bfloat16"]
+    },
+    "normalize": {
+      "description": "Scale embeddings to length 1. Default: the package's metadata.embed.normalize, or true.",
+      "type": "boolean"
+    }
+  }
+}
