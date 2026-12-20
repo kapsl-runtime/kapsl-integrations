@@ -60,6 +60,13 @@ pub fn pool_bounds(
     Ok((minimum, maximum))
 }
 
+/// Whether an elastic pool saves memory for a package that does not ask for
+/// one: at its smallest it holds at most half of the `pool_tokens` SGLang
+/// would allocate itself and keep.
+pub fn saves_memory(minimum: u64, pool_tokens: u64) -> bool {
+    minimum <= pool_tokens / 2
+}
+
 /// Digest of what the grant certifies, bound into its proof.
 fn geometry_digest(geometry: &KvGeometry, minimum: u64, maximum: u64) -> String {
     let canonical = format!(

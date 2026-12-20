@@ -3,14 +3,17 @@
 //!
 //! In the opaque tier SGLang allocates its own KV pool, bounded by
 //! `--max-total-tokens`, and the engine admits it with the weights at load.
-//! In the elastic tier (`live_resize`) the engine owns the pool: the adapter
+//! In the elastic tier (`live_resize`, or by default for a model it saves
+//! memory for) the engine owns the pool: the adapter
 //! gets the memory it starts with granted before each launch, and the engine
 //! grows and shrinks it while SGLang serves.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use kapsl_kv_abi::{KvMemoryDomain, KV_MAX_POOL_STRIPES};
 use kapsl_managed_adapter::child::{reserve_loopback_port, ServerProcess};
 use kapsl_managed_adapter::grants::{selected_candidate, EngineKvGrants, KvGrants};
 use kapsl_managed_adapter::kapsl_engine_api::{
@@ -20,7 +23,7 @@ use kapsl_managed_adapter::kapsl_managed_abi::{
     Admission, BatchingMode, BatchingPolicy, Capabilities, Descriptor, ErrorCode, Failure,
     Initialize, InstanceIdentity, Method, Output, Request, MANAGED_BACKEND_PROTOCOL_VERSION,
 };
-use kapsl_managed_adapter::kv::KvConnection;
+use kapsl_managed_adapter::kv::{KvConnection, LiveResize};
 use kapsl_managed_adapter::model::{model_fingerprint, model_root, safetensors_bytes};
 use kapsl_managed_adapter::openai::OpenAiServer;
 use kapsl_managed_adapter::placement::{check_admission, cuda_devices, cuda_visibility};
@@ -30,7 +33,7 @@ use crate::environment::find_certified_python;
 use crate::launch::{opaque_participant_config, Launch};
 use crate::memory;
 use crate::settings::SglangSettings;
-use crate::shared_pool::PoolPlan;
+use crate::shared_pool::{pool_bounds, saves_memory, PoolPlan};
 
 /// The pack id.
 pub const BACKEND: &str = "sglang";
@@ -55,6 +58,25 @@ pub struct SglangBackend<G> {
     loaded: Mutex<Option<Arc<Loaded>>>,
 }
 
+/// Who owns the KV pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier {
+    /// SGLang allocates a pool of a fixed size itself.
+    Opaque,
+    /// The engine owns the pool and resizes it.
+    Elastic,
+    /// The package does not say. The model decides, when its memory is first
+    /// planned: the engine admits the load with a pool or without one.
+    ForTheModel,
+}
+
+impl Tier {
+    fn is_elastic(self) -> bool {
+        self == Self::Elastic
+    }
+}
+
+#[derive(Clone)]
 struct Configured {
     owner: InstanceIdentity,
     settings: SglangSettings,
@@ -62,8 +84,7 @@ struct Configured {
     manifest: serde_json::Value,
     served_model_name: String,
     kv: KvConnection,
-    /// The engine owns the KV pool and resizes it.
-    elastic: bool,
+    tier: Tier,
     /// The KV pool in tokens; the most an elastic pool may grow to.
     pool_tokens: u64,
     python: PathBuf,
@@ -120,6 +141,73 @@ impl<G: KvGrants> SglangBackend<G> {
             .ok_or_else(|| failure(ErrorCode::NotReady, "no model is loaded"))
     }
 
+    /// The configuration for the model at `model_path`, with its tier
+    /// decided. The first call decides, and later ones keep to it: the
+    /// engine admits the load with what was planned.
+    async fn configured_for(&self, model_path: &Path) -> Result<Arc<Configured>, Failure> {
+        let config = self.configured()?;
+        if config.tier != Tier::ForTheModel {
+            return Ok(config);
+        }
+        let tier = if self.suits_elastic(&config, model_root(model_path)).await {
+            Tier::Elastic
+        } else {
+            Tier::Opaque
+        };
+        let decided = Arc::new(Configured {
+            tier,
+            ..Configured::clone(&config)
+        });
+        *lock(&self.configured) = Some(decided.clone());
+        Ok(decided)
+    }
+
+    /// Whether a model whose package does not say gets a pool the engine can
+    /// resize: where that saves memory, and only where it is sure to work.
+    /// A pool cannot be smaller than one full context, so for a model with a
+    /// long one SGLang's own pool is the smaller of the two.
+    async fn suits_elastic(&self, config: &Configured, model_root: &Path) -> bool {
+        let Ok(geometry) = memory::kv_geometry(model_root) else {
+            return false;
+        };
+        let Some(context_length) = config
+            .settings
+            .context_length
+            .or(geometry.max_position_embeddings)
+        else {
+            return false;
+        };
+        if !geometry.plain_attention
+            || geometry.stripe_count() > u64::from(KV_MAX_POOL_STRIPES)
+            || !saves_memory(context_length, config.pool_tokens)
+        {
+            return false;
+        }
+        let Ok(device_id) = u32::try_from(config.device_id) else {
+            return false;
+        };
+        // The device has to map memory in pieces, and its granularity can
+        // make the smallest pool of a small model a good deal larger.
+        let (grants, kv) = (self.grants.clone(), config.kv.clone());
+        let domains = BTreeSet::from([KvMemoryDomain::Cuda { device_id }]);
+        let alignment =
+            blocking(move || grants.alignment_blocks(&kv, &domains, geometry.row_bytes)).await;
+        let bounds = match alignment.and_then(|alignment| alignment) {
+            Ok(alignment) => pool_bounds(alignment, context_length, config.pool_tokens),
+            Err(failure) => Err(failure.message),
+        };
+        match bounds {
+            Ok((minimum, _)) => saves_memory(minimum, config.pool_tokens),
+            Err(reason) => {
+                eprintln!(
+                    "SGLang adapter: model {} gets a KV pool of a fixed size, because the engine cannot resize one here: {reason}",
+                    config.served_model_name
+                );
+                false
+            }
+        }
+    }
+
     fn planned(&self, config: &Configured, model_path: &Path) -> Result<MemoryReport, Failure> {
         if !model_path.exists() {
             return Err(invalid(format!(
@@ -127,7 +215,7 @@ impl<G: KvGrants> SglangBackend<G> {
                 model_path.display()
             )));
         }
-        if config.elastic {
+        if config.tier.is_elastic() {
             // The engine charges the pool to the KV grant of each launch.
             return safetensors_bytes(model_root(model_path))
                 .and_then(|weights| {
@@ -159,7 +247,7 @@ impl<G: KvGrants> SglangBackend<G> {
 
     /// Gives back a grant no SGLang claimed.
     async fn cancel_grant(&self, config: &Configured) {
-        if config.elastic {
+        if config.tier.is_elastic() {
             let (grants, kv) = (self.grants.clone(), config.kv.clone());
             let _ = blocking(move || grants.cancel(&kv)).await;
         }
@@ -273,7 +361,11 @@ impl<G: KvGrants> SglangBackend<G> {
         eprintln!(
             "SGLang adapter: model {} is ready on port {port} with {} {} KV tokens",
             config.served_model_name,
-            if config.elastic { "up to" } else { "a pool of" },
+            if config.tier.is_elastic() {
+                "up to"
+            } else {
+                "a pool of"
+            },
             kv.max_total_tokens
         );
         *lock(&self.loaded) = Some(Arc::new(Loaded {
@@ -350,8 +442,15 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
             .map_err(invalid)?;
         // The engine's switch and the 0.3.2 spelling in the settings ask
         // for the same thing.
-        let elastic = settings.live_resize.is_some() || kv.live_resize.is_some();
-        if elastic && settings.kv_pool_bytes.is_some() {
+        let tier = match &kv.live_resize {
+            LiveResize::On(_) => Tier::Elastic,
+            _ if settings.live_resize.is_some() => Tier::Elastic,
+            LiveResize::Unset if !settings.live_resize_off && settings.kv_pool_bytes.is_none() => {
+                Tier::ForTheModel
+            }
+            LiveResize::Unset | LiveResize::Off => Tier::Opaque,
+        };
+        if tier.is_elastic() && settings.kv_pool_bytes.is_some() {
             return Err(invalid(
                 "metadata.serving.sglang.kv_pool_bytes sizes the pool SGLang allocates itself; with elastic KV the engine sizes and owns the pool, so remove one of them",
             ));
@@ -381,7 +480,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
             manifest: config.manifest,
             served_model_name,
             kv,
-            elastic,
+            tier,
             pool_tokens,
             python,
             cuda_visible_devices,
@@ -390,8 +489,9 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
     }
 
     async fn planned_memory(&self, model_path: String) -> Result<MemoryReport, Failure> {
-        let config = self.configured()?;
-        self.planned(&config, Path::new(&model_path))
+        let model_path = Path::new(&model_path);
+        let config = self.configured_for(model_path).await?;
+        self.planned(&config, model_path)
     }
 
     async fn planned_request_memory(&self, _request: Request) -> Result<MemoryReport, Failure> {
@@ -401,8 +501,8 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
     }
 
     async fn load(&self, model_path: String, admission: Admission) -> Result<(), Failure> {
-        let config = self.configured()?;
         let model_path = PathBuf::from(model_path);
+        let config = self.configured_for(&model_path).await?;
         let planned = self.planned(&config, &model_path)?;
         check_admission(&planned, &admission.limits)?;
         let model_root = model_root(&model_path).to_path_buf();
@@ -413,7 +513,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
             )));
         }
         let fingerprint = model_fingerprint(&config.manifest, &model_root).map_err(invalid)?;
-        let kv = if config.elastic {
+        let kv = if config.tier.is_elastic() {
             self.elastic_launch(&config, &model_root, &fingerprint)
                 .await?
         } else {
@@ -519,7 +619,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
     async fn kv_capabilities(&self) -> Result<KvBackendCapabilities, Failure> {
         let elastic = lock(&self.configured)
             .as_ref()
-            .is_some_and(|config| config.elastic);
+            .is_some_and(|config| config.tier.is_elastic());
         Ok(if elastic {
             KvBackendCapabilities::cuda_vmm_shared_pool()
         } else {
@@ -580,7 +680,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
 /// to when the package says so, else the engine's target.
 fn maximum_concurrency(kv: &KvConnection) -> Option<usize> {
     kv.live_resize
-        .as_ref()
+        .on()
         .and_then(|live_resize| live_resize.maximum_concurrency)
         .or(kv.target_concurrency)
 }

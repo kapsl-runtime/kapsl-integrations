@@ -12,6 +12,8 @@ use std::time::Duration;
 use kapsl_managed_adapter::kv::KvLiveResize;
 use serde_json::Value;
 
+use crate::environment::ConnectorCapabilities;
+
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// Compiled launches capture CUDA graphs first, so they start slower.
 pub const DEFAULT_COMPILED_STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
@@ -105,6 +107,8 @@ impl Default for VllmSettings {
 pub struct Parsed {
     pub settings: VllmSettings,
     pub warnings: Vec<String>,
+    /// The package turns elastic KV off in the 0.3.2 spelling.
+    pub live_resize_off: bool,
 }
 
 impl VllmSettings {
@@ -115,6 +119,7 @@ impl VllmSettings {
     ) -> Result<Parsed, String> {
         let mut settings = Self::default();
         let mut warnings = Vec::new();
+        let mut live_resize_off = false;
         for key in options.keys() {
             if !TOP_LEVEL.contains(&key.as_str()) {
                 return Err(format!("{PATH}.{key} is not a vLLM setting"));
@@ -137,6 +142,7 @@ impl VllmSettings {
         } else if let Some(raw) = kv_cache {
             let (policy, fraction, live_resize) = parse_kv_cache_policy(raw)?;
             settings.kv_cache_policy = policy;
+            live_resize_off = live_resize.is_none() && raw.get("live_resize").is_some();
             if live_resize.is_some() {
                 warnings.push(format!(
                     "{PATH}.kv_cache.live_resize is the 0.3.2 spelling of elastic KV and a later release stops reading it; use metadata.serving.kv.live_resize"
@@ -196,7 +202,11 @@ impl VllmSettings {
                 "legacy_fraction memory sizing is deprecated; use kv_cache.mode: auto".to_string(),
             );
         }
-        Ok(Parsed { settings, warnings })
+        Ok(Parsed {
+            settings,
+            warnings,
+            live_resize_off,
+        })
     }
 
     /// Applies the 0.3.2 `KAPSL_VLLM_MEMORY_MODE`. Returns whether it was set.
@@ -232,13 +242,25 @@ impl VllmSettings {
     /// connection. It stands over `kv_cache.live_resize`, the 0.3.2
     /// spelling, which the engine reads too and passes on the same way.
     ///
-    /// vLLM reserves the address range of its KV pool at launch, so it
-    /// needs `maximum_concurrency`.
-    pub fn take_engine_live_resize(&mut self, engine: &KvLiveResize) -> Result<(), String> {
-        let maximum_concurrency = engine.maximum_concurrency.ok_or_else(|| {
-            "vLLM needs metadata.serving.kv.live_resize.maximum_concurrency: the most requests at once its KV pool may grow to hold"
-                .to_string()
-        })?;
+    /// vLLM reserves the address range of its KV pool at launch. Without a
+    /// `maximum_concurrency` the range holds the target concurrency: the
+    /// pool starts at the size a fixed one has, and never grows past it.
+    /// `engine_target` is the target for a package that sets none.
+    pub fn take_engine_live_resize(
+        &mut self,
+        engine: &KvLiveResize,
+        engine_target: usize,
+    ) -> Result<(), String> {
+        let package_target = match &self.kv_cache_policy {
+            KvCachePolicy::Auto {
+                target_concurrency, ..
+            } => *target_concurrency,
+            _ => None,
+        };
+        let maximum_concurrency = engine
+            .maximum_concurrency
+            .or(package_target)
+            .unwrap_or(engine_target);
         let percent = |value: Option<u64>, default: usize| {
             value.map_or(default, |value| {
                 usize::try_from(value).unwrap_or(usize::MAX)
@@ -261,6 +283,24 @@ impl VllmSettings {
             ),
         });
         self.validate_launch_policy()
+    }
+
+    /// Whether the KV pool is elastic for a package that does not say: on
+    /// one GPU, with automatic sizing, for a connector that keeps vLLM's
+    /// async scheduling. `min_bytes` and `strict` ask for memory the model
+    /// can count on, which an elastic pool gives back while it is idle, so
+    /// with either the pool keeps its size.
+    pub fn elastic_by_default(&self, devices: usize, connector: ConnectorCapabilities) -> bool {
+        devices == 1
+            && connector.live_resize_async_scheduling
+            && matches!(
+                self.kv_cache_policy,
+                KvCachePolicy::Auto {
+                    min_bytes: None,
+                    strict: false,
+                    ..
+                }
+            )
     }
 
     fn validate_launch_policy(&self) -> Result<(), String> {

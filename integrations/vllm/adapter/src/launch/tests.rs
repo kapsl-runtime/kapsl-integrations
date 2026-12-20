@@ -10,7 +10,7 @@ fn connection() -> KvConnection {
         participant_base: "worker".to_string(),
         lease_ttl_ms: 30_000,
         target_concurrency: None,
-        live_resize: None,
+        live_resize: Default::default(),
     }
 }
 
