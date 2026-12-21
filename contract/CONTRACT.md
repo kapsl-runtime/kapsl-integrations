@@ -135,6 +135,11 @@ Every backend implements the same methods on either transport.
   exception is `kv_topology` (section 7).
 - `streaming` requires `cancellation`.
 - `memory_reporting` is required.
+- The table is complete for both transports. A method that one transport
+  does not have is marked *managed only* or *native only* in the second
+  column, and its section says why. The conformance kit's own tests compare
+  the table with the native function table and the managed protocol, so a
+  method cannot be added to one transport without a row here.
 
 ### Lifecycle
 
