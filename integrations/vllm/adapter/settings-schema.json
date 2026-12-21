@@ -43,7 +43,10 @@
         "min_bytes": { "type": "integer", "minimum": 1 },
         "max_bytes": { "type": "integer", "minimum": 1 },
         "strict": { "type": "boolean" },
-        "live_resize": { "$ref": "#/$defs/live_resize" }
+        "live_resize": {
+          "description": "Removed in Kapsl 0.3.4: the adapter refuses it. Turn elastic KV on or off with metadata.serving.kv.live_resize, which the engine passes to the adapter.",
+          "deprecated": true
+        }
       }
     },
     "kv_fixed": {
@@ -63,22 +66,6 @@
         "mode": { "const": "legacy_fraction" },
         "gpu_memory_utilization": { "type": "number", "minimum": 0.1, "maximum": 0.9 }
       }
-    },
-    "live_resize": {
-      "description": "Deprecated: the 0.3.2 spelling of elastic KV. Use metadata.serving.kv.live_resize, which the engine passes to the adapter.",
-      "deprecated": true,
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "maximum_concurrency": { "type": "integer", "minimum": 1 },
-        "grow_utilization_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
-        "shrink_utilization_percent": { "type": "integer", "minimum": 0, "maximum": 99 },
-        "shrink_idle_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
-      },
-      "if": { "required": ["enabled"], "properties": { "enabled": { "const": false } } },
-      "then": { "maxProperties": 1 },
-      "else": { "required": ["maximum_concurrency"] }
     }
   }
 }

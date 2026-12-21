@@ -1,5 +1,6 @@
-//! Settings of one SGLang model: the KV pool size, live resize and the
-//! startup timeout.
+//! Settings of one SGLang model: the KV pool size and the startup timeout.
+//! Elastic KV is not one of them: the engine passes the package's
+//! `metadata.serving.kv.live_resize` with the KV connection.
 //!
 //! The package's `metadata.serving.sglang`, with the operator's overrides
 //! merged in by the engine, arrives at `initialize` as `options`. Moved from
@@ -15,20 +16,8 @@ pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// KV pool tokens per concurrent request when the package sets no
 /// `max_total_tokens`.
 pub const DEFAULT_TOKENS_PER_REQUEST: u64 = 4096;
-pub const DEFAULT_GROW_UTILIZATION_PERCENT: u64 = 80;
-pub const DEFAULT_SHRINK_UTILIZATION_PERCENT: u64 = 25;
-pub const DEFAULT_SHRINK_IDLE: Duration = Duration::from_secs(60);
 
 const PATH: &str = "metadata.serving.sglang";
-
-/// When an elastic pool grows or shrinks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LiveResizePolicy {
-    pub grow_utilization_percent: u64,
-    pub shrink_utilization_percent: u64,
-    /// How long utilization stays at the shrink threshold before a shrink.
-    pub shrink_idle: Duration,
-}
 
 /// Launch settings read from `options`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,11 +29,6 @@ pub struct SglangSettings {
     /// Bytes to plan for the KV pool instead of the config.json estimate.
     pub kv_pool_bytes: Option<u64>,
     pub startup_timeout: Duration,
-    /// The elastic shared-pool tier, under this policy, instead of the
-    /// opaque tier.
-    pub live_resize: Option<LiveResizePolicy>,
-    /// The package turns elastic KV off in the 0.3.2 spelling.
-    pub live_resize_off: bool,
 }
 
 impl Default for SglangSettings {
@@ -54,8 +38,6 @@ impl Default for SglangSettings {
             context_length: None,
             kv_pool_bytes: None,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
-            live_resize: None,
-            live_resize_off: false,
         }
     }
 }
@@ -86,22 +68,19 @@ impl SglangSettings {
                     }
                     settings.startup_timeout = Duration::from_secs(seconds);
                 }
+                // The 0.3.2 spelling, which Kapsl 0.3.3 still honoured with a warning.
                 "live_resize" => {
-                    settings.live_resize = parse_live_resize(value, &path)?;
-                    settings.live_resize_off = settings.live_resize.is_none();
+                    return Err(format!(
+                        "{path} was removed in Kapsl 0.3.4; turn elastic KV on or off with metadata.serving.kv.live_resize"
+                    ));
                 }
                 // A misspelled limit must not silently launch with a default.
                 _ => {
                     return Err(format!(
-                        "{path} is not an SGLang setting; expected max_total_tokens, context_length, kv_pool_bytes, startup_timeout_seconds, or live_resize"
+                        "{path} is not an SGLang setting; expected max_total_tokens, context_length, kv_pool_bytes, or startup_timeout_seconds"
                     ));
                 }
             }
-        }
-        if settings.live_resize.is_some() && settings.kv_pool_bytes.is_some() {
-            return Err(format!(
-                "{PATH}.kv_pool_bytes sizes the opaque pool SGLang allocates itself; with live_resize the engine sizes and owns the pool, so remove one of them"
-            ));
         }
         Ok(settings)
     }
@@ -124,68 +103,6 @@ impl SglangSettings {
                 format!("the default SGLang KV pool size overflowed; set {PATH}.max_total_tokens")
             })
     }
-}
-
-/// `live_resize: true`, `false`, or an object of policy thresholds.
-fn parse_live_resize(raw: &Value, path: &str) -> Result<Option<LiveResizePolicy>, String> {
-    let mut policy = LiveResizePolicy {
-        grow_utilization_percent: DEFAULT_GROW_UTILIZATION_PERCENT,
-        shrink_utilization_percent: DEFAULT_SHRINK_UTILIZATION_PERCENT,
-        shrink_idle: DEFAULT_SHRINK_IDLE,
-    };
-    if let Some(enabled) = raw.as_bool() {
-        return Ok(enabled.then_some(policy));
-    }
-    let object = raw
-        .as_object()
-        .ok_or_else(|| format!("{path} must be a boolean or an object"))?;
-    let mut enabled = true;
-    for (key, value) in object {
-        let field = format!("{path}.{key}");
-        match key.as_str() {
-            "enabled" => {
-                enabled = value
-                    .as_bool()
-                    .ok_or_else(|| format!("{field} must be a boolean"))?;
-            }
-            "grow_utilization_percent" => {
-                policy.grow_utilization_percent = positive_integer(value, &field)?;
-            }
-            "shrink_utilization_percent" => {
-                policy.shrink_utilization_percent = value
-                    .as_u64()
-                    .ok_or_else(|| format!("{field} must be a non-negative integer"))?;
-            }
-            "shrink_idle_seconds" => {
-                let seconds = positive_integer(value, &field)?;
-                if seconds > 3600 {
-                    return Err(format!("{field} must not exceed 3600"));
-                }
-                policy.shrink_idle = Duration::from_secs(seconds);
-            }
-            _ => {
-                return Err(format!(
-                    "{field} is not supported; expected enabled, grow_utilization_percent, shrink_utilization_percent, or shrink_idle_seconds"
-                ));
-            }
-        }
-    }
-    if !enabled {
-        if object.len() != 1 {
-            return Err(format!(
-                "{path} cannot configure resize thresholds when enabled is false"
-            ));
-        }
-        return Ok(None);
-    }
-    if policy.grow_utilization_percent > 100
-        || policy.shrink_utilization_percent >= policy.grow_utilization_percent
-    {
-        return Err(format!(
-            "{path} requires 0 <= shrink_utilization_percent < grow_utilization_percent <= 100"
-        ));
-    }
-    Ok(Some(policy))
 }
 
 fn positive_integer(raw: &Value, path: &str) -> Result<u64, String> {

@@ -105,6 +105,27 @@ PROFILES: Mapping[str, AcceleratorProfile] = {
 }
 
 
+def private_runtime_name(profile_name: str) -> str:
+    """The name the official ONNX Runtime core takes inside a GPU pack.
+
+    Every pack of the official runtime would call it libonnxruntime.so.1, and
+    the dynamic loader keeps one object per name in a process. With the CPU
+    pack loaded first, the GPU pack got the CPU build and no CUDA execution
+    provider (kapsl-engine#539). A name of the profile's own lets the packs
+    share one engine. The CPU pack keeps the official name.
+    """
+    return f"libonnxruntime_kapsl_{profile_name}.so.1"
+
+
+def runtime_renames(profile: AcceleratorProfile) -> dict[str, str]:
+    """Libraries the pack carries under another name: the official core
+    runtime, under the profile's own. The source-built runtime has private
+    names already."""
+    if profile.governed_runtime:
+        return {}
+    return {RUNTIME_SONAME: private_runtime_name(profile.name)}
+
+
 def with_governed_runtime(profile: AcceleratorProfile) -> AcceleratorProfile:
     """The same profile on the source-built runtime of ../runtime/README.md."""
     return replace(
@@ -334,26 +355,48 @@ def stage_and_normalize(
     destination: Path,
     *,
     consume_sources: bool = False,
+    renames: Mapping[str, str] | None = None,
 ) -> dict[str, Path]:
+    """Copy the selected libraries, resolving their dependencies through the
+    pack. A library in `renames` is staged under its new name and soname, and
+    every other library that needs it is pointed at that name. The result is
+    keyed by staged name."""
+    renames = dict(renames or {})
     destination.mkdir(parents=True, exist_ok=False)
     result: dict[str, Path] = {}
     for name in sorted(selected):
         source = candidates[name].path
-        target = destination / name
+        staged_name = renames.get(name, name)
+        target = destination / staged_name
         shutil.copyfile(source, target)
         if consume_sources:
             source.unlink()
         os.chmod(target, 0o700)
         run_tool(
             ["patchelf", "--set-rpath", RUNPATH, str(target)],
-            f"normalize {name} runtime path",
+            f"normalize {staged_name} runtime path",
         )
-        result[name] = target
+        if name in renames:
+            run_tool(
+                ["patchelf", "--set-soname", staged_name, str(target)],
+                f"rename {name} to {staged_name}",
+            )
+        else:
+            for old, new in sorted(renames.items()):
+                if old in selected:
+                    run_tool(
+                        ["patchelf", "--replace-needed", old, new, str(target)],
+                        f"point {staged_name} at {new}",
+                    )
+        result[staged_name] = target
     return result
 
 
 def inspect_staged_libraries(
-    paths: Mapping[str, Path], *, governed_runtime: bool = False
+    paths: Mapping[str, Path],
+    *,
+    governed_runtime: bool = False,
+    runtime_name: str = RUNTIME_SONAME,
 ) -> dict[str, dict[str, Any]]:
     result: dict[str, dict[str, Any]] = {}
     for name, path in sorted(paths.items()):
@@ -362,6 +405,11 @@ def inspect_staged_libraries(
         if RUNPATH not in runpaths:
             raise PackageError(
                 f"{name} does not resolve dependencies through {RUNPATH}"
+            )
+        if name == runtime_name and soname != runtime_name:
+            raise PackageError(
+                f"{name} carries soname {soname}; the pack's runtime must be "
+                f"found under its own name"
             )
         missing = sorted(
             dependency
@@ -400,9 +448,9 @@ def inspect_staged_libraries(
             raise PackageError(
                 "ORT accelerator entrypoint must explicitly load its governed runtime without a shared ORT link dependency"
             )
-    elif RUNTIME_SONAME not in entrypoint_needs:
+    elif runtime_name not in entrypoint_needs:
         raise PackageError(
-            f"ORT accelerator entrypoint must link the pack-local {RUNTIME_SONAME}"
+            f"ORT accelerator entrypoint must link the pack-local {runtime_name}"
         )
     return result
 
@@ -514,7 +562,11 @@ def build_entries(
     zlib_license: bytes,
     tensorrt_license_dir: Path | None,
     runtime_distributions: Mapping[str, Mapping[str, Any]],
+    renames: Mapping[str, str] | None = None,
 ) -> dict[str, PackEntry]:
+    """`staged`, `inspections` and `candidates` are keyed by the name a
+    library has in the pack; `renames` maps official names to those."""
+    renames = dict(renames or {})
     binary_entries = {
         name: PackEntry.from_path(path) for name, path in sorted(staged.items())
     }
@@ -551,7 +603,8 @@ def build_entries(
                 name: {
                     "archive_member": GPU_RUNTIME_FILES[name].member,
                     "upstream_sha256": GPU_RUNTIME_FILES[name].sha256,
-                    "packaged_sha256": inspections[name]["sha256"],
+                    "packaged_as": renames.get(name, name),
+                    "packaged_sha256": inspections[renames.get(name, name)]["sha256"],
                 }
                 for name in profile.ort_libraries
             },
@@ -590,6 +643,10 @@ def build_entries(
                 str(component) for component in MAX_GLIBC_VERSION
             ),
             "runtime_path_normalization": "patchelf --set-rpath $ORIGIN",
+            "renamed_libraries": {
+                old: {"name": new, "patch": "patchelf --set-soname, --replace-needed"}
+                for old, new in sorted(renames.items())
+            },
         },
         "libraries": {
             name: {
@@ -895,20 +952,25 @@ def create_pack(
     checksum_path = output_dir / f"{filename}.sha256"
     signature_path = output_dir / f"{filename}.sig"
     with tempfile.TemporaryDirectory(prefix=f"kapsl-ort-{profile.name}-") as temporary:
+        renames = runtime_renames(profile)
         staged = stage_and_normalize(
             candidates,
             selected,
             Path(temporary) / "normalized",
             consume_sources=consume_input_libraries,
+            renames=renames,
         )
         inspections = inspect_staged_libraries(
-            staged, governed_runtime=profile.governed_runtime
+            staged,
+            governed_runtime=profile.governed_runtime,
+            runtime_name=renames.get(RUNTIME_SONAME, RUNTIME_SONAME),
         )
         entries = build_entries(
             profile=profile,
             staged=staged,
             inspections=inspections,
-            candidates=candidates,
+            candidates={renames.get(name, name): candidates[name] for name in selected},
+            renames=renames,
             repository_root=repository_root,
             source_commit=source_commit,
             source_date_epoch=source_date_epoch,
