@@ -30,7 +30,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "scoped-provider-runtime")]
 pub(crate) mod provider;
-#[cfg(all(test, kapsl_ort_refusal_throws))]
+// These tests run ONNX Runtime inside the test binary. A build for the scoped
+// provider runtime has none: it loads the runtime of a pack when a model loads.
+#[cfg(all(
+    test,
+    kapsl_ort_refusal_throws,
+    not(feature = "scoped-provider-runtime")
+))]
 mod refusal_tests;
 
 pub(crate) const USE_ENV_ALLOCATORS_KEY: &str = "session.use_env_allocators";
