@@ -189,8 +189,10 @@ engine. Before Kapsl 0.3.4 a CPU pack loaded first gave the GPU pack the CPU bui
 Things in the official libraries outside the allocator's control:
 
 - TensorRT allocates an output whose shape depends on the data itself;
-- an allocation that the engine refuses reaches some ORT kernels as a null
-  pointer instead of an error;
+- an allocation that the engine refuses reaches some ORT kernels of the
+  TensorRT pack as a null pointer instead of an error. In the CUDA pack it
+  raises `std::bad_alloc`, which ORT reports as the error of that run; this is
+  tested with ORT on the CPU and not yet on a GPU;
 - the CUDA and TensorRT packs in one process would still share
   `libonnxruntime_providers_shared.so`, which ORT loads with global symbols.
 

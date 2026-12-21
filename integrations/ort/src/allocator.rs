@@ -30,6 +30,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "scoped-provider-runtime")]
 pub(crate) mod provider;
+#[cfg(all(test, kapsl_ort_refusal_throws))]
+mod refusal_tests;
 
 pub(crate) const USE_ENV_ALLOCATORS_KEY: &str = "session.use_env_allocators";
 
@@ -301,11 +303,89 @@ struct AllocatorState {
     inner: Arc<Mutex<AllocatorInner>>,
 }
 
+/// Decides one allocation: a pointer, or null to refuse it.
+type AllocateFn =
+    unsafe extern "system" fn(this_: *mut ort_sys::OrtAllocator, size: usize) -> *mut c_void;
+type FreeFn = unsafe extern "system" fn(this_: *mut ort_sys::OrtAllocator, pointer: *mut c_void);
+type InfoFn =
+    unsafe extern "system" fn(this_: *const ort_sys::OrtAllocator) -> *const ort_sys::OrtMemoryInfo;
+
+// allocator/refusal.cpp. ONNX Runtime calls these two. Rust only puts them in
+// the table and never calls them, because they throw.
+#[cfg(kapsl_ort_refusal_throws)]
+extern "system" {
+    fn kapsl_ort_alloc_or_throw(this_: *mut ort_sys::OrtAllocator, size: usize) -> *mut c_void;
+    fn kapsl_ort_reserve_or_throw(this_: *const ort_sys::OrtAllocator, size: usize) -> *mut c_void;
+}
+
+// allocator/refusal.cpp finds `RefusableOrtAllocator::allocate` by this size.
+const _: () = assert!(
+    std::mem::size_of::<ort_sys::OrtAllocator>() == 5 * std::mem::size_of::<usize>(),
+    "OrtAllocator is a version number and four functions"
+);
+
+/// The allocator table ONNX Runtime is handed, with the function that
+/// decides an allocation behind it.
+///
+/// ONNX Runtime expects a refused allocation as a C++ exception: its own
+/// allocators throw, and the run that asked ends with an error. Many of its
+/// kernels use a null pointer without a check. Where the build sets
+/// `kapsl_ort_refusal_throws` (build.rs), `Alloc` and `Reserve` are the C++
+/// functions of allocator/refusal.cpp, which call `allocate` and throw
+/// `std::bad_alloc` when it returns null. Elsewhere a refusal stays a null
+/// pointer.
 #[repr(C)]
-struct HostOrtAllocator {
+struct RefusableOrtAllocator {
     // MUST remain first: ORT retains a pointer to this vtable and callbacks
     // cast it back to the containing allocation.
     ort: ort_sys::OrtAllocator,
+    // MUST remain second: allocator/refusal.cpp reads it at this offset.
+    allocate: AllocateFn,
+}
+
+impl RefusableOrtAllocator {
+    fn new(allocate: AllocateFn, free: FreeFn, info: InfoFn) -> Self {
+        Self {
+            ort: ort_sys::OrtAllocator {
+                version: ORT_ALLOCATOR_ABI_VERSION,
+                #[cfg(kapsl_ort_refusal_throws)]
+                Alloc: Some(kapsl_ort_alloc_or_throw),
+                #[cfg(not(kapsl_ort_refusal_throws))]
+                Alloc: Some(allocate),
+                Free: Some(free),
+                Info: Some(info),
+                #[cfg(kapsl_ort_refusal_throws)]
+                Reserve: Some(kapsl_ort_reserve_or_throw),
+                #[cfg(not(kapsl_ort_refusal_throws))]
+                Reserve: Some(reserve_or_null),
+            },
+            allocate,
+        }
+    }
+}
+
+/// `Reserve` where a refusal stays a null pointer: the same path as `Alloc`.
+#[cfg(not(kapsl_ort_refusal_throws))]
+unsafe extern "system" fn reserve_or_null(
+    this_: *const ort_sys::OrtAllocator,
+    size: usize,
+) -> *mut c_void {
+    if this_.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: ORT passes the registered table, which is the first field of a
+    // pinned RefusableOrtAllocator, and `allocate` takes that same pointer.
+    unsafe {
+        let allocate = (*this_.cast::<RefusableOrtAllocator>()).allocate;
+        allocate(this_.cast_mut(), size)
+    }
+}
+
+#[repr(C)]
+struct HostOrtAllocator {
+    // MUST remain first: ORT retains a pointer to this table and callbacks
+    // cast it back to the containing allocation.
+    table: RefusableOrtAllocator,
     state: AllocatorState,
 }
 
@@ -436,6 +516,7 @@ fn free_scoped(state: &Mutex<AllocatorInner>, pointer: *mut c_void) {
     }
 }
 
+/// The governed allocator's [`AllocateFn`]. Null when the host refuses.
 unsafe extern "system" fn host_alloc(
     this_: *mut ort_sys::OrtAllocator,
     size: usize,
@@ -472,14 +553,6 @@ unsafe extern "system" fn host_info(
     // SAFETY: ORT passes the registered, registry-pinned vtable pointer.
     let state = unsafe { &(*(this_.cast::<HostOrtAllocator>())).state };
     state.memory_info.ptr()
-}
-
-unsafe extern "system" fn host_reserve(
-    this_: *const ort_sys::OrtAllocator,
-    size: usize,
-) -> *mut c_void {
-    // Reserve uses the same governed allocation path as Alloc.
-    unsafe { host_alloc(this_.cast_mut(), size) }
 }
 
 struct Registration {
@@ -586,13 +659,7 @@ pub(crate) fn register_client(
     let mut clients = HashMap::new();
     clients.insert(client, callbacks);
     let mut allocator = Box::new(HostOrtAllocator {
-        ort: ort_sys::OrtAllocator {
-            version: ORT_ALLOCATOR_ABI_VERSION,
-            Alloc: Some(host_alloc),
-            Free: Some(host_free),
-            Info: Some(host_info),
-            Reserve: Some(host_reserve),
-        },
+        table: RefusableOrtAllocator::new(host_alloc, host_free, host_info),
         state: AllocatorState {
             memory_info,
             device_id,
@@ -603,8 +670,9 @@ pub(crate) fn register_client(
         },
     });
     // SAFETY: the Box pins the allocator until successful unregistration.
-    let status =
-        unsafe { (ort::api().RegisterAllocator)(environment.ptr().cast_mut(), &mut allocator.ort) };
+    let status = unsafe {
+        (ort::api().RegisterAllocator)(environment.ptr().cast_mut(), &mut allocator.table.ort)
+    };
     status_to_result(status).map_err(|error| format!("ORT RegisterAllocator failed: {error}"))?;
     #[cfg(feature = "scoped-provider-runtime")]
     let provider_allocator =
