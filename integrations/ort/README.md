@@ -118,7 +118,15 @@ the adapter never substitutes the CPU provider.
 Stateless CUDA/TensorRT sessions use one intra-op CPU thread. Execution stays on
 the accelerator, while request concurrency comes from the adapter's session
 pool. This prevents idle ORT CPU workers from consuming the engine's CPU budget
-for every prewarmed session. CPU packs retain their existing threading policy.
+for every prewarmed session.
+
+`onnx_tuning.intra_op_threads` sets the intra-op thread count of every session
+a CPU pack opens for a stateless model. The adapter opens up to
+`peak_concurrency_hint` sessions and each has a thread pool of its own, so the
+count applies to each session, not to the model as a whole. Without it each
+session keeps ONNX Runtime's default of one thread per physical core. CUDA and
+TensorRT sessions keep their one thread.
+
 A host-only regression counts actual ORT worker creation across four sessions
 per profile and verifies tensor output without registering a GPU provider.
 
