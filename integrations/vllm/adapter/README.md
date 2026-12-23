@@ -20,6 +20,23 @@ cache, asks the engine for that memory over the KV control socket (KV ABI 1.7,
 what it was granted. A load the engine has no memory for fails with
 `resource_exhausted`. `legacy_fraction` asks for no grant.
 
+## Elastic KV
+
+On one GPU with `kv_cache.mode: auto` the pool is elastic: the engine grows and
+shrinks it while vLLM serves. It starts at the size a fixed pool has and never
+grows past it, unless the package sets `maximum_concurrency`.
+
+| `metadata.serving.kv.live_resize` | Pool |
+|---|---|
+| not set | elastic on one GPU; fixed on several, with `kv_cache.min_bytes` or `strict: true`, in the other modes, and for a connector that needs `--no-async-scheduling` to resize |
+| `true` or an object | elastic; a model that cannot have one is refused |
+| `false` | fixed |
+
+A model that cannot have the elastic pool it would get by default is started
+with a fixed one, and the adapter's log says why. That covers what is found
+before vLLM starts: a cache layout vLLM cannot change, or a GPU that cannot map
+memory in pieces.
+
 ## Package
 
 ```bash

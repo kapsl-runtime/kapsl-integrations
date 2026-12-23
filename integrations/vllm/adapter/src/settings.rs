@@ -12,6 +12,8 @@ use std::time::Duration;
 use kapsl_managed_adapter::kv::KvLiveResize;
 use serde_json::Value;
 
+use crate::environment::ConnectorCapabilities;
+
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// Compiled launches capture CUDA graphs first, so they start slower.
 pub const DEFAULT_COMPILED_STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
@@ -135,14 +137,8 @@ impl VllmSettings {
                 gpu_memory_utilization: utilization,
             };
         } else if let Some(raw) = kv_cache {
-            let (policy, fraction, live_resize) = parse_kv_cache_policy(raw)?;
+            let (policy, fraction) = parse_kv_cache_policy(raw)?;
             settings.kv_cache_policy = policy;
-            if live_resize.is_some() {
-                warnings.push(format!(
-                    "{PATH}.kv_cache.live_resize is the 0.3.2 spelling of elastic KV and a later release stops reading it; use metadata.serving.kv.live_resize"
-                ));
-            }
-            settings.live_resize = live_resize;
             if let Some(utilization) = fraction {
                 settings.gpu_memory_utilization = utilization;
             }
@@ -229,16 +225,27 @@ impl VllmSettings {
 
     /// Take elastic KV as the engine set it for this model: the package's
     /// `metadata.serving.kv.live_resize`, which arrives with the KV
-    /// connection. It stands over `kv_cache.live_resize`, the 0.3.2
-    /// spelling, which the engine reads too and passes on the same way.
+    /// connection.
     ///
-    /// vLLM reserves the address range of its KV pool at launch, so it
-    /// needs `maximum_concurrency`.
-    pub fn take_engine_live_resize(&mut self, engine: &KvLiveResize) -> Result<(), String> {
-        let maximum_concurrency = engine.maximum_concurrency.ok_or_else(|| {
-            "vLLM needs metadata.serving.kv.live_resize.maximum_concurrency: the most requests at once its KV pool may grow to hold"
-                .to_string()
-        })?;
+    /// vLLM reserves the address range of its KV pool at launch. Without a
+    /// `maximum_concurrency` the range holds the target concurrency: the
+    /// pool starts at the size a fixed one has, and never grows past it.
+    /// `engine_target` is the target for a package that sets none.
+    pub fn take_engine_live_resize(
+        &mut self,
+        engine: &KvLiveResize,
+        engine_target: usize,
+    ) -> Result<(), String> {
+        let package_target = match &self.kv_cache_policy {
+            KvCachePolicy::Auto {
+                target_concurrency, ..
+            } => *target_concurrency,
+            _ => None,
+        };
+        let maximum_concurrency = engine
+            .maximum_concurrency
+            .or(package_target)
+            .unwrap_or(engine_target);
         let percent = |value: Option<u64>, default: usize| {
             value.map_or(default, |value| {
                 usize::try_from(value).unwrap_or(usize::MAX)
@@ -261,6 +268,24 @@ impl VllmSettings {
             ),
         });
         self.validate_launch_policy()
+    }
+
+    /// Whether the KV pool is elastic for a package that does not say: on
+    /// one GPU, with automatic sizing, for a connector that keeps vLLM's
+    /// async scheduling. `min_bytes` and `strict` ask for memory the model
+    /// can count on, which an elastic pool gives back while it is idle, so
+    /// with either the pool keeps its size.
+    pub fn elastic_by_default(&self, devices: usize, connector: ConnectorCapabilities) -> bool {
+        devices == 1
+            && connector.live_resize_async_scheduling
+            && matches!(
+                self.kv_cache_policy,
+                KvCachePolicy::Auto {
+                    min_bytes: None,
+                    strict: false,
+                    ..
+                }
+            )
     }
 
     fn validate_launch_policy(&self) -> Result<(), String> {
@@ -325,11 +350,16 @@ fn parse_gpu_memory_utilization(raw: &Value, path: &str) -> Result<f64, String> 
     Ok(utilization)
 }
 
-type KvCacheParts = (KvCachePolicy, Option<f64>, Option<LiveResizeSettings>);
-
-fn parse_kv_cache_policy(raw: &Value) -> Result<KvCacheParts, String> {
+/// The policy, and the fraction a legacy_fraction policy names.
+fn parse_kv_cache_policy(raw: &Value) -> Result<(KvCachePolicy, Option<f64>), String> {
     let path = format!("{PATH}.kv_cache");
     let fields = object(raw, &path)?;
+    // The 0.3.2 spelling, which Kapsl 0.3.3 still honoured with a warning.
+    if fields.contains_key("live_resize") {
+        return Err(format!(
+            "{path}.live_resize was removed in Kapsl 0.3.4; turn elastic KV on or off with metadata.serving.kv.live_resize"
+        ));
+    }
     let mode = fields
         .get("mode")
         .and_then(Value::as_str)
@@ -342,7 +372,6 @@ fn parse_kv_cache_policy(raw: &Value) -> Result<KvCacheParts, String> {
             "min_bytes",
             "max_bytes",
             "strict",
-            "live_resize",
         ],
         "fixed" => &["mode", "bytes"],
         "legacy_fraction" => &["mode", "gpu_memory_utilization"],
@@ -390,11 +419,6 @@ fn parse_kv_cache_policy(raw: &Value) -> Result<KvCacheParts, String> {
                 })
                 .transpose()?
                 .unwrap_or(false);
-            let live_resize = fields
-                .get("live_resize")
-                .map(parse_live_resize_settings)
-                .transpose()?
-                .flatten();
             Ok((
                 KvCachePolicy::Auto {
                     target_concurrency,
@@ -404,7 +428,6 @@ fn parse_kv_cache_policy(raw: &Value) -> Result<KvCacheParts, String> {
                     strict,
                 },
                 None,
-                live_resize,
             ))
         }
         "fixed" => {
@@ -412,7 +435,7 @@ fn parse_kv_cache_policy(raw: &Value) -> Result<KvCacheParts, String> {
                 .get("bytes")
                 .ok_or_else(|| format!("{path}.bytes is required when mode is fixed"))
                 .and_then(|raw| parse_positive_usize(raw, &format!("{path}.bytes")))?;
-            Ok((KvCachePolicy::Fixed { bytes }, None, None))
+            Ok((KvCachePolicy::Fixed { bytes }, None))
         }
         _ => {
             let utilization = fields
@@ -427,74 +450,9 @@ fn parse_kv_cache_policy(raw: &Value) -> Result<KvCacheParts, String> {
                     gpu_memory_utilization: utilization,
                 },
                 Some(utilization),
-                None,
             ))
         }
     }
-}
-
-fn parse_live_resize_settings(raw: &Value) -> Result<Option<LiveResizeSettings>, String> {
-    let path = format!("{PATH}.kv_cache.live_resize");
-    let fields = object(raw, &path)?;
-    let allowed = [
-        "enabled",
-        "maximum_concurrency",
-        "grow_utilization_percent",
-        "shrink_utilization_percent",
-        "shrink_idle_seconds",
-    ];
-    if let Some(key) = fields.keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(format!("{path}.{key} is not supported"));
-    }
-    let enabled = fields
-        .get("enabled")
-        .map(|raw| {
-            raw.as_bool()
-                .ok_or_else(|| format!("{path}.enabled must be a boolean"))
-        })
-        .transpose()?
-        .unwrap_or(true);
-    if !enabled {
-        if fields.len() != 1 {
-            return Err(format!(
-                "{path} cannot configure resize thresholds when enabled is false"
-            ));
-        }
-        return Ok(None);
-    }
-    let maximum_concurrency = fields
-        .get("maximum_concurrency")
-        .ok_or_else(|| format!("{path}.maximum_concurrency is required when enabled"))
-        .and_then(|raw| parse_positive_usize(raw, &format!("{path}.maximum_concurrency")))?;
-    let grow_utilization_percent = fields
-        .get("grow_utilization_percent")
-        .map(|raw| parse_positive_usize(raw, &format!("{path}.grow_utilization_percent")))
-        .transpose()?
-        .unwrap_or(DEFAULT_KV_GROW_UTILIZATION_PERCENT);
-    let shrink_utilization_percent = fields
-        .get("shrink_utilization_percent")
-        .map(|raw| parse_usize(raw, &format!("{path}.shrink_utilization_percent")))
-        .transpose()?
-        .unwrap_or(DEFAULT_KV_SHRINK_UTILIZATION_PERCENT);
-    if grow_utilization_percent > 100 || shrink_utilization_percent >= grow_utilization_percent {
-        return Err(format!(
-            "{path} requires 0 <= shrink_utilization_percent < grow_utilization_percent <= 100"
-        ));
-    }
-    let shrink_idle_seconds = fields
-        .get("shrink_idle_seconds")
-        .map(|raw| parse_positive_usize(raw, &format!("{path}.shrink_idle_seconds")))
-        .transpose()?
-        .unwrap_or(DEFAULT_KV_SHRINK_IDLE_SECONDS as usize);
-    if shrink_idle_seconds > 3600 {
-        return Err(format!("{path}.shrink_idle_seconds must not exceed 3600"));
-    }
-    Ok(Some(LiveResizeSettings {
-        maximum_concurrency,
-        grow_utilization_percent,
-        shrink_utilization_percent,
-        shrink_idle: Duration::from_secs(shrink_idle_seconds as u64),
-    }))
 }
 
 fn parse_usize(raw: &Value, path: &str) -> Result<usize, String> {

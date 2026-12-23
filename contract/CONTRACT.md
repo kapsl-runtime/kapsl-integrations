@@ -11,9 +11,9 @@ what every backend must do on top of them, whichever one it uses.
 
 | Part | Defined by |
 |---|---|
-| Native transport, C function table `kapsl_backend_v1` | `kapsl-backend-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-backend-abi/README.md), `include/kapsl_backend_v1.h`) |
-| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.1 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-managed-abi/README.md)) |
-| KV participation and the `kapsl-kv-native` host extension | `kapsl-kv-abi` 0.6 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-kv-abi/README.md)) |
+| Native transport, C function table `kapsl_backend_v1` | `kapsl-backend-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-backend-abi/README.md), `include/kapsl_backend_v1.h`) |
+| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.1 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-managed-abi/README.md)) |
+| KV participation and the `kapsl-kv-native` host extension | `kapsl-kv-abi` 0.6 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-kv-abi/README.md)) |
 | Tensor requests, results and reports | `kapsl-engine-api` 0.3 (JSON representations) |
 | The pack manifest | [`schema/backend-pack.v1.json`](schema/backend-pack.v1.json) in this directory |
 
@@ -214,7 +214,8 @@ aliases. An operator may override single settings at load time.
   devices it assigned. Those come from the engine only.
 
 Settings the engine itself acts on are not backend settings. Elastic KV, for
-example, is turned on with `metadata.serving.kv.live_resize` for any backend.
+example, is turned on or off with `metadata.serving.kv.live_resize` for any
+backend.
 
 ## 5. Requests
 
@@ -223,6 +224,12 @@ example, is turned on with `metadata.serving.kv.live_resize` for any backend.
 - Batch results keep the input order and the request ids.
 - The engine calls inference concurrently only when the manifest declares
   `concurrent_inference`. Cancellation is callable concurrently in any case.
+- A backend that declares `concurrent_inference` *must* also answer its reports
+  while inference runs: planned request memory, actual memory, metrics, model
+  info, batching policy, and KV capabilities and topology. The engine asks for
+  some of them before it sends each request, so a report *must not* wait for a
+  running request to end. Engines before 0.3.4 held the reports of a native
+  pack back until its running requests had ended.
 - **cancel** names live request ids. It returns once that work is quiet. Every
   cancelled request still ends with its own terminal response. Cancelling a
   finished request succeeds; cancelling an unknown id fails.
@@ -284,13 +291,19 @@ implements the KV reports.
 - Out of process, the backend registers as a KV participant over the
   connection the engine passes at initialize (`kv_connection`), and follows the
   registration, lease, resize and detach rules of `kapsl-kv-abi`.
-- When the model package turns elastic KV on
-  (`metadata.serving.kv.live_resize`), `kv_connection` carries `live_resize`:
-  an object with the engine's thresholds and, when the package names it,
-  `maximum_concurrency`, the most requests at once the pool may grow to hold.
-  The backend then registers a pool the engine can resize, and the engine
-  resizes it. A backend that cannot answers initialize with "unsupported".
-  It *must not* ignore the switch.
+- Elastic KV is a pool the engine grows and shrinks while the model serves.
+  `kv_connection.live_resize` carries what the model package says about it
+  (`metadata.serving.kv.live_resize`):
+  - An object when the package turns it on, with the engine's thresholds and,
+    when the package names it, `maximum_concurrency`, the most requests at
+    once the pool may grow to hold. The backend then registers a pool the
+    engine can resize. A backend that cannot answers initialize with
+    "unsupported". It *must not* ignore the switch.
+  - `false` when the package turns it off. The backend *must not* register a
+    pool the engine can resize.
+  - Absent when the package does not say. The backend chooses, and what it
+    registers tells the engine. The engine resizes a pool that can be resized
+    with its default thresholds.
 - In process, the backend asks the host for the `kapsl-kv-native` extension
   and maps the engine's KV pool through it.
 - KV contents never travel in inference messages.

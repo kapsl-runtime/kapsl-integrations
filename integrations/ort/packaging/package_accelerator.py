@@ -16,17 +16,22 @@ import sys
 import tarfile
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from fetch_ort_gpu_runtime import (
+    GPU_RUNTIME_ARCHIVE_SHA256,
+    GPU_RUNTIME_ARCHIVE_URL,
+    GPU_RUNTIME_FILES,
+)
 from fetch_ort_notices import (
     NOTICE_SHA256,
     ORT_RUNTIME_VERSION,
     NoticeFetchError,
     validate_notice,
 )
-from governed_runtime import runtime_names
+from governed_runtime import PROVENANCE_NAME, runtime_names
 from governed_runtime import verify as verify_governed_runtime
 from package_cpu import (
     ADAPTER_ABI,
@@ -40,6 +45,7 @@ from package_cpu import (
     PLATFORM,
     PROVENANCE_PATH,
     RUNTIME_ABI,
+    RUNTIME_SONAME,
     RUNTIME_VERSION,
     RUST_TOOLCHAIN,
     SCHEMA_VERSION,
@@ -71,6 +77,7 @@ class AcceleratorProfile:
     feature: str
     accelerator: str
     ort_libraries: tuple[str, ...]
+    governed_runtime: bool = False
 
 
 PROFILES: Mapping[str, AcceleratorProfile] = {
@@ -78,15 +85,55 @@ PROFILES: Mapping[str, AcceleratorProfile] = {
         name="cuda12",
         feature="profile-cuda12",
         accelerator="cuda",
-        ort_libraries=tuple(runtime_names("cuda12").values()),
+        ort_libraries=(
+            RUNTIME_SONAME,
+            "libonnxruntime_providers_shared.so",
+            "libonnxruntime_providers_cuda.so",
+        ),
     ),
     "tensorrt10": AcceleratorProfile(
         name="tensorrt10",
         feature="profile-tensorrt10",
         accelerator="tensorrt",
-        ort_libraries=tuple(runtime_names("tensorrt10").values()),
+        ort_libraries=(
+            RUNTIME_SONAME,
+            "libonnxruntime_providers_shared.so",
+            "libonnxruntime_providers_cuda.so",
+            "libonnxruntime_providers_tensorrt.so",
+        ),
     ),
 }
+
+
+def private_runtime_name(profile_name: str) -> str:
+    """The name the official ONNX Runtime core takes inside a GPU pack.
+
+    Every pack of the official runtime would call it libonnxruntime.so.1, and
+    the dynamic loader keeps one object per name in a process. With the CPU
+    pack loaded first, the GPU pack got the CPU build and no CUDA execution
+    provider (kapsl-engine#539). A name of the profile's own lets the packs
+    share one engine. The CPU pack keeps the official name.
+    """
+    return f"libonnxruntime_kapsl_{profile_name}.so.1"
+
+
+def runtime_renames(profile: AcceleratorProfile) -> dict[str, str]:
+    """Libraries the pack carries under another name: the official core
+    runtime, under the profile's own. The source-built runtime has private
+    names already."""
+    if profile.governed_runtime:
+        return {}
+    return {RUNTIME_SONAME: private_runtime_name(profile.name)}
+
+
+def with_governed_runtime(profile: AcceleratorProfile) -> AcceleratorProfile:
+    """The same profile on the source-built runtime of ../runtime/README.md."""
+    return replace(
+        profile,
+        feature=f"{profile.feature},scoped-provider-runtime",
+        ort_libraries=tuple(runtime_names(profile.name).values()),
+        governed_runtime=True,
+    )
 
 
 def accelerator_requirements(profile: AcceleratorProfile) -> dict[str, Any]:
@@ -180,15 +227,31 @@ def runtime_library_paths(directory: Path, origin: str) -> list[CandidateLibrary
 def verified_ort_libraries(
     directory: Path, profile: AcceleratorProfile
 ) -> list[CandidateLibrary]:
-    manifest = verify_governed_runtime(directory, profile.name)
-    return [
-        CandidateLibrary(
-            (directory / name).absolute(),
-            "onnx-runtime",
-            manifest["files"][name]["sha256"],
-        )
-        for name in profile.ort_libraries
-    ]
+    if profile.governed_runtime:
+        manifest = verify_governed_runtime(directory, profile.name)
+        return [
+            CandidateLibrary(
+                (directory / name).absolute(),
+                "onnx-runtime",
+                manifest["files"][name]["sha256"],
+            )
+            for name in profile.ort_libraries
+        ]
+    result: list[CandidateLibrary] = []
+    for name in profile.ort_libraries:
+        expected = GPU_RUNTIME_FILES[name]
+        path = directory / name
+        if not path.is_file() or path.is_symlink():
+            raise PackageError(f"official ONNX Runtime GPU library is missing: {path}")
+        size = path.stat().st_size
+        digest = sha256_file(path)
+        if size != expected.size or digest != expected.sha256:
+            raise PackageError(
+                f"official ONNX Runtime GPU library {name} is not the pinned "
+                f"release object: size={size}, sha256={digest}"
+            )
+        result.append(CandidateLibrary(path.absolute(), "onnx-runtime", digest))
+    return result
 
 
 def merge_candidates(
@@ -292,25 +355,49 @@ def stage_and_normalize(
     destination: Path,
     *,
     consume_sources: bool = False,
+    renames: Mapping[str, str] | None = None,
 ) -> dict[str, Path]:
+    """Copy the selected libraries, resolving their dependencies through the
+    pack. A library in `renames` is staged under its new name and soname, and
+    every other library that needs it is pointed at that name. The result is
+    keyed by staged name."""
+    renames = dict(renames or {})
     destination.mkdir(parents=True, exist_ok=False)
     result: dict[str, Path] = {}
     for name in sorted(selected):
         source = candidates[name].path
-        target = destination / name
+        staged_name = renames.get(name, name)
+        target = destination / staged_name
         shutil.copyfile(source, target)
         if consume_sources:
             source.unlink()
         os.chmod(target, 0o700)
         run_tool(
             ["patchelf", "--set-rpath", RUNPATH, str(target)],
-            f"normalize {name} runtime path",
+            f"normalize {staged_name} runtime path",
         )
-        result[name] = target
+        if name in renames:
+            run_tool(
+                ["patchelf", "--set-soname", staged_name, str(target)],
+                f"rename {name} to {staged_name}",
+            )
+        else:
+            for old, new in sorted(renames.items()):
+                if old in selected:
+                    run_tool(
+                        ["patchelf", "--replace-needed", old, new, str(target)],
+                        f"point {staged_name} at {new}",
+                    )
+        result[staged_name] = target
     return result
 
 
-def inspect_staged_libraries(paths: Mapping[str, Path]) -> dict[str, dict[str, Any]]:
+def inspect_staged_libraries(
+    paths: Mapping[str, Path],
+    *,
+    governed_runtime: bool = False,
+    runtime_name: str = RUNTIME_SONAME,
+) -> dict[str, dict[str, Any]]:
     result: dict[str, dict[str, Any]] = {}
     for name, path in sorted(paths.items()):
         inspect_elf_header(path, name)
@@ -318,6 +405,11 @@ def inspect_staged_libraries(paths: Mapping[str, Path]) -> dict[str, dict[str, A
         if RUNPATH not in runpaths:
             raise PackageError(
                 f"{name} does not resolve dependencies through {RUNPATH}"
+            )
+        if name == runtime_name and soname != runtime_name:
+            raise PackageError(
+                f"{name} carries soname {soname}; the pack's runtime must be "
+                f"found under its own name"
             )
         missing = sorted(
             dependency
@@ -333,7 +425,9 @@ def inspect_staged_libraries(paths: Mapping[str, Path]) -> dict[str, dict[str, A
             "soname": soname,
             "needed_libraries": needed,
             "maximum_required_glibc": inspect_glibc_contract(
-                path, name, allow_dependency_free=name != ENTRYPOINT
+                path,
+                name,
+                allow_dependency_free=governed_runtime and name != ENTRYPOINT,
             ),
             "runpath": RUNPATH,
         }
@@ -345,12 +439,18 @@ def inspect_staged_libraries(paths: Mapping[str, Path]) -> dict[str, dict[str, A
         raise PackageError(
             "ORT accelerator entrypoint does not export kapsl_backend_v1"
         )
-    if any(
-        name.startswith(("libonnxruntime", "libkapsl_ort_"))
-        for name in result[ENTRYPOINT]["needed_libraries"]
-    ):
+    entrypoint_needs = result[ENTRYPOINT]["needed_libraries"]
+    if governed_runtime:
+        if any(
+            name.startswith(("libonnxruntime", "libkapsl_ort_"))
+            for name in entrypoint_needs
+        ):
+            raise PackageError(
+                "ORT accelerator entrypoint must explicitly load its governed runtime without a shared ORT link dependency"
+            )
+    elif runtime_name not in entrypoint_needs:
         raise PackageError(
-            "ORT accelerator entrypoint must explicitly load its governed runtime without a shared ORT link dependency"
+            f"ORT accelerator entrypoint must link the pack-local {runtime_name}"
         )
     return result
 
@@ -462,7 +562,11 @@ def build_entries(
     zlib_license: bytes,
     tensorrt_license_dir: Path | None,
     runtime_distributions: Mapping[str, Mapping[str, Any]],
+    renames: Mapping[str, str] | None = None,
 ) -> dict[str, PackEntry]:
+    """`staged`, `inspections` and `candidates` are keyed by the name a
+    library has in the pack; `renames` maps official names to those."""
+    renames = dict(renames or {})
     binary_entries = {
         name: PackEntry.from_path(path) for name, path in sorted(staged.items())
     }
@@ -479,15 +583,32 @@ def build_entries(
         "accelerator_requirements": accelerator_requirements(profile),
         **common_pack_contract(True),
     }
-    runtime_files = {
-        name: {
-            "build_sha256": runtime_distributions["onnx-runtime"]["files"][name][
-                "sha256"
-            ],
-            "packaged_sha256": inspections[name]["sha256"],
+    if profile.governed_runtime:
+        built = runtime_distributions["onnx-runtime"]["files"]
+        onnx_runtime_source: dict[str, Any] = {
+            "governance_version": 1,
+            "files": {
+                name: {
+                    "build_sha256": built[name]["sha256"],
+                    "packaged_sha256": inspections[name]["sha256"],
+                }
+                for name in profile.ort_libraries
+            },
         }
-        for name in profile.ort_libraries
-    }
+    else:
+        onnx_runtime_source = {
+            "distribution_url": GPU_RUNTIME_ARCHIVE_URL,
+            "distribution_sha256": GPU_RUNTIME_ARCHIVE_SHA256,
+            "official_files": {
+                name: {
+                    "archive_member": GPU_RUNTIME_FILES[name].member,
+                    "upstream_sha256": GPU_RUNTIME_FILES[name].sha256,
+                    "packaged_as": renames.get(name, name),
+                    "packaged_sha256": inspections[renames.get(name, name)]["sha256"],
+                }
+                for name in profile.ort_libraries
+            },
+        }
     provenance = {
         "schema_version": 1,
         "source_repository": "https://github.com/kapsl-runtime/kapsl-integrations",
@@ -508,8 +629,7 @@ def build_entries(
             "version": ORT_RUNTIME_VERSION,
             "binding_crate": "ort",
             "binding_version": ORT_BINDING_VERSION,
-            "governance_version": 1,
-            "files": runtime_files,
+            **onnx_runtime_source,
         },
         "accelerator_runtime_distributions": dict(runtime_distributions),
         "build": {
@@ -523,6 +643,10 @@ def build_entries(
                 str(component) for component in MAX_GLIBC_VERSION
             ),
             "runtime_path_normalization": "patchelf --set-rpath $ORIGIN",
+            "renamed_libraries": {
+                old: {"name": new, "patch": "patchelf --set-soname, --replace-needed"}
+                for old, new in sorted(renames.items())
+            },
         },
         "libraries": {
             name: {
@@ -777,6 +901,11 @@ def create_pack(
     if source_date_epoch <= 0 or source_date_epoch > 0xFFFF_FFFF:
         raise PackageError("source-date-epoch must fit the gzip timestamp field")
 
+    # The source-built runtime always comes with its provenance record; the
+    # official GPU archive has none. Both are checked against their own pins.
+    if (ort_runtime_dir / PROVENANCE_NAME).exists():
+        profile = with_governed_runtime(profile)
+
     adapter = CandidateLibrary(
         library_path.resolve(), "adapter", sha256_file(library_path)
     )
@@ -788,8 +917,7 @@ def create_pack(
             raise PackageError("TensorRT profile requires a TensorRT runtime directory")
         tensorrt = runtime_library_paths(tensorrt_runtime_dir, "tensorrt")
     candidates = merge_candidates([[adapter], ort, cuda, tensorrt])
-    runtime_distributions = {
-        "onnx-runtime": verify_governed_runtime(ort_runtime_dir, profile.name),
+    runtime_distributions: dict[str, Mapping[str, Any]] = {
         "cuda": validate_runtime_provenance(
             cuda_runtime_provenance_path,
             "cuda",
@@ -800,6 +928,10 @@ def create_pack(
             },
         ),
     }
+    if profile.governed_runtime:
+        runtime_distributions["onnx-runtime"] = verify_governed_runtime(
+            ort_runtime_dir, profile.name
+        )
     if profile.name == "tensorrt10":
         if tensorrt_runtime_provenance_path is None:
             raise PackageError(
@@ -820,18 +952,25 @@ def create_pack(
     checksum_path = output_dir / f"{filename}.sha256"
     signature_path = output_dir / f"{filename}.sig"
     with tempfile.TemporaryDirectory(prefix=f"kapsl-ort-{profile.name}-") as temporary:
+        renames = runtime_renames(profile)
         staged = stage_and_normalize(
             candidates,
             selected,
             Path(temporary) / "normalized",
             consume_sources=consume_input_libraries,
+            renames=renames,
         )
-        inspections = inspect_staged_libraries(staged)
+        inspections = inspect_staged_libraries(
+            staged,
+            governed_runtime=profile.governed_runtime,
+            runtime_name=renames.get(RUNTIME_SONAME, RUNTIME_SONAME),
+        )
         entries = build_entries(
             profile=profile,
             staged=staged,
             inspections=inspections,
-            candidates=candidates,
+            candidates={renames.get(name, name): candidates[name] for name in selected},
+            renames=renames,
             repository_root=repository_root,
             source_commit=source_commit,
             source_date_epoch=source_date_epoch,

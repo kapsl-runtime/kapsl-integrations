@@ -118,7 +118,15 @@ the adapter never substitutes the CPU provider.
 Stateless CUDA/TensorRT sessions use one intra-op CPU thread. Execution stays on
 the accelerator, while request concurrency comes from the adapter's session
 pool. This prevents idle ORT CPU workers from consuming the engine's CPU budget
-for every prewarmed session. CPU packs retain their existing threading policy.
+for every prewarmed session.
+
+`onnx_tuning.intra_op_threads` sets the intra-op thread count of every session
+a CPU pack opens for a stateless model. The adapter opens up to
+`peak_concurrency_hint` sessions and each has a thread pool of its own, so the
+count applies to each session, not to the model as a whole. Without it each
+session keeps ONNX Runtime's default of one thread per physical core. CUDA and
+TensorRT sessions keep their one thread.
+
 A host-only regression counts actual ORT worker creation across four sessions
 per profile and verifies tensor output without registering a GPU provider.
 
@@ -177,11 +185,27 @@ another model's settings. Provider registration errors abort loading. The
 published SDK reapplies governed allocator use and disabled CPU fallback after
 provider configuration.
 
-Explicit profiles alone do not qualify TensorRT's internal allocations.
-The [integration-owned provider runtime](runtime/README.md) adds the scoped
-allocator bridge, strict CUDA placement and isolated runtime loading. Its full
-Linux build and governed GPU rerun remain unverified; accelerator artifact
-locks stay empty until reviewed immutable runtime artifacts are available.
+## Which ONNX Runtime the GPU packs carry
+
+Published CUDA and TensorRT packs carry Microsoft's official ONNX Runtime 1.23.2
+GPU libraries, pinned by size and SHA-256. Session memory still comes from the
+engine: ORT takes it from the governed environment allocator above. Each GPU pack
+carries the core library under a name of its own (`libonnxruntime_kapsl_cuda12.so.1`,
+`libonnxruntime_kapsl_tensorrt10.so.1`; soname and the adapter's link patched), so
+the CPU pack's `libonnxruntime.so.1` and a GPU pack load side by side in one
+engine. Before Kapsl 0.3.4 a CPU pack loaded first gave the GPU pack the CPU build.
+Things in the official libraries outside the allocator's control:
+
+- TensorRT allocates an output whose shape depends on the data itself;
+- an allocation that the engine refuses reaches some ORT kernels as a null
+  pointer instead of an error;
+- the CUDA and TensorRT packs in one process would still share
+  `libonnxruntime_providers_shared.so`, which ORT loads with global symbols.
+
+The [integration-owned provider runtime](runtime/README.md) is a patched build of
+ORT that closes these gaps. It has not been qualified on a GPU and its libraries
+are not released, so it is opt-in: the `scoped-provider-runtime` feature, and
+`KAPSL_ORT_GOVERNED_RUNTIME_ROOT` for packaging.
 
 ## Runtime topology
 
@@ -314,19 +338,20 @@ it from the same exact integrations commit used to build the candidate pack.
 
 The Linux x86_64 archives are assembled by the reproducible, fail-closed
 workflow in [`packaging/`](packaging/README.md). It verifies the ABI symbol and
-pack-local dynamic dependency closure, authenticates the official CPU runtime
-and reviewed source-built accelerator runtimes, includes Kapsl/ORT/Rust/NVIDIA/zlib notices and
-build provenance, enforces the GLIBC 2.35 compatibility ceiling, emits engine
-manifest templates, and can create detached domain-separated Ed25519 signatures
-without ever placing the private key in a pack.
+pack-local dynamic dependency closure, authenticates the official CPU and GPU
+runtimes, includes Kapsl/ORT/Rust/NVIDIA/zlib notices and build provenance,
+enforces the GLIBC 2.35 compatibility ceiling, emits engine manifest templates,
+and can create detached domain-separated Ed25519 signatures without ever placing
+the private key in a pack.
 
 A Rust dependency update can reuse a governed C++ runtime only when the
 artifact lock explicitly records the exact build and packaging Cargo manifest
 hashes as compatible. Every other native recipe hash, the runtime namespace,
 the original provenance hash and every library hash still must match. The
 `kapsl-llm` updates from `0.3.6` to `0.3.7`, to `0.3.11`, to `0.4.0` (together
-with `kapsl-core` `0.4.0`), to `0.4.1` and to `0.6.1` each have such a record;
-they leave the adapter version and all C++ build inputs unchanged.
+with `kapsl-core` `0.4.0`), to `0.4.1` and to `0.6.1`, and the change that made
+the runtime opt-in, each have such a record; they leave the adapter version and
+all C++ build inputs unchanged.
 
 ## Remaining migration gates
 

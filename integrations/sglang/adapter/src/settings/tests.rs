@@ -29,7 +29,6 @@ fn every_setting_is_read() {
     assert_eq!(settings.context_length, Some(4096));
     assert_eq!(settings.kv_pool_bytes, Some(1_000_000));
     assert_eq!(settings.startup_timeout, Duration::from_secs(60));
-    assert_eq!(settings.live_resize, None);
 }
 
 #[test]
@@ -47,52 +46,18 @@ fn an_unknown_or_out_of_range_setting_is_refused() {
 }
 
 #[test]
-fn live_resize_is_a_switch_or_a_policy() {
-    let on = parse(serde_json::json!({"live_resize": true})).unwrap();
-    assert_eq!(
-        on.live_resize,
-        Some(LiveResizePolicy {
-            grow_utilization_percent: 80,
-            shrink_utilization_percent: 25,
-            shrink_idle: Duration::from_secs(60),
-        })
-    );
-    assert_eq!(
-        parse(serde_json::json!({"live_resize": false}))
-            .unwrap()
-            .live_resize,
-        None
-    );
-    assert_eq!(
-        parse(serde_json::json!({"live_resize": {"enabled": false}}))
-            .unwrap()
-            .live_resize,
-        None
-    );
-    let tuned = parse(serde_json::json!({"live_resize": {
-        "grow_utilization_percent": 90,
-        "shrink_utilization_percent": 0,
-        "shrink_idle_seconds": 5,
-    }}))
-    .unwrap();
-    assert_eq!(
-        tuned.live_resize,
-        Some(LiveResizePolicy {
-            grow_utilization_percent: 90,
-            shrink_utilization_percent: 0,
-            shrink_idle: Duration::from_secs(5),
-        })
-    );
-    for refused in [
-        serde_json::json!({"live_resize": "yes"}),
-        serde_json::json!({"live_resize": {"enabled": false, "shrink_idle_seconds": 5}}),
-        serde_json::json!({"live_resize": {"grow_utilization_percent": 20}}),
-        serde_json::json!({"live_resize": {"grow_utilization_percent": 101}}),
-        serde_json::json!({"live_resize": {"shrink_idle_seconds": 3601}}),
-        serde_json::json!({"live_resize": {"maximum": 3}}),
-        serde_json::json!({"live_resize": true, "kv_pool_bytes": 1}),
+fn the_0_3_2_spelling_of_elastic_kv_is_refused_with_its_replacement() {
+    for value in [
+        serde_json::json!(true),
+        serde_json::json!(false),
+        serde_json::json!({"enabled": false}),
     ] {
-        assert!(parse(refused.clone()).is_err(), "{refused}");
+        let error = parse(serde_json::json!({ "live_resize": value })).unwrap_err();
+        assert!(
+            error.starts_with("metadata.serving.sglang.live_resize was removed")
+                && error.contains("metadata.serving.kv.live_resize"),
+            "{error}"
+        );
     }
 }
 

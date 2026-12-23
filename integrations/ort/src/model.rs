@@ -25,6 +25,8 @@ use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 const MAX_SESSION_BUCKETS: usize = 64;
+/// The most sessions a model keeps when its settings name no count.
+const DEFAULT_SESSION_POOL_LIMIT: usize = 4;
 static ORT_ENVIRONMENT: OnceLock<Result<Arc<ort::environment::Environment>, String>> =
     OnceLock::new();
 
@@ -822,7 +824,9 @@ impl OrtBackend {
     }
 
     fn session_pool_size(&self) -> usize {
-        self.tuning.peak_concurrency_hint.unwrap_or(1).max(1) as usize
+        self.tuning
+            .peak_concurrency_hint
+            .map_or_else(default_session_pool_size, |hint| hint.max(1) as usize)
     }
 
     fn max_bucket_sessions(&self) -> usize {
@@ -908,7 +912,9 @@ impl OrtBackend {
         let _ = request_ids;
         let builder = session_builder(&self.tuning)?;
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-        let builder = configure_accelerator_provider(builder, self.device_id)?
+        let builder = configure_accelerator_provider(builder, self.device_id)?;
+        #[cfg(feature = "scoped-provider-runtime")]
+        let builder = builder
             .with_config_entry(
                 crate::allocator::provider::SESSION_ALLOCATOR_KEY,
                 self.allocator_lease.provider_allocator_address(),
@@ -1317,9 +1323,27 @@ fn tensor_element_name(element_type: TensorElementType) -> &'static str {
     }
 }
 
+/// Sessions a model keeps when `onnx_tuning.peak_concurrency_hint` is not
+/// set: one per logical core, at most four.
+///
+/// Kapsl 0.3.3 and earlier sent this count with every load (from
+/// `--batch-size`, 4 unless set). From 0.3.4 the engine sends no ONNX
+/// settings of its own, so the pack chooses the same count itself.
+fn default_session_pool_size() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .clamp(1, DEFAULT_SESSION_POOL_LIMIT)
+}
+
 #[cfg(test)]
 mod bucket_policy_tests {
     use super::*;
+
+    #[test]
+    fn a_model_keeps_one_session_per_core_up_to_four_unless_told() {
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        assert_eq!(default_session_pool_size(), cores.min(4));
+    }
 
     #[test]
     fn accelerators_keep_one_session_pool_whatever_the_bucket_tuning() {

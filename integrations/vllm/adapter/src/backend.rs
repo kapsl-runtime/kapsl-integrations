@@ -21,7 +21,7 @@ use kapsl_managed_adapter::kapsl_managed_abi::{
     Admission, BatchingMode, BatchingPolicy, Capabilities, Descriptor, ErrorCode, Failure,
     Initialize, InstanceIdentity, Method, Output, Request, MANAGED_BACKEND_PROTOCOL_VERSION,
 };
-use kapsl_managed_adapter::kv::KvConnection;
+use kapsl_managed_adapter::kv::{KvConnection, KvLiveResize, LiveResize};
 use kapsl_managed_adapter::model::{model_fingerprint, model_root};
 use kapsl_managed_adapter::openai::OpenAiServer;
 use kapsl_managed_adapter::placement::{check_admission, cuda_devices, cuda_visibility};
@@ -30,7 +30,9 @@ use kapsl_managed_adapter::{failure, Backend, Cancellation, StreamSink};
 use crate::environment::{find_certified_python, CertifiedPython};
 use crate::launch::{kv_transfer_config, Launch, MemoryArgument, VMM_CONFORMANCE_ENV};
 use crate::memory::{self, logged_cuda_graph_bytes};
-use crate::planner::{align_elastic_plan, run_planner, PlanTemplate, PlannerInvocation};
+use crate::planner::{
+    align_elastic_plan, run_planner, PlanTemplate, PlannerError, PlannerInvocation,
+};
 use crate::settings::{KvCachePolicy, VllmSettings};
 
 /// The pack id.
@@ -56,15 +58,57 @@ pub struct VllmBackend<G> {
     loaded: Mutex<Option<Arc<Loaded>>>,
 }
 
+#[derive(Clone)]
 struct Configured {
     owner: InstanceIdentity,
     settings: VllmSettings,
+    /// The KV pool is elastic because that is the default, not because the
+    /// package asks for it. A model that cannot have one gets a fixed pool.
+    elastic_by_default: bool,
     device_ids: Vec<usize>,
     manifest: serde_json::Value,
     served_model_name: String,
     kv: KvConnection,
     python: CertifiedPython,
     cuda_visible_devices: String,
+}
+
+impl Configured {
+    /// The same launch with a KV pool of a fixed size.
+    fn with_fixed_pool(&self) -> Self {
+        let mut fixed = self.clone();
+        fixed.settings.live_resize = None;
+        fixed.elastic_by_default = false;
+        fixed
+    }
+}
+
+/// Why a launch got no KV pool.
+struct NoPool {
+    failure: Failure,
+    /// The same model may still get another kind of pool. Not so when the
+    /// device has no room, or when the planner did not finish.
+    another_kind_may_do: bool,
+}
+
+impl From<Failure> for NoPool {
+    fn from(failure: Failure) -> Self {
+        Self {
+            another_kind_may_do: failure.code != ErrorCode::ResourceExhausted,
+            failure,
+        }
+    }
+}
+
+impl From<PlannerError> for NoPool {
+    fn from(error: PlannerError) -> Self {
+        let reported = matches!(error, PlannerError::Reported(_));
+        let refused = Self::from(Failure::from(error));
+        Self {
+            another_kind_may_do: refused.another_kind_may_do && reported,
+            ..refused
+        }
+    }
 }
 
 struct Loaded {
@@ -128,7 +172,7 @@ impl<G: KvGrants> VllmBackend<G> {
         config: &Configured,
         model_root: &Path,
         fingerprint: &str,
-    ) -> Result<(String, MemoryArgument), Failure> {
+    ) -> Result<(String, MemoryArgument), NoPool> {
         let settings = &config.settings;
         if let KvCachePolicy::LegacyFraction {
             gpu_memory_utilization,
@@ -165,9 +209,7 @@ impl<G: KvGrants> VllmBackend<G> {
             log_path: self.runtime_dir.join("kv-planner.log"),
         };
         let python = config.python.python.clone();
-        let mut template = blocking(move || run_planner(&python, &invocation))
-            .await?
-            .map_err(Failure::from)?;
+        let mut template = blocking(move || run_planner(&python, &invocation)).await??;
         if template.live_resize {
             let bytes_per_block = template
                 .grant_request
@@ -188,9 +230,41 @@ impl<G: KvGrants> VllmBackend<G> {
             Ok(prepared) => Ok(prepared),
             Err(failure) => {
                 self.cancel_grants(config).await;
-                Err(failure)
+                Err(failure.into())
             }
         }
+    }
+
+    /// Like [`Self::prepare_kv`], with a fixed pool for a model that cannot
+    /// have the elastic one it would get by default. Returns the
+    /// configuration the pool was prepared for.
+    ///
+    /// Only before vLLM starts: once it has registered a pool, the engine
+    /// grants no second one to the same replica.
+    async fn prepare_kv_or_fixed(
+        &self,
+        config: Arc<Configured>,
+        model_root: &Path,
+        fingerprint: &str,
+    ) -> Result<(Arc<Configured>, String, MemoryArgument), Failure> {
+        let refused = match self.prepare_kv(&config, model_root, fingerprint).await {
+            Ok((transfer, memory)) => return Ok((config, transfer, memory)),
+            Err(refused) => refused,
+        };
+        if !config.elastic_by_default || !refused.another_kind_may_do {
+            return Err(refused.failure);
+        }
+        eprintln!(
+            "vLLM adapter: model {} gets a KV pool of a fixed size. A pool the engine can resize, the default on one GPU, was refused: {}. Set metadata.serving.kv.live_resize: false in the package to skip this attempt",
+            config.served_model_name, refused.failure.message
+        );
+        let fixed = Arc::new(config.with_fixed_pool());
+        let (transfer, memory) = self
+            .prepare_kv(&fixed, model_root, fingerprint)
+            .await
+            .map_err(|refused| refused.failure)?;
+        *lock(&self.configured) = Some(fixed.clone());
+        Ok((fixed, transfer, memory))
     }
 
     /// Gives back a grant no vLLM claimed.
@@ -333,11 +407,6 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
         let mut settings = parsed.settings;
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "vLLM")
             .map_err(invalid)?;
-        if let Some(live_resize) = &kv.live_resize {
-            settings
-                .take_engine_live_resize(live_resize)
-                .map_err(invalid)?;
-        }
         if matches!(
             settings.kv_cache_policy,
             KvCachePolicy::Auto {
@@ -349,6 +418,12 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
             return Err(invalid(
                 "automatic KV sizing needs a target concurrency: the engine sends none, so set kv_cache.target_concurrency".to_string(),
             ));
+        }
+        let engine_target = kv.target_concurrency.unwrap_or(1);
+        if let LiveResize::On(live_resize) = &kv.live_resize {
+            settings
+                .take_engine_live_resize(live_resize, engine_target)
+                .map_err(invalid)?;
         }
         let served_model_name = config
             .manifest
@@ -365,9 +440,17 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
         let python = blocking(move || find_python())
             .await?
             .map_err(backend_error)?;
+        let elastic_by_default = kv.live_resize == LiveResize::Unset
+            && settings.elastic_by_default(device_ids.len(), python.capabilities);
+        if elastic_by_default {
+            settings
+                .take_engine_live_resize(&KvLiveResize::default(), engine_target)
+                .map_err(invalid)?;
+        }
         *lock(&self.configured) = Some(Arc::new(Configured {
             owner,
             settings,
+            elastic_by_default,
             device_ids,
             manifest: config.manifest,
             served_model_name,
@@ -405,12 +488,20 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
         }
         let fingerprint = model_fingerprint(&config.manifest, &model_root)
             .map_err(|message| failure(ErrorCode::InvalidArgument, message))?;
-        let (transfer, memory) = self.prepare_kv(&config, &model_root, &fingerprint).await?;
+        let (config, transfer, memory) = self
+            .prepare_kv_or_fixed(config, &model_root, &fingerprint)
+            .await?;
         let launched = self
             .launch(&config, &model_root, &transfer, memory, planned)
             .await;
         if launched.is_err() {
             self.cancel_grants(&config).await;
+            if config.elastic_by_default {
+                eprintln!(
+                    "vLLM adapter: model {} was started with a KV pool the engine can resize, the default on one GPU. If that is why it failed, set metadata.serving.kv.live_resize: false in the package",
+                    config.served_model_name
+                );
+            }
         }
         launched
     }
@@ -482,8 +573,9 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
         })
     }
 
-    /// vLLM's cache is a pool the engine owns. With `live_resize` the pool
-    /// is mapped in pieces, so that it can grow and shrink while it serves.
+    /// vLLM's cache is a pool the engine owns. An elastic pool is mapped in
+    /// pieces, so that it can grow and shrink while it serves. Which of the
+    /// two a model has by default is known once it is loaded.
     /// The layout is what vLLM's connector registers with the KV control
     /// plane when the server starts, so `kv_topology` has none to give
     /// (CONTRACT.md section 7).
