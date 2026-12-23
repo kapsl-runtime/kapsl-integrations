@@ -629,6 +629,26 @@ fn unload_waits_for_running_inference() {
 }
 
 #[test]
+fn unload_cancels_requests_that_outlast_its_wait() {
+    let mut harness = Harness::loaded();
+    let stuck = harness.send(infer(42, "wait"));
+    let script = harness.script.clone();
+    wait_until("the request runs", || {
+        script.running.load(Ordering::SeqCst) == 1
+    });
+    let started = std::time::Instant::now();
+    let unload = harness.send(Command::Unload);
+    expect_error(harness.response(stuck), ErrorCode::Cancelled);
+    expect_ack(harness.response(unload));
+    assert!(
+        started.elapsed() >= crate::server::UNLOAD_DRAIN,
+        "the request had its wait first"
+    );
+    assert_eq!(harness.script.unloads.load(Ordering::SeqCst), 1);
+    harness.close();
+}
+
+#[test]
 fn a_panicking_backend_call_becomes_a_backend_error() {
     let mut harness = Harness::loaded();
     expect_error(harness.call(infer(50, "panic")), ErrorCode::BackendError);
