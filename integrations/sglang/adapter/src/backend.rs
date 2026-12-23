@@ -3,8 +3,8 @@
 //!
 //! In the opaque tier SGLang allocates its own KV pool, bounded by
 //! `--max-total-tokens`, and the engine admits it with the weights at load.
-//! In the elastic tier (`live_resize`, or by default for a model it saves
-//! memory for) the engine owns the pool: the adapter
+//! In the elastic tier (`metadata.serving.kv.live_resize`, or by default
+//! for a model it saves memory for) the engine owns the pool: the adapter
 //! gets the memory it starts with granted before each launch, and the engine
 //! grows and shrinks it while SGLang serves.
 
@@ -441,14 +441,9 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
         let settings = SglangSettings::from_options(&config.options).map_err(invalid)?;
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "SGLang")
             .map_err(invalid)?;
-        // The engine's switch and the 0.3.2 spelling in the settings ask
-        // for the same thing.
         let tier = match &kv.live_resize {
             LiveResize::On(_) => Tier::Elastic,
-            _ if settings.live_resize.is_some() => Tier::Elastic,
-            LiveResize::Unset if !settings.live_resize_off && settings.kv_pool_bytes.is_none() => {
-                Tier::ForTheModel
-            }
+            LiveResize::Unset if settings.kv_pool_bytes.is_none() => Tier::ForTheModel,
             LiveResize::Unset | LiveResize::Off => Tier::Opaque,
         };
         if tier.is_elastic() && settings.kv_pool_bytes.is_some() {

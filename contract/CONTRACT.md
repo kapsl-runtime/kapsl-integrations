@@ -11,9 +11,9 @@ what every backend must do on top of them, whichever one it uses.
 
 | Part | Defined by |
 |---|---|
-| Native transport, C function table `kapsl_backend_v1` | `kapsl-backend-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-backend-abi/README.md), `include/kapsl_backend_v1.h`) |
-| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-managed-abi/README.md)) |
-| KV participation and the `kapsl-kv-native` host extension | `kapsl-kv-abi` 0.6 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-kv-abi/README.md)) |
+| Native transport, C function table `kapsl_backend_v1` | `kapsl-backend-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-backend-abi/README.md), `include/kapsl_backend_v1.h`) |
+| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-managed-abi/README.md)) |
+| KV participation and the `kapsl-kv-native` host extension | `kapsl-kv-abi` 0.6 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-kv-abi/README.md)) |
 | Tensor requests, results and reports | `kapsl-engine-api` 0.3 (JSON representations) |
 | The pack manifest | [`schema/backend-pack.v1.json`](schema/backend-pack.v1.json) in this directory |
 
@@ -220,6 +220,12 @@ declares `elastic_memory` (section 3).
 - Batch results keep the input order and the request ids.
 - The engine calls inference concurrently only when the manifest declares
   `concurrent_inference`. Cancellation is callable concurrently in any case.
+- A backend that declares `concurrent_inference` *must* also answer its reports
+  while inference runs: planned request memory, actual memory, metrics, model
+  info, batching policy, and KV capabilities and topology. The engine asks for
+  some of them before it sends each request, so a report *must not* wait for a
+  running request to end. Engines before 0.3.4 held the reports of a native
+  pack back until its running requests had ended.
 - **cancel** names live request ids. It returns once that work is quiet. Every
   cancelled request still ends with its own terminal response. Cancelling a
   finished request succeeds; cancelling an unknown id fails.
