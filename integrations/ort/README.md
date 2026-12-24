@@ -118,7 +118,15 @@ the adapter never substitutes the CPU provider.
 Stateless CUDA/TensorRT sessions use one intra-op CPU thread. Execution stays on
 the accelerator, while request concurrency comes from the adapter's session
 pool. This prevents idle ORT CPU workers from consuming the engine's CPU budget
-for every prewarmed session. CPU packs retain their existing threading policy.
+for every prewarmed session.
+
+`onnx_tuning.intra_op_threads` sets the intra-op thread count of every session
+a CPU pack opens for a stateless model. The adapter opens up to
+`peak_concurrency_hint` sessions and each has a thread pool of its own, so the
+count applies to each session, not to the model as a whole. Without it each
+session keeps ONNX Runtime's default of one thread per physical core. CUDA and
+TensorRT sessions keep their one thread.
+
 A host-only regression counts actual ORT worker creation across four sessions
 per profile and verifies tensor output without registering a GPU provider.
 
@@ -181,14 +189,20 @@ provider configuration.
 
 Published CUDA and TensorRT packs carry Microsoft's official ONNX Runtime 1.23.2
 GPU libraries, pinned by size and SHA-256. Session memory still comes from the
-engine: ORT takes it from the governed environment allocator above. Three things
-in the official libraries are outside that allocator's control:
+engine: ORT takes it from the governed environment allocator above. Each GPU pack
+carries the core library under a name of its own (`libonnxruntime_kapsl_cuda12.so.1`,
+`libonnxruntime_kapsl_tensorrt10.so.1`; soname and the adapter's link patched), so
+the CPU pack's `libonnxruntime.so.1` and a GPU pack load side by side in one
+engine. Before Kapsl 0.3.4 a CPU pack loaded first gave the GPU pack the CPU build.
+Things in the official libraries outside the allocator's control:
 
 - TensorRT allocates an output whose shape depends on the data itself;
-- an allocation that the engine refuses reaches some ORT kernels as a null
-  pointer instead of an error;
-- two ONNX packs in one process (for example CPU and CUDA) share whichever
-  `libonnxruntime.so.1` was loaded first, because Linux matches it by name.
+- an allocation that the engine refuses reaches some ORT kernels of the
+  TensorRT pack as a null pointer instead of an error. In the CUDA pack it
+  raises `std::bad_alloc`, which ORT reports as the error of that run; this is
+  tested with ORT on the CPU and not yet on a GPU;
+- the CUDA and TensorRT packs in one process would still share
+  `libonnxruntime_providers_shared.so`, which ORT loads with global symbols.
 
 The [integration-owned provider runtime](runtime/README.md) is a patched build of
 ORT that closes these gaps. It has not been qualified on a GPU and its libraries

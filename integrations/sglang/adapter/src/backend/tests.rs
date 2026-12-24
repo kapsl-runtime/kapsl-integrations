@@ -386,7 +386,7 @@ async fn a_load_starts_the_launcher_with_the_pool_and_an_opaque_participant() {
 async fn an_elastic_backend_leaves_its_pool_to_the_engine() {
     let runtime = tempfile::tempdir().unwrap();
     let model = model_dir();
-    // The engine's switch, and the 0.3.2 spelling in the package.
+    // The engine's switch, with a maximum and without one (the target).
     for (config, most) in [
         (
             elastic(
@@ -395,7 +395,7 @@ async fn an_elastic_backend_leaves_its_pool_to_the_engine() {
             ),
             8,
         ),
-        (initialize(serde_json::json!({"live_resize": true})), 2),
+        (elastic(serde_json::json!({}), serde_json::json!({})), 2),
     ] {
         let backend = new_backend(PathBuf::from("python"), runtime.path());
         backend.initialize(owner(), config).await.unwrap();
@@ -497,21 +497,9 @@ async fn sglang_keeps_its_own_pool_where_an_elastic_one_might_not_work() {
         ..FakeGrants::default()
     };
     assert!(!elastic_by_default(options(), serde_json::json!({}), no_virtual_memory).await);
-    // A package that sizes the pool itself, or turns elastic KV off.
-    for options in [
-        serde_json::json!({"context_length": 4096, "kv_pool_bytes": 268435456}),
-        serde_json::json!({"context_length": 4096, "live_resize": false}),
-    ] {
-        assert!(
-            !elastic_by_default(
-                options.clone(),
-                serde_json::json!({}),
-                FakeGrants::default()
-            )
-            .await,
-            "{options}"
-        );
-    }
+    // A package that sizes the pool itself.
+    let sized = serde_json::json!({"context_length": 4096, "kv_pool_bytes": 268435456});
+    assert!(!elastic_by_default(sized, serde_json::json!({}), FakeGrants::default()).await);
 }
 
 #[tokio::test]

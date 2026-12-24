@@ -32,6 +32,10 @@ express:
 - `files_blake3`, when present, lists exactly the files in `files`.
 - `aliases` do not repeat the backend id.
 - `settings_schema` is itself a valid JSON Schema.
+- A container pack has no bootstrap installer, and does not take part in the
+  engine's KV memory (`kv_participation`, `kv_mode: shared_pool`) in this
+  version. The schema itself limits `container` to managed packs on Linux and
+  requires the image to be pinned by digest.
 - In an index: no pack appears twice with the same backend, profile, platform
   and version, and no id or alias names two different backends.
 
@@ -52,3 +56,9 @@ differs in these ways, and 0.3.3 publishes new packs for it:
   that does not know the field refuses the manifest, so a pack that declares it
   names only newer engines in `compatible_kapsl`.
 - Unknown fields are refused.
+
+## Added for 0.3.4
+
+- `container`: a managed pack may run its entrypoint inside an image pinned by
+  digest (`image`, `image_bytes`, optional `shm_bytes`). Linux only. See
+  "Running in a container" in [`../CONTRACT.md`](../CONTRACT.md).

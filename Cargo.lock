@@ -854,6 +854,7 @@ dependencies = [
 name = "kapsl-backend-ort"
 version = "0.2.3"
 dependencies = [
+ "cc",
  "futures",
  "half",
  "image",

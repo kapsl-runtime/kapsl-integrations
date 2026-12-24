@@ -11,9 +11,9 @@ what every backend must do on top of them, whichever one it uses.
 
 | Part | Defined by |
 |---|---|
-| Native transport, C function table `kapsl_backend_v1` | `kapsl-backend-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-backend-abi/README.md), `include/kapsl_backend_v1.h`) |
-| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-managed-abi/README.md)) |
-| KV participation and the `kapsl-kv-native` host extension | `kapsl-kv-abi` 0.6 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/kapsl-kv-abi/README.md)) |
+| Native transport, C function table `kapsl_backend_v1` | `kapsl-backend-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-backend-abi/README.md), `include/kapsl_backend_v1.h`) |
+| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-managed-abi/README.md)) |
+| KV participation and the `kapsl-kv-native` host extension | `kapsl-kv-abi` 0.6 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-kv-abi/README.md)) |
 | Tensor requests, results and reports | `kapsl-engine-api` 0.3 (JSON representations) |
 | The pack manifest | [`schema/backend-pack.v1.json`](schema/backend-pack.v1.json) in this directory |
 
@@ -31,7 +31,8 @@ entries alone.
   that does not.
 - `execution_mode` names the transport: `native` for a library loaded into the
   engine's process, `managed` for an executable the engine starts as a child
-  process.
+  process or, with `container`, inside a container (see "Running in a
+  container").
 - `backend` is the pack's id. It is opaque: the engine compares it with the id
   a user or model package names, never with a name built into the engine. An
   id is 1 to 128 characters of `a-z`, `0-9`, `-`, `_` and `.`, starting with a
@@ -64,6 +65,44 @@ Among those, the highest `priority` wins. Two remaining packs with the same
 `priority` and version are an error: the operator must name one. If nothing
 remains, the load fails and the error lists each rejected pack and why. The
 engine never substitutes another backend for a named one.
+
+### Running in a container
+
+From Kapsl 0.3.4, a managed pack may run its entrypoint inside a container
+image, for a backend whose userland (CUDA libraries, Python, the server itself)
+is easier to ship as an image. The manifest's `container` object names the
+image. The transport, the methods and every rule below stay the same. Earlier
+engines refuse a manifest with `container`.
+
+- `container.image` *must* pin the image by digest
+  (`repository@sha256:<digest>`). The engine never runs an image by tag.
+  Installing the pack pulls the image by that digest; starting it never pulls.
+- The entrypoint is still a file of the signed pack, with its checksum in
+  `files`. The engine runs it inside the image, in place of the image's own
+  entrypoint and command, with the same arguments it gives a child process.
+  It *must* run in the image's userland.
+- The installed pack and the model package are mounted read-only, and the
+  replica's working directory read-write, at the same paths as on the host.
+  Every path the engine sends stays valid. The working directory is the only
+  writable path, and `HOME` points at it.
+- The container runs as the engine's user and group, with every Linux
+  capability dropped and no new privileges, and has no network apart from
+  loopback. Like every pack, it *must* work offline.
+- A small init is the container's process 1 and starts the entrypoint. The
+  adapter *must not* rely on being process 1.
+- The adapter speaks `kapsl-managed-v1` on the container's stdin and stdout.
+  Its stderr is the adapter log. Docker keeps no log of the container.
+- The container sees only the replica's GPUs, chosen by UUID. Inside, they are
+  numbered from 0 in the order of `devices` in initialize, and each
+  `device_id` the engine sends is that number.
+- The engine starts and stops the container. A stop is proven when the
+  container no longer exists; until then its memory counts as in use. The
+  adapter's shutdown rules do not change.
+- `container.shm_bytes` sizes the container's `/dev/shm` for a backend that
+  shares memory between its own processes.
+- In this version a container pack *must not* take part in the engine's KV
+  memory (`kv_participation`, `kv_mode: shared_pool`).
+- Containers are supported on Linux only, with Docker.
 
 ## 2. The methods
 
@@ -220,6 +259,12 @@ declares `elastic_memory` (section 3).
 - Batch results keep the input order and the request ids.
 - The engine calls inference concurrently only when the manifest declares
   `concurrent_inference`. Cancellation is callable concurrently in any case.
+- A backend that declares `concurrent_inference` *must* also answer its reports
+  while inference runs: planned request memory, actual memory, metrics, model
+  info, batching policy, and KV capabilities and topology. The engine asks for
+  some of them before it sends each request, so a report *must not* wait for a
+  running request to end. Engines before 0.3.4 held the reports of a native
+  pack back until its running requests had ended.
 - **cancel** names live request ids. It returns once that work is quiet. Every
   cancelled request still ends with its own terminal response. Cancelling a
   finished request succeeds; cancelling an unknown id fails.
@@ -262,8 +307,8 @@ Both transports use the same error kinds:
 
 A native backend *must not* let a panic or exception cross the C boundary. A
 managed backend that crashes, hangs or breaks the protocol is stopped as a
-whole process group; the engine waits until its memory is really free and then
-starts it again with a fresh admission.
+whole process group, or as a whole container; the engine waits until its
+memory is really free and then starts it again with a fresh admission.
 
 ## 7. KV memory (optional)
 
