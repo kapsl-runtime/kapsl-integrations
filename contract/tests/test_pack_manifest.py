@@ -22,6 +22,9 @@ class ExamplesPass(unittest.TestCase):
     def test_managed_example(self):
         self.assertEqual(checker.check_pack(example("managed-pack.json")), [])
 
+    def test_container_example(self):
+        self.assertEqual(checker.check_pack(example("container-pack.json")), [])
+
     def test_index_example(self):
         self.assertEqual(checker.check_index(example("index.json")), [])
 
@@ -145,6 +148,81 @@ class PackRejected(unittest.TestCase):
         self.assert_rejected(
             "managed-pack.json", lambda p: p.update(settings_schema={"type": 5}), "settings_schema"
         )
+
+
+DIGEST = "sha256:" + "4" * 64
+
+
+class ContainerPack(unittest.TestCase):
+    """A managed pack whose entrypoint runs in an image pinned by digest (0.3.4)."""
+
+    def check(self, change):
+        pack = copy.deepcopy(example("container-pack.json"))
+        change(pack)
+        return checker.check_pack(pack)
+
+    def assert_rejected(self, change, expected):
+        errors = self.check(change)
+        self.assertTrue(
+            any(expected in message for message in errors),
+            f"expected an error containing {expected!r}, got {errors}",
+        )
+
+    def set_image(self, image):
+        return lambda p: p["container"].update(image=image)
+
+    def test_image_references_that_pin_a_digest(self):
+        for image in (
+            f"example-server@{DIGEST}",
+            f"docker.io/library/example-server@{DIGEST}",
+            f"localhost:5000/kapsl/example_server@{DIGEST}",
+            f"ghcr.io/kapsl-runtime/example.server-cu130@{DIGEST}",
+        ):
+            with self.subTest(image=image):
+                self.assertEqual(self.check(self.set_image(image)), [])
+
+    def test_image_is_never_chosen_by_tag(self):
+        for image in (
+            "registry.example.com/backends/example-server:latest",
+            f"registry.example.com/backends/example-server:1.0@{DIGEST}",
+            "registry.example.com/backends/example-server@sha256:" + "A" * 64,
+            "registry.example.com/backends/example-server@sha256:" + "4" * 63,
+            f"Registry.example.com/Backends/example-server@{DIGEST}",
+        ):
+            with self.subTest(image=image):
+                self.assert_rejected(self.set_image(image), "container/image")
+
+    def test_only_managed_packs_run_in_a_container(self):
+        def change(pack):
+            pack["container"] = copy.deepcopy(example("container-pack.json")["container"])
+        native = copy.deepcopy(example("native-pack.json"))
+        change(native)
+        self.assertTrue(any("execution_mode" in m for m in checker.check_pack(native)))
+
+    def test_linux_only(self):
+        self.assert_rejected(lambda p: p.update(platform="macos-aarch64"), "platform")
+        self.assert_rejected(lambda p: p.update(platform="windows-x86_64"), "platform")
+
+    def test_no_bootstrap_installer(self):
+        def change(pack):
+            pack["installer"] = {"kind": "bootstrap", "path": "bin/bootstrap.sh"}
+            pack["files"]["bin/bootstrap.sh"] = "2" * 64
+        self.assert_rejected(change, "no bootstrap installer")
+
+    def test_no_kv_participation_yet(self):
+        self.assert_rejected(lambda p: p["capabilities"].update(kv_participation=True), "KV memory")
+        self.assert_rejected(lambda p: p.update(kv_mode="shared_pool"), "KV memory")
+        self.assertEqual(self.check(lambda p: p.update(kv_mode="native")), [])
+
+    def test_container_fields(self):
+        self.assert_rejected(lambda p: p["container"].pop("image_bytes"), "image_bytes")
+        self.assert_rejected(lambda p: p["container"].update(shm_bytes=0), "container/shm_bytes")
+        self.assert_rejected(lambda p: p["container"].update(network="host"), "network")
+        self.assertEqual(self.check(lambda p: p["container"].pop("shm_bytes")), [])
+
+    def test_entrypoint_is_still_a_signed_file_of_the_pack(self):
+        self.assert_rejected(lambda p: p["files"].pop("bin/kapsl-example-adapter"), "entrypoint")
+        self.assert_rejected(lambda p: p.update(entrypoint="/opt/adapter"), "entrypoint")
 
 
 class IndexRejected(unittest.TestCase):

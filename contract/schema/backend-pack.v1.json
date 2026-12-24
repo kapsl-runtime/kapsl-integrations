@@ -31,6 +31,31 @@
     },
     "hexDigest": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
     "byteCount": { "type": "integer", "minimum": 0 },
+    "pinnedImage": {
+      "description": "An OCI image pinned by digest: `[registry[:port]/]repository@sha256:<64 lower-case hex digits>`. A tag is refused, alone or next to the digest: the engine never runs an image by tag.",
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^([A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?/)?[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)*@sha256:[0-9a-f]{64}$"
+    },
+    "container": {
+      "description": "Kapsl 0.3.4 and later, managed packs on Linux only: the engine runs the pack's entrypoint inside this image instead of as a plain child process, and starts and stops the container itself (CONTRACT.md, \"Running in a container\").",
+      "type": "object",
+      "properties": {
+        "image": { "$ref": "#/$defs/pinnedImage" },
+        "image_bytes": {
+          "description": "The image's unpacked size. Installing the pack needs this much free space next to `installed_bytes`.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "shm_bytes": {
+          "description": "Size of the container's /dev/shm, for backends that share memory between their own processes. Absent: the container runtime's default.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": ["image", "image_bytes"],
+      "additionalProperties": false
+    },
     "capabilities": {
       "type": "object",
       "properties": {
@@ -115,7 +140,7 @@
         "minimum_cuda": { "type": "string", "pattern": "[0-9]" },
         "minimum_driver": { "type": "string", "pattern": "[0-9]" },
         "execution_mode": {
-          "description": "`native`: a library loaded into the engine. `managed`: an executable the engine starts as a child process.",
+          "description": "`native`: a library loaded into the engine. `managed`: an executable the engine starts as a child process, or inside a container when `container` is present.",
           "enum": ["native", "managed"]
         },
         "kv_mode": {
@@ -183,6 +208,7 @@
           "default": 0
         },
         "entrypoint": { "$ref": "#/$defs/relativePath" },
+        "container": { "$ref": "#/$defs/container" },
         "installed_bytes": { "type": "integer", "minimum": 1 },
         "installer": {
           "oneOf": [
@@ -265,6 +291,15 @@
                   "scoped_device_allocator": { "const": false }
                 }
               }
+            }
+          }
+        },
+        {
+          "if": { "required": ["container"] },
+          "then": {
+            "properties": {
+              "execution_mode": { "const": "managed" },
+              "platform": { "pattern": "^linux-" }
             }
           }
         }
