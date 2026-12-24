@@ -13,6 +13,8 @@ mod case;
 mod elastic;
 mod managed;
 mod manifest;
+#[cfg(test)]
+mod methods;
 mod native;
 mod report;
 mod suite;
