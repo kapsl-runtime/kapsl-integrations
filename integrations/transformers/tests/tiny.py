@@ -35,7 +35,10 @@ SIZES = {
     "num_hidden_layers": 2,
     "num_attention_heads": 4,
     "intermediate_size": 64,
+    "max_position_embeddings": POSITIONS,
 }
+# Batches of these need enough memory for more than one step of it.
+GROWS = {"intermediate_size": 2048, "max_position_embeddings": 4096}
 
 
 def tokenizer(path, limit=POSITIONS, **options):
@@ -59,17 +62,19 @@ def weights(path):
     return str(pathlib.Path(path) / "model.safetensors")
 
 
-def bert(path, dtype=torch.float32, **options):
+def bert(path, dtype=torch.float32, sizes=None, **options):
     """A plain Transformers model, without modules.json."""
     torch.manual_seed(0)
-    BertModel(BertConfig(**SIZES, max_position_embeddings=POSITIONS)).to(dtype).save_pretrained(path)
-    tokenizer(path, **options)
+    config = BertConfig(**{**SIZES, **(sizes or {})})
+    BertModel(config).to(dtype).save_pretrained(path)
+    tokenizer(path, limit=config.max_position_embeddings, **options)
     return weights(path)
 
 
 def roberta(path):
     torch.manual_seed(0)
-    config = RobertaConfig(**SIZES, max_position_embeddings=POSITIONS + 2, pad_token_id=1, type_vocab_size=1)
+    sizes = {**SIZES, "max_position_embeddings": POSITIONS + 2}
+    config = RobertaConfig(**sizes, pad_token_id=1, type_vocab_size=1)
     RobertaModel(config).save_pretrained(path)
     tokenizer(path, limit=512, pad_token="[UNK]", model_input_names=["input_ids", "attention_mask"])
     return weights(path)
@@ -80,7 +85,8 @@ def qwen(path):
     template, like the Qwen3 embedding models."""
     torch.manual_seed(0)
     plain = f"{path}-plain"
-    config = Qwen3Config(**SIZES, num_key_value_heads=2, head_dim=8, max_position_embeddings=64)
+    sizes = {**SIZES, "max_position_embeddings": 64}
+    config = Qwen3Config(**sizes, num_key_value_heads=2, head_dim=8)
     Qwen3Model(config).save_pretrained(plain)
     text = "{{ m['content'] if m['content'] is string else m['content'][0]['text'] }}"
     template = "{% for m in messages %}w9 " + text + " {% endfor %}"
@@ -96,10 +102,10 @@ def qwen(path):
     return weights(path)
 
 
-def embedder(path, pooling="cls", dense=None, **options):
+def embedder(path, pooling="cls", dense=None, sizes=None, **options):
     """A Sentence Transformers model, with modules.json."""
     plain = f"{path}-plain"
-    bert(plain)
+    bert(plain, sizes=sizes)
     torch.manual_seed(1)
     modules = [SentenceTransformer(plain, device="cpu")[0], Pooling(32, pooling)]
     if dense:
@@ -110,9 +116,9 @@ def embedder(path, pooling="cls", dense=None, **options):
 
 def classifier(path, labels=3, **config):
     torch.manual_seed(0)
-    sizes = BertConfig(**SIZES, max_position_embeddings=POSITIONS, num_labels=labels, **config)
-    BertForSequenceClassification(sizes).save_pretrained(path)
-    tokenizer(path)
+    config = BertConfig(**{**SIZES, **config}, num_labels=labels)
+    BertForSequenceClassification(config).save_pretrained(path)
+    tokenizer(path, limit=config.max_position_embeddings)
     return weights(path)
 
 

@@ -21,6 +21,7 @@ from kapsl_managed_adapter import (
     BatchingPolicy,
     Cancellation,
     Descriptor,
+    ElasticAllocation,
     Failure,
     Health,
     InferenceRequest,
@@ -42,7 +43,7 @@ from kapsl_managed_adapter import (
 from .batcher import Batcher, batch_shapes, feature_length
 from .files import ModelFiles
 from .identity import BACKEND, CAPABILITIES, FORMATS, MODEL_TYPES, PACK_VERSION, PROFILES, TASKS
-from .memory import Plan, check_admission, run_dtype, weight_bytes
+from .memory import Plan, Step, check_admission, run_dtype, step_tokens, weight_bytes
 from .settings import Settings
 
 MAX_REQUESTS = 256
@@ -59,7 +60,6 @@ class Job:
     files: ModelFiles
     dtype: str
     max_length: int
-    batch_tokens: int
     plan: Plan
 
 
@@ -70,6 +70,7 @@ class TransformersBackend(ManagedBackend):
         self._owner: Optional[InstanceIdentity] = None
         self._cuda_device: Optional[int] = None
         self._settings = Settings()
+        self._elastic = False
         self._task = ""
         self._metadata: Mapping[str, Any] = {}
         # One thread each: PyTorch runs one batch at a time, and a tokenizer
@@ -79,6 +80,9 @@ class TransformersBackend(ManagedBackend):
         self._model: Any = None
         self._batcher: Optional[Batcher] = None
         self._plan: Optional[Plan] = None
+        # The step of the plan the model has, and the larger one of the two
+        # while it moves. Written by the model thread.
+        self._held: Optional[Step] = None
         self._broken = ""
         self._requests = 0
         self._failed = 0
@@ -102,9 +106,7 @@ class TransformersBackend(ManagedBackend):
         if len(config.devices) != 1 or config.devices[0].kind != self._device_kind:
             raise Failure.invalid_argument(f"the {self._profile} profile runs on one {self._device_kind} device")
         if isinstance(config.kv_connection, dict) and config.kv_connection.get("live_resize"):
-            raise Failure.unsupported(
-                "live_resize is for text generation: an embedding, classification or rerank model has no KV cache"
-            )
+            raise Failure.unsupported("an embedding, classification or rerank model has no KV cache to resize")
         settings = Settings.parse(config.options)
         task = config.manifest.get("task")
         if task not in TASKS:
@@ -117,6 +119,7 @@ class TransformersBackend(ManagedBackend):
         self._owner = owner
         self._cuda_device = config.devices[0].device_id if self._device_kind == "cuda" else None
         self._settings, self._task, self._metadata = settings, task, metadata
+        self._elastic = config.elastic_memory
 
     # Loading
 
@@ -129,27 +132,28 @@ class TransformersBackend(ManagedBackend):
         weights = weight_bytes(files, dtype)
         empty = models.build_empty(files, self._task, dtype)
         max_length = models.length_limit(empty, self._settings.max_length)
-        batch_tokens = self._settings.batch_tokens(self._device_kind, max_length)
-        peak = models.batch_peak(empty, batch_shapes(batch_tokens, max_length))
-        return Job(files, dtype, max_length, batch_tokens, Plan.of(self._cuda_device, weights, peak))
+        sizes = step_tokens(self._settings.batch_tokens(self._device_kind, max_length), self._elastic)
+        peaks = [(tokens, models.batch_peak(empty, batch_shapes(tokens, max_length))) for tokens in sizes]
+        return Job(files, dtype, max_length, Plan.of(self._cuda_device, weights, peaks))
 
     async def planned_memory(self, model_path: str) -> MemoryReport:
-        job = await self._on(self._model_thread, self._prepare, model_path)
-        return job.plan.report(self._identity())
+        plan = (await self._on(self._model_thread, self._prepare, model_path)).plan
+        return plan.report(self._identity(), plan.steps[0])
 
     async def load(self, model_path: str, admission: Admission) -> None:
         job = await self._on(self._model_thread, self._prepare, model_path)
-        check_admission(job.plan.report(self._identity()), admission)
+        smallest, largest = job.plan.steps[0], job.plan.steps[-1]
+        check_admission(job.plan.report(self._identity(), smallest), admission)
         # Reported from here on, so a load that fails half way is too.
-        self._plan = job.plan
+        self._plan, self._held = job.plan, smallest
         try:
             self._model = await self._on(self._model_thread, self._load, job)
         except BaseException as error:
             _forget_frames(error)
             await self._on(self._model_thread, self._release)
-            self._plan = None
+            self._plan = self._held = None
             raise
-        self._batcher = Batcher(self._forward, self._model_thread, job.batch_tokens)
+        self._batcher = Batcher(self._forward, self._model_thread, smallest.tokens, largest.tokens)
 
     def _load(self, job: Job) -> Any:
         import torch
@@ -161,10 +165,8 @@ class TransformersBackend(ManagedBackend):
             device = f"cuda:{self._cuda_device}"
             if not torch.cuda.is_available() or self._cuda_device >= torch.cuda.device_count():
                 raise Failure.backend_error(f"PyTorch {torch.__version__} finds no CUDA device {self._cuda_device}")
-            # From here PyTorch fails an allocation above the plan.
-            total = torch.cuda.get_device_properties(self._cuda_device).total_memory
-            planned = job.plan.weights + job.plan.workspace
-            torch.cuda.set_per_process_memory_fraction(min(planned / total, 1.0), self._cuda_device)
+        smallest = job.plan.steps[0]
+        self._limit_pytorch(job.plan.weights + smallest.workspace)
         options = models.LoadOptions(
             task=self._task,
             device=device,
@@ -176,20 +178,35 @@ class TransformersBackend(ManagedBackend):
         )
         with self._torch_errors():
             model = models.load_model(job.files, options)
-            model.warm_up(batch_shapes(job.batch_tokens, model.max_length))
+            model.warm_up(batch_shapes(smallest.tokens, model.max_length))
         return model
 
     def _release(self) -> None:
         self._model = None
         gc.collect()
+        self._empty_cache()
+
+    def _limit_pytorch(self, size: int) -> None:
+        """From here PyTorch fails an allocation above `size` bytes in all."""
+        if self._cuda_device is not None:
+            import torch
+
+            total = torch.cuda.get_device_properties(self._cuda_device).total_memory
+            torch.cuda.set_per_process_memory_fraction(min(size / total, 1.0), self._cuda_device)
+
+    def _empty_cache(self) -> int:
+        """Gives the GPU memory that no tensor uses back. Returns the bytes
+        PyTorch keeps."""
         torch = sys.modules.get("torch")
-        if torch is not None and self._cuda_device is not None and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
+        if torch is None or self._cuda_device is None or not torch.cuda.is_initialized():
+            return 0
+        torch.cuda.empty_cache()
+        return torch.cuda.memory_reserved(self._cuda_device)
 
     async def unload(self) -> None:
         self._batcher = None
         await self._on(self._model_thread, self._release)
-        self._plan = None
+        self._plan = self._held = None
 
     async def shutdown(self) -> None:
         self._batcher = None
@@ -197,7 +214,50 @@ class TransformersBackend(ManagedBackend):
         # the process is about to end.
         self._model_thread.shutdown(wait=False, cancel_futures=True)
         self._tokenizer_thread.shutdown(wait=False, cancel_futures=True)
-        self._model, self._plan = None, None
+        self._model = self._plan = self._held = None
+
+    # Elastic memory
+
+    async def memory_demand(self) -> Sequence[ElasticAllocation]:
+        plan, batcher, held = self._plan, self._batcher, self._held
+        assert plan is not None and batcher is not None and held is not None, "the loop asks for a loaded model only"
+        return [plan.demand(self._identity(), held, *batcher.demand())]
+
+    async def resize_memory(self, admission: Admission) -> MemoryReport:
+        plan, batcher, held = self._plan, self._batcher, self._held
+        assert plan is not None and batcher is not None and held is not None, "the loop resizes a loaded model only"
+        step = plan.step_within(self._identity(), admission)
+        if step != held:
+            # Batches are smaller at once, and larger only after the try.
+            batcher.set_budget(min(step, held).tokens)
+            try:
+                await self._on(self._model_thread, self._resize, step)
+                held = step
+            finally:
+                batcher.set_budget(held.tokens)
+        return plan.report(self._identity(), held)
+
+    def _resize(self, step: Step) -> None:
+        """Moves the model to `step`, or leaves it where it was. Runs on the
+        model thread, so never during a batch."""
+        plan, model, before = self._plan, self._model, self._held
+        assert plan is not None and before is not None
+        self._held = max(step, before)
+        try:
+            with self._torch_errors():
+                self._limit_pytorch(plan.weights + step.workspace)
+                if step > before:
+                    model.try_batches(batch_shapes(step.tokens, model.max_length))
+                elif (kept := self._empty_cache()) > plan.weights + step.workspace:
+                    raise Failure.resource_exhausted(f"PyTorch still holds {kept} bytes with no batch running")
+        except BaseException as error:
+            _forget_frames(error)
+            if not self._broken:
+                self._limit_pytorch(plan.weights + before.workspace)
+                self._empty_cache()
+            self._held = before
+            raise
+        self._held = step
 
     # Requests
 
@@ -268,15 +328,16 @@ class TransformersBackend(ManagedBackend):
     # Reports
 
     async def actual_memory(self) -> MemoryReport:
-        """The whole plan while a model is loaded. What PyTorch holds between
-        batches is less, but the next batch takes it again."""
-        return MemoryReport() if self._plan is None else self._plan.report(self._identity())
+        """All that is planned for the step the model has. What PyTorch holds
+        between batches is less, but the next batch takes it again."""
+        plan, held = self._plan, self._held
+        return MemoryReport() if plan is None or held is None else plan.report(self._identity(), held)
 
     async def metrics(self) -> Metrics:
-        batcher = self._batcher
+        plan, held, batcher = self._plan, self._held, self._batcher
         return Metrics(
             inference_time=self._batch_seconds,
-            memory_usage=0 if self._plan is None else self._plan.weights + self._plan.workspace,
+            memory_usage=0 if plan is None or held is None else plan.weights + held.workspace,
             batch_size=0 if batcher is None else batcher.last_batch_size,
             queue_depth=0 if batcher is None else batcher.waiting,
             error_rate=self._failed / self._requests if self._requests else 0.0,

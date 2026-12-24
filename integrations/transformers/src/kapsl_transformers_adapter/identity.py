@@ -20,4 +20,4 @@ TASKS = ("embed", "classify", "rerank")
 # Requests are grouped here and not by the engine (`batching`): the protocol
 # has no error for one request of a batch, so a text that is too long would
 # fail the requests around it.
-CAPABILITIES = Capabilities(cancellation=True, concurrent_inference=True)
+CAPABILITIES = Capabilities(cancellation=True, concurrent_inference=True, elastic_memory=True)
