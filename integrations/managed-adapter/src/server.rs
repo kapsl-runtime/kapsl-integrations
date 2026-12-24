@@ -447,6 +447,15 @@ fn dispatch<B: Backend>(
                 },
             )
         }
+        // No backend on this crate has elastic memory, so `Backend` has no
+        // methods for it.
+        Command::MemoryDemand | Command::ResizeMemory { .. } => shared.out.send(
+            id,
+            error(failure(
+                ErrorCode::Unsupported,
+                "elastic memory is not implemented",
+            )),
+        ),
         Command::Shutdown => unreachable!("shutdown is handled by the loop"),
     }
 }

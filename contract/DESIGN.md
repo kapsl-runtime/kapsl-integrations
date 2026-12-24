@@ -67,6 +67,7 @@ Every backend implements the same methods, whichever way it runs:
 | `cancel` | if `cancellation` | Stop requests and confirm they are quiet. |
 | `actual_memory`, `metrics`, `model_info`, `batching_policy` | yes | Reports. |
 | `kv_capabilities`, `kv_topology` | if KV participation | KV reports. |
+| `memory_demand`, `resize_memory` | if `elastic_memory` (managed only) | Give memory of a loaded model back and take it again. Added after 0.3.3. |
 | `health` | yes | Liveness. |
 | `unload`, `shutdown` | yes | Release everything and confirm it. |
 

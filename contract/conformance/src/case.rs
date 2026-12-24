@@ -41,6 +41,10 @@ pub struct Case {
     /// cancellation.
     #[serde(default)]
     pub stream_request: Option<InferenceRequest>,
+    /// A request that needs more than the smallest elastic memory the pack
+    /// starts with. `request` itself must fit it.
+    #[serde(default)]
+    pub elastic_request: Option<InferenceRequest>,
     /// The exact output `request` must produce, if known.
     #[serde(default)]
     pub expect_output: Option<BinaryTensorPacket>,

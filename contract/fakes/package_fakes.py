@@ -144,7 +144,9 @@ def manifest_fields(backend: str, entrypoint: str, version: str, kapsl_version: 
         "formats": FORMATS,
         "model_types": MODEL_TYPES,
         "tasks": TASKS,
-        "capabilities": dict(CAPABILITIES) if native else {**CAPABILITIES, "openai_wire": False},
+        "capabilities": (
+            dict(CAPABILITIES) if native else {**CAPABILITIES, "openai_wire": False, "elastic_memory": True}
+        ),
         "memory_behavior": {
             "planned_reporting": True,
             "live_reporting": True,

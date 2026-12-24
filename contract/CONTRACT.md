@@ -12,7 +12,7 @@ what every backend must do on top of them, whichever one it uses.
 | Part | Defined by |
 |---|---|
 | Native transport, C function table `kapsl_backend_v1` | `kapsl-backend-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-backend-abi/README.md), `include/kapsl_backend_v1.h`) |
-| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.1 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-managed-abi/README.md)) |
+| Managed transport, `kapsl-managed-v1` over a child process's stdin and stdout | `kapsl-managed-abi` 0.2 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-managed-abi/README.md)) |
 | KV participation and the `kapsl-kv-native` host extension | `kapsl-kv-abi` 0.6 ([README](https://github.com/kapsl-runtime/kapsl-sdk/blob/main/crates/contracts/kapsl-kv-abi/README.md)) |
 | Tensor requests, results and reports | `kapsl-engine-api` 0.3 (JSON representations) |
 | The pack manifest | [`schema/backend-pack.v1.json`](schema/backend-pack.v1.json) in this directory |
@@ -124,6 +124,7 @@ Every backend implements the same methods on either transport.
 | model info | always | `model_info` | `model_info` |
 | batching policy | always | `batching_policy` | `batching_policy` |
 | KV capabilities, KV topology | if `kv_participation` | `kv_capabilities`, `kv_topology` | `kv_capabilities`, `kv_topology` |
+| memory demand, resize memory | if `elastic_memory` (managed only) | none | `memory_demand`, `resize_memory` |
 | health | always | `health_check` | `health` |
 | unload | always | `unload` | `unload` |
 | shutdown | always | `shutdown` | `shutdown` |
@@ -196,6 +197,39 @@ The manifest's `memory` and `memory_behavior` fields describe the backend's
 memory before it is downloaded, so the engine can refuse a pack that cannot
 fit without fetching it.
 
+### Elastic memory (optional, managed only)
+
+Some memory of a loaded model depends on the work it does, for example the
+workspace for a batch. A managed backend that declares `elastic_memory` can give
+such memory back, and take it again, while the model serves. It is off unless
+the model package turns it on (section 4); `initialize` then carries
+`elastic_memory: true`.
+
+- **Off**, the backend plans the most it needs and its memory demand is empty.
+- **On**, each elastic allocation has a fixed list of sizes, its *steps*.
+  Planned memory *must* name each one at its smallest step, and load *must*
+  take no more than that.
+- **memory demand** names the loaded model's elastic allocations: their steps,
+  the step held now, the smallest step that serves the waiting work, and the
+  step the recent work could have used. It is empty when no model is loaded.
+- **resize memory** replaces the grant of the loaded model. It fails when no
+  model is loaded. The backend answers with the memory it then holds, which
+  *must* be inside the new grant.
+  - A larger grant is a permission. The backend *may* stay below it, and *must*
+    prove that a step fits before work relies on it.
+  - For a smaller grant, the backend waits for the device work that uses the
+    memory and releases it before it answers. Only then does the engine count
+    the memory as free.
+  - A backend that cannot follow the grant answers "out of resources". It then
+    holds what it held before, under the old grant.
+- The engine may send both while inference runs, whatever `concurrent_inference`
+  says. Requests that run or wait *must not* fail because of a resize. It sends
+  one resize at a time, and none beside load or unload.
+- A request that needs a larger step than the one held waits for the engine to
+  grant it, and fails with "out of resources" when that takes too long. Requests
+  that fit go on meanwhile.
+- A model that is unloaded and loaded again starts at its smallest steps.
+
 ## 4. Settings
 
 A model package may carry settings for a backend under
@@ -213,9 +247,10 @@ aliases. An operator may override single settings at load time.
 - A setting *must not* change which memory the engine admitted or which
   devices it assigned. Those come from the engine only.
 
-Settings the engine itself acts on are not backend settings. Elastic KV, for
-example, is turned on or off with `metadata.serving.kv.live_resize` for any
-backend.
+Settings the engine itself acts on are not backend settings. For example,
+`metadata.serving.kv.live_resize` turns elastic KV on or off for a backend that
+shares the engine's KV memory (section 7), and elastic memory for one that
+declares `elastic_memory` (section 3).
 
 ## 5. Requests
 

@@ -15,7 +15,7 @@ from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional, Sequence, 
 
 from . import _json
 from ._json import ProtocolError
-from .memory import Admission, MemoryReport
+from .memory import Admission, ElasticAllocation, MemoryReport
 from .openai import OpenAiChunk, OpenAiWireRequest, OpenAiWireResponse, OpenAiWireResponseHead
 from .reports import BatchingPolicy, Health, Metrics, ModelInfo
 from .tensor import InferenceRequest, TensorPacket
@@ -91,6 +91,8 @@ class Method(enum.Enum):
     INFER_STREAM = "infer_stream"
     CANCEL = "cancel"
     ACTUAL_MEMORY = "actual_memory"
+    MEMORY_DEMAND = "memory_demand"
+    RESIZE_MEMORY = "resize_memory"
     METRICS = "metrics"
     MODEL_INFO = "model_info"
     BATCHING_POLICY = "batching_policy"
@@ -169,9 +171,10 @@ class Capabilities:
     concurrent_inference: bool = False
     openai_wire: bool = False
     kv_participation: bool = False
+    elastic_memory: bool = False
 
     def to_json(self) -> Dict[str, Any]:
-        return {
+        value = {
             "batching": self.batching,
             "streaming": self.streaming,
             "cancellation": self.cancellation,
@@ -180,6 +183,10 @@ class Capabilities:
             "openai_wire": self.openai_wire,
             "kv_participation": self.kv_participation,
         }
+        # Left out when false, so other packs read as they always did.
+        if self.elastic_memory:
+            value["elastic_memory"] = self.elastic_memory
+        return value
 
 
 @dataclass(frozen=True)
@@ -220,6 +227,8 @@ class Descriptor:
             methods.add(Method.CANCEL)
         if capabilities.kv_participation:
             methods.update((Method.KV_CAPABILITIES, Method.KV_TOPOLOGY))
+        if capabilities.elastic_memory:
+            methods.update((Method.MEMORY_DEMAND, Method.RESIZE_MEMORY))
         return cls(
             backend=backend,
             profile=profile,
@@ -262,6 +271,8 @@ class Descriptor:
             (self.capabilities.cancellation, Method.CANCEL),
             (self.capabilities.kv_participation, Method.KV_CAPABILITIES),
             (self.capabilities.kv_participation, Method.KV_TOPOLOGY),
+            (self.capabilities.elastic_memory, Method.MEMORY_DEMAND),
+            (self.capabilities.elastic_memory, Method.RESIZE_MEMORY),
         ):
             if enabled != (method in self.methods):
                 raise ValueError(f"managed capability and {method.value} declaration disagree")
@@ -313,7 +324,9 @@ class Initialize:
     engine's endpoint for the separate KV contract, or None. When it has a
     `live_resize` entry, the model package turned elastic KV on: the
     backend registers a KV pool the engine can resize, or answers
-    `unsupported`.
+    `unsupported`. `elastic_memory` is true when the model package turned
+    elastic memory on: the backend plans each elastic allocation at its
+    smallest step.
     """
 
     backend: str
@@ -323,6 +336,7 @@ class Initialize:
     manifest: Mapping[str, Any]
     options: Mapping[str, Any]
     kv_connection: Optional[Any] = None
+    elastic_memory: bool = False
 
     def validate(self) -> None:
         if (
@@ -341,7 +355,18 @@ class Initialize:
     @classmethod
     def from_json(cls, value: Any, what: str = "initialize config") -> "Initialize":
         source = _json.obj(
-            value, what, ("backend", "profile", "pack_version", "devices", "manifest", "options", "kv_connection")
+            value,
+            what,
+            (
+                "backend",
+                "profile",
+                "pack_version",
+                "devices",
+                "manifest",
+                "options",
+                "kv_connection",
+                "elastic_memory",
+            ),
         )
         return cls(
             backend=_json.string(_json.field(source, "backend", what), f"{what} backend"),
@@ -354,10 +379,11 @@ class Initialize:
             manifest=_json.field(source, "manifest", what),
             options=_json.obj(_json.field(source, "options", what), f"{what} options"),
             kv_connection=source.get("kv_connection"),
+            elastic_memory=_json.boolean(source.get("elastic_memory", False), f"{what} elastic_memory"),
         )
 
     def to_json(self) -> Dict[str, Any]:
-        return {
+        value = {
             "backend": self.backend,
             "profile": self.profile,
             "pack_version": self.pack_version,
@@ -366,6 +392,9 @@ class Initialize:
             "options": dict(self.options),
             "kv_connection": self.kv_connection,
         }
+        if self.elastic_memory:
+            value["elastic_memory"] = True
+        return value
 
 
 @dataclass(frozen=True)
@@ -426,6 +455,7 @@ _COMMAND_FIELDS: Dict[Method, Tuple[str, ...]] = {
     Method.INFER_BATCH: ("requests", "admission"),
     Method.INFER_STREAM: ("request", "admission"),
     Method.CANCEL: ("request_ids",),
+    Method.RESIZE_MEMORY: ("admission",),
 }
 
 
@@ -459,6 +489,8 @@ class Command:
         elif method is Method.LOAD:
             if not self.model_path:
                 raise ValueError("model path must not be empty")
+            _present(self.admission).validate_for([])
+        elif method is Method.RESIZE_MEMORY:
             _present(self.admission).validate_for([])
         elif method is Method.CANCEL:
             ids = self.request_ids
@@ -598,6 +630,10 @@ class Response:
     @staticmethod
     def memory(report: MemoryReport) -> Dict[str, Any]:
         return {"kind": "memory", "report": report.to_json()}
+
+    @staticmethod
+    def memory_demand(allocations: Sequence[ElasticAllocation]) -> Dict[str, Any]:
+        return {"kind": "memory_demand", "allocations": [allocation.to_json() for allocation in allocations]}
 
     @staticmethod
     def metrics(metrics: Metrics) -> Dict[str, Any]:

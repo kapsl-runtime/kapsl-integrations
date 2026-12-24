@@ -1,6 +1,8 @@
 """The loop's rules, driven over pipes the way the engine drives an adapter."""
 
+import asyncio
 import json
+import threading
 import time
 import unittest
 from unittest import mock
@@ -10,8 +12,12 @@ from harness import INITIALIZE, LOAD, OWNER, Adapter, TestBackend, grant, infer,
 from kapsl_managed_adapter import (
     Capabilities,
     Descriptor,
+    ElasticAllocation,
     Failure,
     ManagedBackend,
+    MemoryClass,
+    MemoryDomain,
+    MemoryReport,
     ServeEndKind,
     TensorPacket,
     check_backend,
@@ -141,6 +147,119 @@ class Lifecycle(AdapterCase):
         self.assertEqual(adapter.call({"method": "shutdown"}), ACK)
         self.assertEqual(adapter.join().kind, ServeEndKind.SHUTDOWN)
         self.assertEqual(backend.calls, ["shutdown"])
+
+
+ELASTIC = {"method": "initialize", "config": {**INITIALIZE["config"], "elastic_memory": True}}
+DEMAND = {"method": "memory_demand"}
+
+
+def resize(size):
+    limits = {"allocations": [{"allocation_id": "w", "domain": {"kind": "host"}, "class": "transient-workspace",
+                               "bytes": size}]}
+    return {"method": "resize_memory", "admission": {"grant_id": "new", "request_ids": [], "limits": limits}}
+
+
+class ElasticBackend(TestBackend):
+    """Takes all of each grant. A grant of 66 bytes waits for `go`."""
+
+    __test__ = False
+
+    def __init__(self, **capabilities):
+        super().__init__(elastic_memory=True, **capabilities)
+        self.held = 64
+        self.demand = None
+        self.resizing = threading.Event()
+        self.go = threading.Event()
+
+    async def memory_demand(self):
+        self.calls.append("memory_demand")
+        if self.demand is not None:
+            return self.demand
+        return [ElasticAllocation("w", MemoryDomain.host(), (64, 65, 66, 512), self.held, 64, 64)]
+
+    async def resize_memory(self, admission):
+        size = admission.limits.total_bytes()
+        self.calls.append(f"resize {size}")
+        if size < 64:
+            raise Failure.resource_exhausted("too small")
+        if size == 66:
+            self.resizing.set()
+            await asyncio.get_running_loop().run_in_executor(None, self.go.wait)
+        self.calls.append(f"resized {size}")
+        self.held = size
+        held = size * 2 if size == 512 else size
+        return MemoryReport.single("w", MemoryDomain.host(), MemoryClass.TRANSIENT_WORKSPACE, held)
+
+
+class ElasticMemory(AdapterCase):
+    def test_it_is_off_unless_the_engine_turns_it_on(self):
+        backend = ElasticBackend()
+        adapter = self.start(backend).ready()
+        self.assertEqual(adapter.call(DEMAND), {"kind": "memory_demand", "allocations": []})
+        self.assertEqual(code(adapter.call(resize(128))), "invalid_argument")
+        self.assertEqual(backend.calls, ["initialize", "load"])
+
+    def test_a_backend_without_it_refuses_the_switch(self):
+        adapter = self.start()
+        self.assertEqual(code(adapter.call(ELASTIC)), "unsupported")
+        self.assertEqual(code(adapter.call(DEMAND)), "unsupported")
+        self.assertEqual(adapter.call(INITIALIZE), ACK)
+
+    def test_a_loaded_model_follows_its_grant(self):
+        backend = ElasticBackend()
+        adapter = self.start(backend)
+        self.assertEqual(adapter.call(ELASTIC), ACK)
+        self.assertEqual(adapter.call(DEMAND)["allocations"], [])
+        self.assertEqual(code(adapter.call(resize(65))), "not_ready")
+        self.assertEqual(adapter.call(LOAD), ACK)
+        self.assertEqual(adapter.call(DEMAND)["allocations"][0]["held"], 64)
+        self.assertEqual(adapter.call(resize(65))["report"]["allocations"][0]["bytes"], 65)
+        self.assertEqual(adapter.call(DEMAND)["allocations"][0]["held"], 65)
+        self.assertEqual(code(adapter.call(resize(63))), "resource_exhausted")
+        self.assertEqual(adapter.call(DEMAND)["allocations"][0]["held"], 65)
+        self.assertEqual(adapter.call({"method": "unload"}), ACK)
+        self.assertEqual(adapter.call(DEMAND)["allocations"], [])
+        self.assertEqual(code(adapter.call(resize(65))), "not_ready")
+
+    def test_what_the_engine_would_refuse_becomes_a_backend_error(self):
+        backend = ElasticBackend()
+        adapter = self.start(backend)
+        adapter.call(ELASTIC)
+        adapter.call(LOAD)
+        answer = adapter.call(resize(512))
+        self.assertEqual(code(answer), "backend_error")
+        self.assertIn("1024 bytes of host memory after a resize to 512", answer["error"]["message"])
+        good = ElasticAllocation("w", MemoryDomain.host(), (64, 512), 64, 64, 64)
+        for demand in ("none", [good, good], [{"allocation_id": "w"}],
+                       [ElasticAllocation("w", MemoryDomain.host(), (64, 512), 65, 64, 64)]):
+            with self.subTest(demand=demand):
+                backend.demand = demand
+                self.assertEqual(code(adapter.call(DEMAND)), "backend_error")
+
+    def test_it_overlaps_inference_but_neither_itself_nor_unload(self):
+        backend = ElasticBackend()
+        adapter = self.start(backend)
+        adapter.call(ELASTIC)
+        adapter.call(LOAD)
+        running = adapter.send(infer(1, "wait"))
+        waiting = adapter.send(resize(66))
+        self.assertTrue(backend.resizing.wait(10))
+        # While one resize runs: a report and a request are answered, a
+        # second resize and the unload wait.
+        second = adapter.send(resize(65))
+        self.assertEqual(adapter.call(DEMAND)["kind"], "memory_demand")
+        self.assertEqual(adapter.call(infer(2))["kind"], "result")
+        self.assertEqual(adapter.call({"method": "cancel", "request_ids": [1]}), CANCELLED_1)
+        self.assertEqual(code(adapter.receive(running)[0]), "cancelled")
+        unload = adapter.send({"method": "unload"})
+        time.sleep(0.1)
+        self.assertNotIn("resize 65", backend.calls)
+        self.assertNotIn("unload", backend.calls)
+        backend.go.set()
+        for command in (waiting, second):
+            self.assertEqual(adapter.receive(command)[0]["kind"], "memory")
+        self.assertEqual(adapter.receive(unload)[0], ACK)
+        self.assertEqual(backend.calls[-4:], ["resized 66", "resize 65", "resized 65", "unload"])
 
 
 class Ownership(AdapterCase):
