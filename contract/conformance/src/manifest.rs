@@ -26,6 +26,8 @@ pub struct Capabilities {
     pub concurrent_inference: bool,
     #[serde(default)]
     pub openai_wire: bool,
+    #[serde(default)]
+    pub elastic_memory: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

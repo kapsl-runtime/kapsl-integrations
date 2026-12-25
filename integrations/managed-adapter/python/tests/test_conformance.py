@@ -94,7 +94,7 @@ class FakePythonPackConformance(unittest.TestCase):
         for expected in ("describe", "initialize.rejects-unknown-settings", "load", "infer", "infer.concurrent",
                          "infer-batch", "infer-stream", "cancel.stream", "cancel.unknown-fails",
                          "admission.foreign-grant-fails", "unload.releases-memory", "reload", "shutdown",
-                         "protocol.clean"):
+                         "protocol.clean", "elastic.waits-for-growth", "elastic.shrink", "elastic.reload"):
             self.assertIn(expected, ran)
         # The pack ran from its own files only.
         self.assertFalse(list((self.work / "pack" / "root").rglob("__pycache__")))

@@ -58,8 +58,7 @@ new requests wait, and the next batch takes as many of similar length as
 
 ## Memory
 
-These models have no KV cache, so there is nothing to grow or shrink while
-they serve: `live_resize` is refused. The plan has three parts.
+The plan has three parts.
 
 | Part | From |
 |---|---|
@@ -76,6 +75,32 @@ mixture-of-experts models.
 On a GPU the adapter caps PyTorch at the planned weights and workspace, and
 runs the largest batches once while it loads. If the plan is too small, the
 load fails; it never takes memory planned for another model.
+
+### Elastic memory
+
+These models have no KV cache, but most of the memory beside the weights is
+the workspace for a full batch, and a model needs that only under load. When
+the model package turns elastic memory on, the engine moves the workspace
+between steps while the model serves
+([contract](../../contract/CONTRACT.md), section 3):
+
+- The steps are batches of 2048, 4096, 8192, ... tokens, up to
+  `max_batch_tokens`. Steps that need the same memory are one.
+- The model loads with the smallest. It asks for the step that its recent
+  batches would have filled, or that a waiting text needs.
+- A larger step is used only after its largest batch has run once. If that
+  fails, the model keeps the step it had.
+- Before a step down is reported, the running batch has ended and PyTorch has
+  given the memory back.
+- A text with more tokens than the step waits for a larger one, and shorter
+  texts pass it. If none is granted within 30 seconds, the request fails as out
+  of resources.
+
+It is meant for a GPU. It works on a CPU, but there a larger batch is no faster,
+and trying one can take seconds.
+
+Without elastic memory the workspace always has the largest step, and every
+text within `max_length` fits at once.
 
 ## Safety
 

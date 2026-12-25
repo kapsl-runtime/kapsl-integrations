@@ -360,6 +360,7 @@ fn initialize() -> Command {
             manifest: serde_json::json!({}),
             options: BTreeMap::new(),
             kv_connection: None,
+            elastic_memory: false,
         },
     }
 }

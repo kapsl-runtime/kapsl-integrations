@@ -67,6 +67,7 @@ Every backend implements the same methods, whichever way it runs:
 | `cancel` | if `cancellation` | Stop requests and confirm they are quiet. |
 | `actual_memory`, `metrics`, `model_info`, `batching_policy` | yes | Reports. |
 | `kv_capabilities`, `kv_topology` | if KV participation | KV reports. |
+| `memory_demand`, `resize_memory` | if `elastic_memory` (managed only) | Give memory of a loaded model back and take it again. Added after 0.3.3. |
 | `health` | yes | Liveness. |
 | `unload`, `shutdown` | yes | Release everything and confirm it. |
 
@@ -225,3 +226,42 @@ replacements are listed in the design review.
 5. Engine: delete the backend-specific code.
 6. Tests on every platform, one GPU run (including the managed-traffic
    measurement), then 0.3.3.
+
+## Managed packs in a container (0.3.4)
+
+Tracking issue: kapsl-runtime/kapsl-engine#472. A managed pack may run its
+entrypoint inside a container image. The contract text is "Running in a
+container" in [CONTRACT.md](CONTRACT.md).
+
+Why the engine runs the container itself: a pack whose entrypoint wraps
+`docker run -i` gets the protocol through, but the process group the engine
+stops holds only the docker client. A backend that outlives the grace period
+keeps running in its container, with its GPU memory, while the engine counts
+that memory as free.
+
+Decisions (confirmed 2026-12-15):
+
+1. The signed manifest pins the image by digest. The engine never runs an image
+   by tag.
+2. The engine starts and stops the container. A stop is proven when the
+   container no longer exists, never when only a client process is gone.
+3. Linux only, with Docker. Docker Desktop on Windows and macOS runs containers
+   in a VM, where GPU memory handles cannot be passed.
+4. **Out of scope: attaching to a backend server that something else started.**
+   The engine could neither admit that server's memory before it was allocated
+   nor prove it was freed, so memory admission, reclaim and restarts would rest
+   on numbers the engine cannot check.
+
+Manifest shape: `container` names only the image (`image`, `image_bytes`,
+`shm_bytes`). The entrypoint stays a signed file of the pack, run inside the
+image with the installed pack mounted at its host path. The adapter's code is
+then covered by the pack's checksums and the backend's userland by the image
+digest, and a pack can use an upstream backend image unchanged instead of a
+Kapsl build of it.
+
+Not in the first version:
+
+- KV participation from a container. The pool's segments reach a participant
+  as file descriptors over a Unix socket, and CUDA has to import those handles
+  inside the container. That needs a GPU check first (engine #477).
+- A network for the container. The protocol needs none, and packs work offline.

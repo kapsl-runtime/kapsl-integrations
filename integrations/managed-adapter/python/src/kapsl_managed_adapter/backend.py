@@ -8,7 +8,7 @@ import threading
 from typing import Any, Awaitable, List, Mapping, Sequence, Tuple, TypeVar
 
 from ._out import StreamSink
-from .memory import Admission, MemoryReport
+from .memory import Admission, ElasticAllocation, MemoryReport
 from .protocol import Descriptor, Failure, Initialize, InstanceIdentity, Output, Request, ResultItem
 from .reports import BatchingPolicy, Health, Metrics, ModelInfo
 
@@ -158,6 +158,26 @@ class ManagedBackend(abc.ABC):
     @abc.abstractmethod
     async def actual_memory(self) -> MemoryReport:
         """The memory held now. Empty once the model is unloaded."""
+
+    async def memory_demand(self) -> Sequence[ElasticAllocation]:
+        """What the loaded model's elastic allocations hold and could use.
+        Must answer at once, also while inference runs. Called only while a
+        model is loaded and the model package turned elastic memory on; the
+        loop answers the other cases. Needs the `elastic_memory` capability."""
+        raise Failure.unsupported("this backend does not implement memory_demand")
+
+    async def resize_memory(self, admission: Admission) -> MemoryReport:
+        """Replaces the loaded model's grant and returns the memory held
+        then, which must be inside it. May run beside inference, and no
+        request may fail because of it.
+
+        A larger grant is a permission: prove that a step fits before work
+        relies on it. For a smaller one, wait for the device work that uses
+        the memory, and release it. Raise the `resource_exhausted` failure,
+        keeping what is held, when the backend cannot follow. Called like
+        `memory_demand`, one call at a time, and never beside `unload`. Needs
+        the `elastic_memory` capability."""
+        raise Failure.unsupported("this backend does not implement resize_memory")
 
     @abc.abstractmethod
     async def metrics(self) -> Metrics:
