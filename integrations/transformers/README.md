@@ -15,7 +15,7 @@ It needs an engine that chooses packs by their manifest (0.3.3).
 | | |
 |---|---|
 | Pack | `transformers`, alias `pytorch` |
-| Profiles | `cpu`, `cu130` (one CUDA device); Linux x86_64 |
+| Profiles | `cpu`, `cu130` (one CUDA device); `cpu-container`, `cu130-container`, the same in the container image of the Kapsl release; Linux x86_64 |
 | Format | `safetensors`: `model.safetensors`, or the shards in `model.safetensors.index.json` |
 | Model types | `embedding`, `seq-classifier` |
 

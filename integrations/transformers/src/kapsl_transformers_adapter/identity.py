@@ -12,8 +12,10 @@ from . import __version__
 BACKEND = "transformers"
 ALIASES = ("pytorch",)
 PACK_VERSION = __version__
-# The devices of each profile.
-PROFILES = {"cpu": "cpu", "cu130": "cuda"}
+# The devices of each profile. A `-container` profile is the same adapter
+# without a Python environment of its own: it runs in the container image
+# its release builds from the profile it names, which brings one.
+PROFILES = {"cpu": "cpu", "cu130": "cuda", "cpu-container": "cpu", "cu130-container": "cuda"}
 FORMATS = ("safetensors",)
 MODEL_TYPES = ("embedding", "seq-classifier")
 TASKS = ("embed", "classify", "rerank")
