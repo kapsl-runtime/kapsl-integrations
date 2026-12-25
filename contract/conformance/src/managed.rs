@@ -14,15 +14,16 @@ use kapsl_engine_api::{
     BinaryTensorPacket, InferenceRequest, KvBackendCapabilities, KvTopology, MemoryReport,
 };
 use kapsl_managed_abi::{
-    read_frame, write_frame, Admission, Command, Descriptor, DeviceAssignment, Envelope, ErrorCode,
-    Failure, Initialize, Input, InstanceIdentity, Output, Request, Response, StreamProgress,
+    read_frame, write_frame, Admission, Command, Descriptor, DeviceAssignment, ElasticAllocation,
+    Envelope, ErrorCode, Failure, Initialize, Input, InstanceIdentity, Output, Request, Response,
+    StreamProgress,
 };
 use serde_json::{Map, Value};
 
 use crate::case::Case;
 use crate::manifest::{normalized, PackManifest};
 use crate::report::Report;
-use crate::suite::{expect_error, CallError, CallResult, Ids, Instance, Kind, Pack, StreamRun};
+use crate::suite::{expect_error, ok, CallError, CallResult, Ids, Instance, Kind, Pack, StreamRun};
 
 const PROTOCOL_ARGUMENT: &str = "--kapsl-managed-protocol=1";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,7 +59,7 @@ fn unexpected(response: &Response) -> CallError {
 }
 
 /// One adapter process and the routing of its responses.
-struct Client {
+pub struct Client {
     child: Child,
     stdin: Mutex<ChildStdin>,
     owner: InstanceIdentity,
@@ -181,7 +182,7 @@ impl Client {
         }
     }
 
-    fn send(&self, command: &Command) -> CallResult<(u64, Receiver<(u64, Response)>)> {
+    pub fn send(&self, command: &Command) -> CallResult<(u64, Receiver<(u64, Response)>)> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (route, receiver) = mpsc::channel();
         self.routes
@@ -206,7 +207,7 @@ impl Client {
             .remove(&id);
     }
 
-    fn receive(
+    pub fn receive(
         &self,
         command: &Command,
         id: u64,
@@ -247,6 +248,16 @@ impl Client {
         match self.call(command)? {
             Response::Memory { report } => Ok(report),
             other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Why the exchange was not clean, if it was not.
+    pub fn clean(&self) -> Result<String, String> {
+        let violations = self.violations.lock().unwrap_or_else(|p| p.into_inner());
+        if violations.is_empty() {
+            Ok("every message was well-formed, owned and expected".into())
+        } else {
+            Err(violations.join("; "))
         }
     }
 
@@ -341,6 +352,7 @@ fn check_descriptor(descriptor: &Descriptor, manifest: &PackManifest) -> Result<
         ),
         ("kv_participation", d.kv_participation, m.kv_participation),
         ("openai_wire", d.openai_wire, m.openai_wire),
+        ("elastic_memory", d.elastic_memory, m.elastic_memory),
     ];
     for (key, described, signed) in capabilities {
         if described != signed {
@@ -417,10 +429,13 @@ impl ManagedPack {
     fn spawn(&self) -> CallResult<Client> {
         Client::spawn(&self.program, self.starts.fetch_add(1, Ordering::SeqCst))
     }
-}
 
-impl Pack for ManagedPack {
-    fn start(&self, settings: &Map<String, Value>) -> CallResult<Box<dyn Instance>> {
+    /// Start an instance; `elastic_memory` is the model package's switch.
+    pub fn instance(
+        &self,
+        settings: &Map<String, Value>,
+        elastic_memory: bool,
+    ) -> CallResult<ManagedInstance> {
         let client = self.spawn()?;
         let descriptor = client.describe()?;
         check_descriptor(&descriptor, &self.manifest).map_err(CallError::protocol)?;
@@ -433,15 +448,27 @@ impl Pack for ManagedPack {
                 manifest: self.model_manifest.clone(),
                 options: settings.clone().into_iter().collect::<BTreeMap<_, _>>(),
                 kv_connection: self.kv_connection.clone(),
+                elastic_memory,
             },
         })?;
-        Ok(Box::new(ManagedInstance { client, grants: 0 }))
+        Ok(ManagedInstance {
+            client,
+            grants: 0,
+            declares_elastic_memory: self.manifest.capabilities.elastic_memory,
+        })
     }
 }
 
-struct ManagedInstance {
-    client: Client,
+impl Pack for ManagedPack {
+    fn start(&self, settings: &Map<String, Value>) -> CallResult<Box<dyn Instance>> {
+        Ok(Box::new(self.instance(settings, false)?))
+    }
+}
+
+pub struct ManagedInstance {
+    pub client: Client,
     grants: u64,
+    declares_elastic_memory: bool,
 }
 
 fn tensor_request(request_id: u64, request: &InferenceRequest) -> Request {
@@ -476,7 +503,7 @@ impl ManagedInstance {
         self.admission(vec![request_id], limits)
     }
 
-    fn infer_command(&mut self, request_id: u64, request: &InferenceRequest) -> Command {
+    pub fn infer_command(&mut self, request_id: u64, request: &InferenceRequest) -> Command {
         let admission = self.request_grant(request_id, request);
         Command::Infer {
             request: tensor_request(request_id, request),
@@ -484,7 +511,26 @@ impl ManagedInstance {
         }
     }
 
-    fn result(&self, response: Response) -> CallResult<BinaryTensorPacket> {
+    pub fn memory_demand(&self) -> CallResult<Vec<ElasticAllocation>> {
+        match self.client.call(Command::MemoryDemand)? {
+            Response::MemoryDemand { allocations } => Ok(allocations),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub fn resize_command(&mut self, limits: &MemoryReport) -> Command {
+        Command::ResizeMemory {
+            admission: self.admission(Vec::new(), limits.clone()),
+        }
+    }
+
+    /// Replace the model's grant. The answer was checked against it.
+    pub fn resize(&mut self, limits: &MemoryReport) -> CallResult<MemoryReport> {
+        let command = self.resize_command(limits);
+        self.client.memory(command)
+    }
+
+    pub fn result(&self, response: Response) -> CallResult<BinaryTensorPacket> {
         match response {
             Response::Result { result } => tensor(result.output),
             other => Err(unexpected(&other)),
@@ -750,20 +796,20 @@ impl Instance for ManagedInstance {
             expect_error(outcome, "inference under another request's grant"),
         );
 
-        let violations = self
-            .client
-            .violations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        report.record(
-            "protocol.clean",
-            if violations.is_empty() {
-                Ok("every message was well-formed, owned and expected".into())
-            } else {
-                Err(violations.join("; "))
-            },
-        );
+        // The model package did not turn elastic memory on.
+        if self.declares_elastic_memory {
+            report.record(
+                "elastic.off",
+                ok(self.memory_demand()).and_then(|rows| {
+                    if rows.is_empty() {
+                        Ok("no demand while elastic memory is off".into())
+                    } else {
+                        Err(format!("{} allocation(s) are elastic", rows.len()))
+                    }
+                }),
+            );
+        }
+        report.record("protocol.clean", self.client.clean());
     }
 
     fn shutdown(self: Box<Self>) -> Result<String, String> {

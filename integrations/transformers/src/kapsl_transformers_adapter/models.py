@@ -210,8 +210,11 @@ class TextModel(abc.ABC):
         """
         self.width = int(self.forward([self._sample]).shape[1])
         if self.device.type != "cpu":
-            for texts, length in shapes:
-                self.forward(self.batch_of(texts, length))
+            self.try_batches(shapes)
+
+    def try_batches(self, shapes: Sequence[Tuple[int, int]]) -> None:
+        for texts, length in shapes:
+            self.forward(self.batch_of(texts, length))
 
     def batch_of(self, texts: int, length: int) -> List[Features]:
         lengths = [length] * texts

@@ -47,7 +47,7 @@ if __name__ == "__main__":
     run(MyBackend())
 ```
 
-[`examples/fake_pack`](examples/fake_pack/) is a complete backend, about 200
+[`examples/fake_pack`](examples/fake_pack/) is a complete backend, about 350
 lines, with its launcher and its packaging script.
 
 ## What is enforced
@@ -58,7 +58,7 @@ becomes an error response instead of a broken protocol.
 | When | Check |
 |---|---|
 | Creating the backend | Python refuses to create a subclass that leaves an abstract method out. |
-| Before the first command | The descriptor is valid (as the engine checks it). Every method is `async def`, except `descriptor` and `batching_policy`. A declared capability has its method: `batching` needs `infer_batch`, `streaming` needs `infer_stream`, `kv_participation` needs both KV reports. Otherwise the process exits with status 4. |
+| Before the first command | The descriptor is valid (as the engine checks it). Every method is `async def`, except `descriptor` and `batching_policy`. A declared capability has its method: `batching` needs `infer_batch`, `streaming` needs `infer_stream`, `kv_participation` needs both KV reports, `elastic_memory` needs `memory_demand` and `resize_memory`. Otherwise the process exits with status 4. |
 | Reading a command | Wrong types, unknown fields in the protocol's own messages, integers out of range and oversized frames are refused. Integers are exact; ids are never rounded through floats. |
 | After each method | The return value has the declared type and is valid: a `MemoryReport` with distinct allocation ids, a tensor whose bytes fill its shape, batch results in the order of the requests, a `TensorPacket` for a tensor request. Anything else is answered with `backend_error`. |
 | When a method raises | `Failure` is answered with its code. Any other exception is answered with `backend_error` and logged to stderr with its traceback. |
@@ -73,7 +73,9 @@ what the backend itself does:
   sent their last response; cancelling a finished request succeeds and an
   unknown one fails;
 - stream chunks are numbered from zero and followed by exactly one end event;
-- `unload` waits for running inference;
+- `unload` waits for running inference and a running resize;
+- `memory_demand` and `resize_memory` reach the backend only while a model is
+  loaded and the model package turned elastic memory on;
 - `shutdown`, or the engine closing stdin, cancels running requests and then
   calls the backend's `shutdown`. A command still running after that (a
   `load`, a request that ignored its cancellation) is stopped and answered
@@ -100,6 +102,12 @@ the two cannot drift apart unnoticed.
   `admission.limits`. After `unload`, `actual_memory` reports nothing for the
   model. Put the owner in allocation ids (`owner.model_id`,
   `owner.replica_id`).
+- **Elastic memory.** A backend that declares `elastic_memory` reads the switch
+  from `config.elastic_memory`. When it is on, plan and load each elastic
+  allocation at its smallest step, answer `memory_demand` at once, and follow
+  the grants of `resize_memory`. A request that does not fit waits for a larger
+  grant. The example pack's `Workspace` does all of this
+  ([the rules](../../../contract/CONTRACT.md#3-memory)).
 - **Stdout.** `run` sends anything else written to stdout to stderr, so a
   library's `print` cannot corrupt a frame. Log to stderr.
 

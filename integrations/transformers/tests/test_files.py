@@ -10,15 +10,23 @@ from kapsl_transformers_adapter.files import ModelFiles
 from kapsl_transformers_adapter.memory import (
     CUDA_CONTEXT_BYTES,
     HOST_PROCESS_BYTES,
+    MIB,
     WORKSPACE_MIN_BYTES,
     Plan,
+    Step,
     check_admission,
     run_dtype,
+    step_tokens,
     weight_bytes,
 )
 
 OWNER = InstanceIdentity("test-1", 1, 0)
 SIZES = {"F32": 4, "F16": 2, "BF16": 2, "I64": 8, "F8_E4M3": 1}
+
+
+def report(device, weights, workspace):
+    step = Step(64, workspace)
+    return Plan(device, weights, (step,)).report(OWNER, step)
 
 
 def write_json(path, value):
@@ -131,27 +139,52 @@ class MemoryTest(Folder):
             weight_bytes(files, "float32")
 
     def test_the_workspace_has_a_margin_and_a_least_size(self):
-        self.assertEqual(Plan.of(None, 5, 1000 << 20), Plan(None, 5, 1300 << 20))
-        self.assertEqual(Plan.of(None, 5, 10).workspace, WORKSPACE_MIN_BYTES)
+        self.assertEqual(Plan.of(None, 5, [(64, 1000 * MIB)]), Plan(None, 5, (Step(64, 1300 * MIB),)))
+        self.assertEqual(Plan.of(None, 5, [(64, 10)]).steps, (Step(64, WORKSPACE_MIN_BYTES),))
+
+    def test_the_steps_of_elastic_memory(self):
+        for tokens, elastic, steps in (
+            (16384, True, [2048, 4096, 8192, 16384]),
+            (5000, True, [2048, 4096, 5000]),
+            (2048, True, [2048]),
+            (512, True, [512]),
+            (16384, False, [16384]),
+        ):
+            with self.subTest(tokens=tokens, elastic=elastic):
+                self.assertEqual(step_tokens(tokens, elastic), steps)
+        # Two that need no more than the least size are one, and a step has
+        # room for the batches of those below it.
+        peaks = [(1, 10 * MIB), (2, 20 * MIB), (4, 100 * MIB), (8, 90 * MIB), (16, 200 * MIB)]
+        steps = (Step(2, WORKSPACE_MIN_BYTES), Step(8, 130 * MIB), Step(16, 260 * MIB))
+        self.assertEqual(Plan.of(None, 5, peaks).steps, steps)
+
+    def test_the_demand(self):
+        steps = (Step(2048, 100), Step(4096, 200), Step(8192, 400))
+        for required, wanted, expected in ((0, 0, (100, 100)), (2048, 2049, (100, 200)), (4097, 8192, (400, 400))):
+            with self.subTest(required=required, wanted=wanted):
+                row = Plan(3, 1000, steps).demand(OWNER, steps[1], required, wanted)
+                row.validate()
+                self.assertEqual((row.domain, row.steps), (MemoryDomain.cuda(3), (100, 200, 400)))
+                self.assertEqual((row.held, row.required, row.wanted), (200, *expected))
 
     def test_the_report(self):
         host, device = MemoryDomain.host(), MemoryDomain.cuda(3)
-        gpu = Plan(3, 1000, 200).report(OWNER)
+        gpu = report(3, 1000, 200)
         gpu.validate()
         self.assertEqual(gpu.bytes_for_domain(device), 1200 + CUDA_CONTEXT_BYTES)
         self.assertEqual(gpu.bytes_for_domain(host), HOST_PROCESS_BYTES["cuda"])
-        cpu = Plan(None, 1000, 200).report(OWNER)
+        cpu = report(None, 1000, 200)
         cpu.validate()
         self.assertEqual(cpu.total_bytes(), cpu.bytes_for_domain(host))
         self.assertEqual(cpu.total_bytes(), 1200 + HOST_PROCESS_BYTES["cpu"])
 
     def test_a_load_stays_inside_its_grant(self):
-        plan = Plan(0, 1000, 200).report(OWNER)
+        plan = report(0, 1000, 200)
         check_admission(plan, Admission("grant", (), plan))
         with self.assertRaisesRegex(Failure, "on cuda:0 and the grant admits"):
-            check_admission(plan, Admission("grant", (), Plan(0, 1000, 100).report(OWNER)))
+            check_admission(plan, Admission("grant", (), report(0, 1000, 100)))
         with self.assertRaisesRegex(Failure, "the grant admits 0"):
-            check_admission(plan, Admission("grant", (), Plan(1, 1000, 200).report(OWNER)))
+            check_admission(plan, Admission("grant", (), report(1, 1000, 200)))
 
 
 if __name__ == "__main__":

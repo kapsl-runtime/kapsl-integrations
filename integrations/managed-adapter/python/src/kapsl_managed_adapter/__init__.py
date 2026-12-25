@@ -16,7 +16,15 @@ methods hold only what the backend itself does.
 from ._json import ProtocolError
 from ._out import StreamSink
 from .backend import Cancellation, ManagedBackend
-from .memory import Admission, MemoryAllocation, MemoryClass, MemoryDomain, MemoryReport, MemorySource
+from .memory import (
+    Admission,
+    ElasticAllocation,
+    MemoryAllocation,
+    MemoryClass,
+    MemoryDomain,
+    MemoryReport,
+    MemorySource,
+)
 from .openai import (
     OpenAiChunk,
     OpenAiEndpoint,
@@ -66,6 +74,7 @@ __all__ = [
     "Command",
     "Descriptor",
     "DeviceAssignment",
+    "ElasticAllocation",
     "Envelope",
     "ErrorCode",
     "Failure",

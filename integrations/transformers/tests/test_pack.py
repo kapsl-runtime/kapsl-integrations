@@ -44,6 +44,11 @@ def utf8(text):
     return {"shape": [len(data)], "dtype": "utf8", "data_base64": base64.b64encode(data).decode()}
 
 
+def texts(first, *others):
+    others = [{"name": f"document.{index}", "tensor": utf8(text)} for index, text in enumerate(others)]
+    return {"input": utf8(first), "additional_inputs": others}
+
+
 class PackTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -74,18 +79,20 @@ class PackTest(unittest.TestCase):
 
         package(self.work / "pack")
         (self.work / "invalid.safetensors").write_bytes(b"not a model")
+        # Longer than the smallest batch that elastic memory plans for.
+        long = tiny.sentence(3000)
         requests = {
-            "embed": (tiny.embedder, {"input": utf8("w1 w2")}),
-            "classify": (tiny.classifier, {"input": utf8("w1 w2")}),
-            "rerank": (
-                lambda path: tiny.classifier(path, labels=1),
-                {"input": utf8("w1"), "additional_inputs": [{"name": "document.0", "tensor": utf8("w2 w3")}]},
-            ),
+            "embed": (texts("w1 w2"), texts(long)),
+            "classify": (texts("w1 w2"), texts(long)),
+            "rerank": (texts("w1", "w2 w3"), texts("w1", "w2", long)),
         }
         self.assertEqual(set(requests), set(identity.TASKS))
-        for task, (build, request) in requests.items():
+        for task, (request, elastic_request) in requests.items():
             with self.subTest(task):
-                build(self.work / task)
+                if task == "embed":
+                    tiny.embedder(self.work / task, sizes=tiny.GROWS)
+                else:
+                    tiny.classifier(self.work / task, labels=1 if task == "rerank" else 3, **tiny.GROWS)
                 case = self.work / f"{task}.json"
                 case.write_text(
                     json.dumps(
@@ -93,9 +100,10 @@ class PackTest(unittest.TestCase):
                             "model": f"{task}/model.safetensors",
                             "invalid_model": "invalid.safetensors",
                             "devices": [{"kind": "cpu", "device_id": 0}],
-                            "settings": {"max_batch_tokens": 64},
+                            "settings": {"max_batch_tokens": 8192},
                             "model_manifest": {"format": "safetensors", "task": task},
                             "request": request,
+                            "elastic_request": elastic_request,
                         }
                     ),
                     encoding="utf-8",
@@ -137,6 +145,11 @@ class PackTest(unittest.TestCase):
             "cancel.unknown-fails",
             "unload.releases-memory",
             "reload",
+            "elastic.off",
+            "elastic.waits-for-growth",
+            "elastic.overlaps-inference",
+            "elastic.shrink",
+            "elastic.reload",
             "shutdown",
             "protocol.clean",
         ):
