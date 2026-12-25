@@ -163,7 +163,10 @@ start → describe → initialize → planned memory → (engine admits) → loa
   its live memory is reportable.
 - **unload** waits for inference, cancellation and device work to finish and
   releases the model's memory before it reports success. The backend may then
-  be loaded again.
+  be loaded again. It *may* cancel requests that still run after a bounded
+  wait, so that it answers within the engine's unload deadline of 60 seconds:
+  the shared managed adapter runtime waits 30 seconds, then cancels them and
+  gives them 5 seconds to end.
 - **shutdown** is valid in every state, including after a failed initialize or
   load. It releases everything the backend owns, including child processes.
 - **health** and the reports work in every state after initialize.

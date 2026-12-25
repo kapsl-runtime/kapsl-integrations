@@ -23,6 +23,16 @@ pub const PROTOCOL_ARGUMENT: &str = "--kapsl-managed-protocol=1";
 /// responses after the backend shut down.
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
+/// How long unload waits for running requests to end before it cancels
+/// them. With [`SHUTDOWN_DRAIN`] for the cancelled ones to answer, unload
+/// answers well within the minute the engine gives it, so a stuck request
+/// no longer holds the engine's stop (and a wake of the same model) for the
+/// whole minute (kapsl-engine#573).
+#[cfg(not(test))]
+pub(crate) const UNLOAD_DRAIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(crate) const UNLOAD_DRAIN: Duration = Duration::from_secs(2);
+
 /// Why [`serve`] returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServeEnd {
@@ -252,6 +262,45 @@ impl<B> Shared<B> {
             notified.await;
         }
     }
+
+    /// Wait for the running requests before an unload, for at most
+    /// [`UNLOAD_DRAIN`]; then cancel those left and give them
+    /// [`SHUTDOWN_DRAIN`] to send their terminal responses.
+    async fn drain_for_unload(&self) {
+        let running = lock(&self.requests).running();
+        if running == 0 {
+            return;
+        }
+        eprintln!(
+            "managed adapter: unload waits for {running} running request(s), at most {}s",
+            UNLOAD_DRAIN.as_secs()
+        );
+        if tokio::time::timeout(UNLOAD_DRAIN, self.wait_drained())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let left = {
+            let mut requests = lock(&self.requests);
+            requests.cancel_all();
+            requests.running()
+        };
+        eprintln!(
+            "managed adapter: {left} request(s) still ran after {}s; cancelled them to unload",
+            UNLOAD_DRAIN.as_secs()
+        );
+        if tokio::time::timeout(SHUTDOWN_DRAIN, self.wait_drained())
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "managed adapter: {} cancelled request(s) did not end within {}s; unloading anyway",
+                lock(&self.requests).running(),
+                SHUTDOWN_DRAIN.as_secs()
+            );
+        }
+    }
 }
 
 /// Runs one backend call on its own task, so a panic becomes a
@@ -342,7 +391,7 @@ fn dispatch<B: Backend>(
         Command::Unload => {
             let waiting = shared.clone();
             lifecycle(shared, id, method, async move {
-                waiting.wait_drained().await;
+                waiting.drain_for_unload().await;
                 backend.unload().await.map(|()| Response::Ack)
             })
         }
