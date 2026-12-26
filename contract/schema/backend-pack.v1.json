@@ -185,8 +185,32 @@
             "host_bytes": { "$ref": "#/$defs/byteCount" },
             "accelerator_bytes": { "$ref": "#/$defs/byteCount" },
             "workspace_weight_ppm": { "$ref": "#/$defs/byteCount" },
-            "minimum_workspace_bytes": { "$ref": "#/$defs/byteCount" }
+            "minimum_workspace_bytes": { "$ref": "#/$defs/byteCount" },
+            "per_run": {
+              "description": "Every concurrent run has its own copy of the weights and its own workspace, so the engine counts both once for each run.",
+              "type": "boolean",
+              "default": false
+            }
           },
+          "additionalProperties": false
+        },
+        "concurrent_runs": {
+          "description": "The most runs a loaded model has at once. A missing value means every request the pack is given may be a run.",
+          "type": "object",
+          "properties": {
+            "setting": {
+              "description": "The pack setting that sets the number, as the keys that lead to it joined by dots.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+            },
+            "default_maximum": {
+              "description": "Without that setting a model has one run for each logical core of the machine, but no more than this.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          },
+          "required": ["default_maximum"],
           "additionalProperties": false
         },
         "limits": {

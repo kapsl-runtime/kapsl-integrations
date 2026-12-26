@@ -698,6 +698,19 @@ class AcceleratorPackagingTests(unittest.TestCase):
         )
         self.assertIn(package_cpu.PROVENANCE_PATH, manifest["files"])
         self.assertGreater(manifest["memory"]["accelerator_bytes"], 0)
+        self.assertEqual(manifest["memory"]["workspace_weight_ppm"], 500_000)
+        self.assertIs(manifest["memory"]["per_run"], True)
+
+    def test_concurrent_runs_match_the_adapter(self) -> None:
+        contract = package_cpu.common_pack_contract(True)
+        runs = contract["concurrent_runs"]
+        setting = contract["settings_schema"]
+        for name in runs["setting"].split("."):
+            setting = setting["properties"][name]
+        self.assertEqual(setting["type"], "integer")
+        model = (PACKAGING_ROOT.parent / "src/model.rs").read_text(encoding="utf-8")
+        limit = f"const DEFAULT_SESSION_POOL_LIMIT: usize = {runs['default_maximum']};"
+        self.assertIn(limit, model)
 
     def test_streaming_archive_is_deterministic_and_validates(self) -> None:
         profile = package_accelerator.PROFILES["cuda12"]

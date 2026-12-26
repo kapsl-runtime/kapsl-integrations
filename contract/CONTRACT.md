@@ -255,6 +255,17 @@ aliases. An operator may override single settings at load time.
 - A setting *must not* change which memory the engine admitted or which
   devices it assigned. Those come from the engine only.
 
+The engine reads one backend setting, and only when the manifest names it. A
+pack that limits how many runs a model has at once declares `concurrent_runs`,
+so that the engine can plan memory for them before the model loads:
+
+- `setting` is the setting that sets the number, for example `tuning.sessions`.
+- Without that setting, a model has one run for each logical core of the
+  machine, but no more than `default_maximum`. The backend *must* use the same
+  number.
+- `memory.per_run` says that every run has its own copy of the weights and its
+  own workspace.
+
 Settings the engine itself acts on are not backend settings. For example,
 `metadata.serving.kv.live_resize` turns elastic KV on or off for a backend that
 shares the engine's KV memory (section 7), and elastic memory for one that

@@ -82,6 +82,10 @@ def pack_rules(pack: dict[str, Any]) -> list[str]:
         errors.append("memory_behavior.synchronize_before_free requires the governed device allocator")
     if capabilities["scoped_device_allocator"] and "allocation_scope" not in behavior:
         errors.append("a scoped device allocator requires memory_behavior.allocation_scope")
+    if "concurrent_runs" in pack and not capabilities["concurrent_inference"]:
+        errors.append("concurrent_runs requires capabilities.concurrent_inference")
+    if pack.get("memory", {}).get("per_run", False) and "concurrent_runs" not in pack:
+        errors.append("memory.per_run requires concurrent_runs")
     if pack["entrypoint"] not in files:
         errors.append(f"entrypoint {pack['entrypoint']} needs a checksum in files")
     installer = pack.get("installer", {"kind": "extract"})

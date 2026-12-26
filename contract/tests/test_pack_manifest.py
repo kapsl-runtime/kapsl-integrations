@@ -144,6 +144,44 @@ class PackRejected(unittest.TestCase):
     def test_limits_are_positive(self):
         self.assert_rejected("managed-pack.json", lambda p: p["limits"].update(replicas=0), "limits/replicas")
 
+    def test_a_pack_may_say_how_many_runs_it_has_at_once(self):
+        pack = example("native-pack.json")
+        pack["concurrent_runs"] = {"setting": "tuning.max-sessions", "default_maximum": 4}
+        pack["memory"]["per_run"] = True
+        self.assertEqual(checker.check_pack(pack), [])
+        pack["concurrent_runs"] = {"default_maximum": 1}
+        self.assertEqual(checker.check_pack(pack), [])
+
+    def test_concurrent_runs_are_well_formed(self):
+        def with_runs(**runs):
+            return lambda pack: pack.update(concurrent_runs=runs)
+
+        self.assert_rejected("native-pack.json", with_runs(default_maximum=0), "default_maximum")
+        self.assert_rejected("native-pack.json", with_runs(setting="sessions"), "default_maximum")
+        for setting in ["", ".sessions", "tuning.", "tuning..sessions", "a b"]:
+            with self.subTest(setting=setting):
+                self.assert_rejected(
+                    "native-pack.json",
+                    with_runs(setting=setting, default_maximum=4),
+                    "concurrent_runs/setting",
+                )
+
+        def one_at_a_time(pack):
+            pack["concurrent_runs"] = {"default_maximum": 4}
+            pack["capabilities"]["concurrent_inference"] = False
+
+        self.assert_rejected("native-pack.json", one_at_a_time, "concurrent_inference")
+
+    def test_the_memory_estimate_is_optional(self):
+        pack = example("native-pack.json")
+        del pack["memory"]
+        self.assertEqual(checker.check_pack(pack), [])
+
+    def test_memory_for_each_run_needs_the_number_of_runs(self):
+        self.assert_rejected(
+            "native-pack.json", lambda p: p["memory"].update(per_run=True), "memory.per_run"
+        )
+
     def test_settings_schema_is_a_schema(self):
         self.assert_rejected(
             "managed-pack.json", lambda p: p.update(settings_schema={"type": 5}), "settings_schema"
