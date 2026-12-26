@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "scoped-provider-runtime")]
@@ -143,6 +143,40 @@ struct AllocationContext {
     scope_kind: u32,
     scope_id: u64,
     request_ids: Vec<u64>,
+    /// Counts the memory of the scope when its caller asked for it.
+    meter: Option<Arc<RunMeter>>,
+}
+
+/// What the allocations of one scope hold, and the most they held at once.
+/// ONNX Runtime may allocate and free on any thread, also after the scope.
+#[derive(Default)]
+pub(crate) struct RunMeter {
+    held: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl RunMeter {
+    pub(crate) fn peak(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    fn count(self: Arc<Self>, bytes: usize) -> CountedBytes {
+        let held = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak.fetch_max(held, Ordering::Relaxed);
+        CountedBytes { meter: self, bytes }
+    }
+}
+
+/// The bytes of one live allocation in the meter of its scope.
+struct CountedBytes {
+    meter: Arc<RunMeter>,
+    bytes: usize,
+}
+
+impl Drop for CountedBytes {
+    fn drop(&mut self) {
+        self.meter.held.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 thread_local! {
@@ -180,9 +214,22 @@ impl AllocationScope {
                 scope_kind,
                 scope_id,
                 request_ids: request_ids.to_vec(),
+                meter: None,
             })
         });
         Ok(Self { previous })
+    }
+
+    /// Count what this scope allocates from now on. The scope must be the
+    /// innermost one of the calling thread.
+    pub(crate) fn measure(&self) -> Arc<RunMeter> {
+        let meter = Arc::new(RunMeter::default());
+        ALLOCATION_CONTEXT.with(|active| {
+            if let Some(context) = active.borrow_mut().as_mut() {
+                context.meter = Some(Arc::clone(&meter));
+            }
+        });
+        meter
     }
 }
 
@@ -291,6 +338,8 @@ struct LiveAllocation {
     // Set only for allocations of the scoped provider runtime.
     #[cfg_attr(not(feature = "scoped-provider-runtime"), allow(dead_code))]
     provider_id: Option<u64>,
+    // Held only to be dropped: that takes the bytes off the scope's meter.
+    _counted: Option<CountedBytes>,
 }
 
 // SAFETY: the opaque device pointer is never dereferenced here. The matching
@@ -496,6 +545,10 @@ fn allocate_with_context(
             callbacks,
             client: context.client,
             provider_id,
+            _counted: context
+                .meter
+                .clone()
+                .map(|meter| meter.count(allocation.granted_bytes as usize)),
         },
     );
     pointer as *mut c_void
@@ -1330,6 +1383,55 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty());
+    }
+
+    #[test]
+    fn a_measured_scope_reports_the_most_its_allocations_held_at_once() {
+        let probe = Box::new(HostProbe::default());
+        let client = ClientKey::new(31, 0);
+        let bridge = AllocationScopeBridge::new(0, client);
+        let state = Mutex::new(AllocatorInner {
+            clients: HashMap::from([(client, callbacks(&probe))]),
+            live: HashMap::new(),
+        });
+        let run = bridge
+            .enter_adapter_scope(KAPSL_ALLOCATION_CLASS_WORKSPACE, &[5])
+            .unwrap();
+        // Memory taken before the scope is measured is not the run's.
+        let earlier = allocate_scoped(0, &state, 4096);
+        let meter = run.measure();
+        let first = allocate_scoped(0, &state, 1024);
+        let second = allocate_scoped(0, &state, 512);
+        free_scoped(&state, first);
+        let third = allocate_scoped(0, &state, 256);
+        assert_eq!(meter.peak(), 1536);
+
+        {
+            // A session made during the run loads weights, which stay.
+            let _weights = bridge
+                .enter_adapter_scope(KAPSL_ALLOCATION_CLASS_WEIGHTS, &[5])
+                .unwrap();
+            assert!(!allocate_scoped(0, &state, 8192).is_null());
+        }
+        // A refused allocation holds nothing.
+        probe.reject_allocations.store(true, Ordering::Relaxed);
+        assert!(allocate_scoped(0, &state, 8192).is_null());
+        probe.reject_allocations.store(false, Ordering::Relaxed);
+        assert_eq!(meter.peak(), 1536);
+
+        // A free the host rejects keeps the memory, and its count.
+        probe.fail_free.store(true, Ordering::Relaxed);
+        free_scoped(&state, second);
+        probe.fail_free.store(false, Ordering::Relaxed);
+        assert_eq!(meter.held.load(Ordering::Relaxed), 768);
+
+        // Memory may outlive the scope that took it.
+        drop(run);
+        for pointer in [earlier, second, third] {
+            free_scoped(&state, pointer);
+        }
+        assert_eq!(meter.held.load(Ordering::Relaxed), 0);
+        assert_eq!(meter.peak(), 1536);
     }
 
     #[test]

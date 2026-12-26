@@ -127,6 +127,31 @@ count applies to each session, not to the model as a whole. Without it each
 session keeps ONNX Runtime's default of one thread per physical core. CUDA and
 TensorRT sessions keep their one thread.
 
+### Device memory in the reports
+
+`planned_memory` has a row for the working memory of runs: a quarter of the
+model file, at least 256 MiB. The engine plans the same bytes for a pack that
+reports none, so the row changes no load.
+
+`planned_request_memory` has a device row only for a stateless model on the
+`cuda12` profile whose package sets `metadata.serving.kv.live_resize`. An
+engine without elastic memory for ONNX models still holds a request to that
+row and may refuse it, so leave the switch off there.
+
+The row comes from the peaks the pack records while the model runs, one for
+each input size. Every row has an eighth on top:
+
+| Input size | Planned | Row ID |
+|---|---|---|
+| One session ran it twice | the highest peak | `request:device-workspace:measured` |
+| Ran, but not twice on one session | twice the peak | `request:device-workspace:estimated` |
+| New, a size of the same inputs is known | the smallest estimate from a known size: in proportion to the batch, squared for every other dimension that is larger | `request:device-workspace:estimated` |
+| Nothing comparable ran | a quarter of the model file, at least 256 MiB | `request:device-workspace:estimated` |
+
+An estimate may be far too high. It is meant to make room, and only a measured
+row should refuse a request. The pack remembers 256 sizes and forgets them all
+when the model is unloaded.
+
 A host-only regression counts actual ORT worker creation across four sessions
 per profile and verifies tensor output without registering a GPU provider.
 
