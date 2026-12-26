@@ -719,8 +719,10 @@ def manifest_template(
         "memory": {
             "host_bytes": 64 * 1024 * 1024,
             "accelerator_bytes": 128 * 1024 * 1024,
-            "workspace_weight_ppm": 250_000,
+            "workspace_weight_ppm": 500_000,
             "minimum_workspace_bytes": 256 * 1024 * 1024,
+            # Every session has its own weights and its own workspace.
+            "per_run": True,
         },
         "installer": {"kind": "extract"},
         "files": files,

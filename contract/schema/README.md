@@ -32,6 +32,8 @@ express:
 - `files_blake3`, when present, lists exactly the files in `files`.
 - `aliases` do not repeat the backend id.
 - `settings_schema` is itself a valid JSON Schema.
+- `concurrent_runs` requires `capabilities.concurrent_inference`, and
+  `memory.per_run` requires `concurrent_runs`.
 - A container pack has no bootstrap installer, and does not take part in the
   engine's KV memory (`kv_participation`, `kv_mode: shared_pool`) in this
   version. The schema itself limits `container` to managed packs on Linux and
@@ -59,6 +61,10 @@ differs in these ways, and 0.3.3 publishes new packs for it:
 
 ## Added for 0.3.4
 
+- `concurrent_runs` (`default_maximum`, optional `setting`) and
+  `memory.per_run`: how many runs a model has at once, and whether each has
+  its own weights and workspace. See "Settings" in
+  [`../CONTRACT.md`](../CONTRACT.md).
 - `container`: a managed pack may run its entrypoint inside an image pinned by
   digest (`image`, `image_bytes`, optional `shm_bytes`). Linux only. See
   "Running in a container" in [`../CONTRACT.md`](../CONTRACT.md).
