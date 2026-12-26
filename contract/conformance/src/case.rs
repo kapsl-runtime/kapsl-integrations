@@ -67,6 +67,9 @@ impl Case {
             .map_err(|error| format!("read case {}: {error}", path.display()))?;
         let mut case: Case = serde_json::from_slice(&bytes)
             .map_err(|error| format!("parse case {}: {error}", path.display()))?;
+        // The engine sends absolute paths, and a container mounts them.
+        let path = std::path::absolute(path)
+            .map_err(|error| format!("resolve case {}: {error}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
         case.model = base.join(&case.model);
         case.invalid_model = case.invalid_model.map(|model| base.join(model));

@@ -29,6 +29,7 @@ The kit prints one line per check: `PASS` or `FAIL`, the check id, and a detail.
 | `manifest.payload` | `backend-pack.json` in the pack agrees with the manifest. |
 | `native.entrypoint`, `native.table` | The library exports `kapsl_backend_v1`, and the table's prefix, size, functions and capability bits are consistent. |
 | `managed.entrypoint` | The process starts with `--kapsl-managed-protocol=1` and speaks JSON lines. |
+| `container.image` | Container packs only: the image is pinned by digest and Docker has it. |
 | `describe` | Describe matches the manifest: backend, version, profile, formats, tasks, capabilities, transport. |
 | `initialize.rejects-unknown-settings` | Initialize fails on a setting the pack does not declare. |
 | `load.invalid-model-fails`, `health.after-failed-load`, `shutdown.after-failed-load` | A bad model fails to load and leaves the instance healthy and able to shut down. |
@@ -60,8 +61,29 @@ elastic memory turned on (CONTRACT.md section 3):
 | `elastic.reload` | Unload releases memory the model had grown to, and the model loads again at its smallest step. |
 | `elastic.protocol-clean`, `elastic.shutdown` | The process never broke the protocol and exits with success. |
 
+A pack that runs in a container is stopped once more, on purpose:
+
+| Check | What the pack must do |
+|---|---|
+| `container.stop-during-request` | A container that is stopped while `stream_request` runs is gone afterwards. Not run without a `stream_request`. |
+
 Checks for capabilities a pack does not declare (concurrency, batching,
 streaming, cancellation, elastic memory) are not run.
+
+## Container packs
+
+A pack whose manifest has a `container` runs its entrypoint in that image, on
+Linux with Docker, under the engine's rules (CONTRACT.md, "Running in a
+container"): the pack and the folders of the case's models are mounted read-only
+at the same paths, the working directory is the only writable place, the
+container runs as your user with no capabilities and no network, and it gets only
+the GPUs of the case. A shutdown or a stop counts once Docker no longer lists the
+container.
+
+The kit never pulls. Pull the image first, by its digest. A case's `cuda`
+device ids are the numbers `nvidia-smi` shows; the adapter sees them numbered
+from 0. Model files must be real files: a link that leaves the model's folder
+leads nowhere in the container.
 
 ## Case file
 
@@ -98,3 +120,6 @@ deliberate fault in the fakes fails the check named for it:
 cargo build --locked -p kapsl-backend-conformance -p kapsl-fake-native-pack -p kapsl-fake-managed-pack
 KAPSL_CONFORMANCE_TARGET_DIR=target/debug python -m unittest discover -s contract/tests -v
 ```
+
+The container tests also need Linux, Docker and `KAPSL_CONFORMANCE_CONTAINER_IMAGE`,
+an image that Docker already has, named by its digest.
