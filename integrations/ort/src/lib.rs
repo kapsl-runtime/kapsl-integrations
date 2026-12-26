@@ -31,6 +31,8 @@ use std::time::Instant;
 
 mod model;
 mod pack_settings;
+#[cfg(any(test, feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+mod peaks;
 mod preprocess;
 mod profile;
 mod request_profile;
@@ -457,6 +459,10 @@ unsafe extern "C" fn initialize(
             )?;
             backend.request_profile =
                 request_profile::RequestProfile::new("ort", config.model_id, config.replica_id);
+            #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+            {
+                backend.peaks = peaks::WorkspacePeaks::of_model(COMPILED_PROFILE, &manifest);
+            }
             PackBackend::Stateless(Box::new(backend))
         };
         let state = Box::new(PackState {
@@ -544,22 +550,30 @@ unsafe extern "C" fn planned_request_memory(
                         .ok_or_else(|| invalid_argument("native ORT request input bytes overflow"))
                 })?;
                 let preprocessing_bytes = state.preprocessor.planned_additional_bytes(&tensors)?;
-                let synthesized_bytes = backend.planned_synthesized_input_bytes(
-                    &tensors,
-                    &state.preprocessor.planned_primary_shape(&tensors)?,
-                )?;
+                let primary_shape = state.preprocessor.planned_primary_shape(&tensors)?;
+                let synthesized_bytes =
+                    backend.planned_synthesized_input_bytes(&tensors, &primary_shape)?;
                 let bytes = input_bytes
                     .checked_add(preprocessing_bytes)
                     .and_then(|bytes| bytes.checked_add(synthesized_bytes))
                     .ok_or_else(|| {
                         invalid_argument("native ORT request memory estimate overflows")
                     })?;
-                MemoryReport::single(
+                #[cfg_attr(
+                    not(any(feature = "profile-cuda12", feature = "profile-tensorrt10")),
+                    allow(unused_mut)
+                )]
+                let mut report = MemoryReport::single(
                     "request:inputs-and-preprocessing",
                     MemoryDomain::Host,
                     MemoryAllocationClass::RequestTransient,
                     bytes,
-                )
+                );
+                #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+                report
+                    .allocations
+                    .extend(backend.planned_device_workspace(&tensors, &primary_shape));
+                report
             }
             PackBackend::Generation(backend) => unsafe { backend.planned_request_memory(request) }?,
         };

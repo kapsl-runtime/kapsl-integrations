@@ -2,12 +2,16 @@
 use crate::allocator::{
     AllocationScope, AllocationScopeBridge, AllocatorLease, ClientKey, HostDeviceCallbacks,
 };
+#[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+use crate::peaks::{workspace_estimate, workspace_row, InputSize, WorkspacePeaks};
 use crate::profile::{ProviderProfile, COMPILED_PROFILE};
 use crate::request_profile::{RequestProfile, RequestTiming};
 use crate::tensor::{dtype_bytes, from_ort_value, to_session_input, BorrowedTensor, OwnedTensor};
 use crate::{backend_error, cancelled_error, invalid_argument, FfiResult};
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 use kapsl_backend_abi::{KAPSL_ALLOCATION_CLASS_WEIGHTS, KAPSL_ALLOCATION_CLASS_WORKSPACE};
+#[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+use kapsl_engine_api::MemoryAllocation;
 use kapsl_engine_api::{EngineModelInfo, MemoryAllocationClass, MemoryDomain, MemoryReport};
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::run_options::{HasSelectedOutputs, OutputSelector, RunOptions};
@@ -262,6 +266,10 @@ pub(crate) struct OrtBackend {
     allocation_scopes: AllocationScopeBridge,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     allocator_lease: AllocatorLease,
+    /// What runs held, by input size. `None` unless the model's working
+    /// memory is elastic: its requests then plan no device memory.
+    #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+    pub(crate) peaks: Option<WorkspacePeaks>,
 }
 
 #[derive(Default)]
@@ -511,6 +519,7 @@ impl OrtBackend {
             device_id,
             allocation_scopes: AllocationScopeBridge::new(device_id, allocation_client),
             allocator_lease,
+            peaks: None,
         })
     }
 
@@ -530,13 +539,40 @@ impl OrtBackend {
         model_path: &Path,
         allocation_id: &str,
     ) -> FfiResult<MemoryReport> {
-        let bytes = file_bytes(model_path)?.saturating_mul(self.session_pool_size());
-        Ok(MemoryReport::single(
+        let model_bytes = file_bytes(model_path)?;
+        let report = MemoryReport::single(
             allocation_id,
             MemoryDomain::Host,
             MemoryAllocationClass::ModelSession,
-            bytes,
-        ))
+            model_bytes.saturating_mul(self.session_pool_size()),
+        );
+        // The engine adds its own estimate of the weights on the device.
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        let report = {
+            let mut report = report;
+            report.push(workspace_row(
+                format!("{allocation_id}:device-workspace"),
+                self.device_id as usize,
+                workspace_estimate(model_bytes),
+            ));
+            report
+        };
+        Ok(report)
+    }
+
+    /// The device memory a request is expected to hold while it runs, when the
+    /// model's working memory is elastic. `primary_shape` is the shape of the
+    /// primary tensor after preprocessing.
+    #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+    pub(crate) fn planned_device_workspace(
+        &self,
+        inputs: &[BorrowedTensor<'_>],
+        primary_shape: &[i64],
+    ) -> Option<MemoryAllocation> {
+        let peaks = self.peaks.as_ref()?;
+        let model = self.loaded_model().ok()?;
+        let size = InputSize::of(&model.metadata.input_names, primary_shape, inputs);
+        Some(peaks.request_row(&size, self.device_id as usize, model.bytes))
     }
 
     pub(crate) fn load(&self, model_path: &Path) -> FfiResult<()> {
@@ -587,8 +623,13 @@ impl OrtBackend {
             .request_profile
             .start("ort.infer", registration.request_ids()[0]);
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-        let _allocation_scope = self
+        let allocation_scope = self
             .enter_allocation_scope(KAPSL_ALLOCATION_CLASS_WORKSPACE, registration.request_ids())?;
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        let measured = self
+            .peaks
+            .as_ref()
+            .map(|peaks| (peaks, allocation_scope.measure()));
         if registration.is_cancelled()? {
             return Err(cancelled_error(
                 "native ORT request was cancelled before graph execution",
@@ -608,13 +649,23 @@ impl OrtBackend {
             || registration.is_cancelled(),
         )?;
         timing.mark("session_acquire");
-        infer_with_session(
+        let output = infer_with_session(
             &mut session,
             inputs,
             &loaded.metadata,
             registration,
             &mut timing,
-        )
+        )?;
+        // A run that failed or was cancelled did not reach its peak.
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        if let Some((peaks, meter)) = measured {
+            peaks.record(
+                InputSize::of(&loaded.metadata.input_names, inputs[0].shape, inputs),
+                ort::AsPointer::ptr(&*session) as usize,
+                meter.peak(),
+            );
+        }
+        Ok(output)
     }
 
     pub(crate) fn infer_batch(
@@ -710,6 +761,10 @@ impl OrtBackend {
             .map_err(|_| backend_error("native ORT model state lock is poisoned"))?;
         *loaded = None;
         drop(loaded);
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        if let Some(peaks) = &self.peaks {
+            peaks.clear();
+        }
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
         self.allocator_lease.reclaim().map_err(backend_error)?;
         Ok(())
