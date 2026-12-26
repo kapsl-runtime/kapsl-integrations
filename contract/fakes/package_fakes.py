@@ -14,13 +14,17 @@ Ed25519 signature each, and a signed index listing both packs:
   <out>/packs/<artifact>.tar.gz[.sha256|.sig]
   <out>/backend-index.json[.sig]
 
+With --container-image, the managed fake is a container pack: Kapsl 0.3.4 and
+later runs its entrypoint inside that image, which needs only a C library as
+new as this machine's.
+
 Signatures use the same domains as Kapsl's release tooling, so an engine
 given the test public key in KAPSL_BACKEND_PUBLIC_KEYS and the index in
 KAPSL_BACKEND_INDEX_PATH accepts their signatures. Signing needs OpenSSL 3.
 
 Usage:
   package_fakes.py --target-dir target/debug --out DIR
-                   [--kapsl-version 0.3.3]
+                   [--kapsl-version 0.3.3] [--container-image REPOSITORY@sha256:DIGEST]
                    [--signing-key key.pem --public-key BASE64]
 """
 
@@ -60,6 +64,8 @@ SETTINGS_SCHEMA = {
     },
     "additionalProperties": False,
 }
+# More than any image needs that has little beyond a C library.
+CONTAINER_IMAGE_BYTES = 256 << 20
 CAPABILITIES = {
     "batching": True,
     "streaming": True,
@@ -121,7 +127,9 @@ def json_bytes(value: object) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def manifest_fields(backend: str, entrypoint: str, version: str, kapsl_version: str) -> dict:
+def manifest_fields(
+    backend: str, entrypoint: str, version: str, kapsl_version: str, container_image: str | None = None
+) -> dict:
     platform_name, architecture = host_platform()
     native = backend == "fake-native"
     manifest = {
@@ -163,6 +171,8 @@ def manifest_fields(backend: str, entrypoint: str, version: str, kapsl_version: 
     }
     if native:
         manifest["kv_mode"] = "native"
+    elif container_image is not None:
+        manifest["container"] = {"image": container_image, "image_bytes": CONTAINER_IMAGE_BYTES}
     return manifest
 
 
@@ -235,7 +245,7 @@ def package(args: argparse.Namespace) -> list[Path]:
     entries = []
     manifests = []
     for backend, (built, entrypoint) in entrypoints(args.target_dir).items():
-        fields = manifest_fields(backend, entrypoint, version, args.kapsl_version)
+        fields = manifest_fields(backend, entrypoint, version, args.kapsl_version, args.container_image)
         payload = {key: fields[key] for key in ("schema_version", "backend", "profile", "pack_version",
                                                  "runtime_abi", "adapter_abi", "platform", "execution_mode",
                                                  "entrypoint", "formats", "tasks", "capabilities",
@@ -290,6 +300,7 @@ def main() -> int:
     parser.add_argument("--target-dir", type=Path, required=True, help="cargo's output directory, e.g. target/debug")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--kapsl-version", default="0.3.3")
+    parser.add_argument("--container-image", help="run the managed fake in this image, pinned by digest (Linux)")
     parser.add_argument("--signing-key", type=Path, help="Ed25519 private key (PEM)")
     parser.add_argument("--public-key", help="its raw public key, base64")
     args = parser.parse_args()

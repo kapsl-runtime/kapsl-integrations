@@ -829,6 +829,7 @@ dependencies = [
  "kapsl-backend-abi",
  "kapsl-engine-api",
  "kapsl-managed-abi",
+ "libc",
  "libloading",
  "serde",
  "serde_json",

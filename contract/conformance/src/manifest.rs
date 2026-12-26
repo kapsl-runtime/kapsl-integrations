@@ -30,6 +30,15 @@ pub struct Capabilities {
     pub elastic_memory: bool,
 }
 
+/// The image a managed pack's entrypoint runs in.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContainerImage {
+    pub image: String,
+    /// Size of the container's `/dev/shm`, or Docker's default.
+    #[serde(default)]
+    pub shm_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PackManifest {
     pub backend: String,
@@ -45,6 +54,8 @@ pub struct PackManifest {
     pub tasks: Vec<String>,
     pub capabilities: Capabilities,
     pub entrypoint: String,
+    #[serde(default)]
+    pub container: Option<ContainerImage>,
     #[serde(default)]
     pub files: BTreeMap<String, String>,
     #[serde(skip)]

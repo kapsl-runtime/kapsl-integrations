@@ -1,5 +1,5 @@
-//! Managed transport: start the adapter process and speak `kapsl-managed-v1`
-//! on its stdin and stdout.
+//! Managed transport: start the adapter, as a process or in a container, and
+//! speak `kapsl-managed-v1` on its stdin and stdout.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Read};
@@ -21,6 +21,7 @@ use kapsl_managed_abi::{
 use serde_json::{Map, Value};
 
 use crate::case::Case;
+use crate::container::{Container, Launcher};
 use crate::manifest::{normalized, PackManifest};
 use crate::report::Report;
 use crate::suite::{expect_error, ok, CallError, CallResult, Ids, Instance, Kind, Pack, StreamRun};
@@ -58,9 +59,11 @@ fn unexpected(response: &Response) -> CallError {
     CallError::protocol(format!("unexpected `{kind}` response"))
 }
 
-/// One adapter process and the routing of its responses.
+/// One running adapter and the routing of its responses.
 pub struct Client {
+    /// The adapter, or the `docker` client attached to its container.
     child: Child,
+    container: Option<Container>,
     stdin: Mutex<ChildStdin>,
     owner: InstanceIdentity,
     next_id: AtomicU64,
@@ -70,15 +73,17 @@ pub struct Client {
 }
 
 impl Client {
-    fn spawn(program: &Path, instance: u64) -> CallResult<Self> {
-        let mut child = Process::new(program)
-            .arg(PROTOCOL_ARGUMENT)
+    /// Run `start`, which connects to the adapter. `container` is the one it
+    /// starts, if the adapter runs in one.
+    fn spawn(mut start: Process, container: Option<Container>, instance: u64) -> CallResult<Self> {
+        let mut child = start
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| {
-                CallError::protocol(format!("cannot start {}: {error}", program.display()))
+                let program = start.get_program().to_string_lossy();
+                CallError::protocol(format!("cannot start {program}: {error}"))
             })?;
         let owner = InstanceIdentity {
             instance_id: format!("kit-{}-{instance}", std::process::id()),
@@ -155,6 +160,7 @@ impl Client {
         }
         Ok(Self {
             child,
+            container,
             stdin: Mutex::new(stdin),
             owner,
             next_id: AtomicU64::new(0),
@@ -268,7 +274,8 @@ impl Client {
         }
     }
 
-    /// Ask the adapter to shut down and wait for the process to exit.
+    /// Ask the adapter to shut down and wait for it to exit. One in a container
+    /// is not done until the container is gone.
     fn shutdown(mut self) -> Result<String, String> {
         let acknowledged = self.ack(Command::Shutdown);
         let deadline = Instant::now() + EXIT_TIMEOUT;
@@ -283,7 +290,12 @@ impl Client {
         };
         acknowledged.map_err(|error| error.to_string())?;
         match status {
-            Some(status) if status.success() => Ok("acknowledged; the process exited".into()),
+            Some(status) if status.success() => match &mut self.container {
+                None => Ok("acknowledged; the process exited".into()),
+                Some(container) => container
+                    .wait_gone()
+                    .map(|()| "acknowledged; the container exited and is gone".into()),
+            },
             Some(status) => Err(format!(
                 "the process exited with {status}{}",
                 self.stderr_tail()
@@ -369,6 +381,8 @@ fn check_descriptor(descriptor: &Descriptor, manifest: &PackManifest) -> Result<
 
 pub struct ManagedPack {
     program: PathBuf,
+    /// Starts the program in a container, for a pack that runs in one.
+    launcher: Option<Launcher>,
     manifest: PackManifest,
     devices: Vec<DeviceAssignment>,
     model_manifest: Value,
@@ -399,15 +413,45 @@ pub fn open(
         }
     };
     report.pass("managed.entrypoint", program.display().to_string());
+    let launcher = match &manifest.container {
+        None => None,
+        Some(container) => {
+            let launcher = root
+                .canonicalize()
+                .map_err(|error| format!("pack root {}: {error}", root.display()))
+                .and_then(|root| Launcher::new(container, &root, &program, case));
+            let outcome = launcher.and_then(|launcher| {
+                let image = launcher.check_image()?;
+                Ok((launcher, image))
+            });
+            match outcome {
+                Ok((launcher, image)) => {
+                    report.pass("container.image", image);
+                    Some(launcher)
+                }
+                Err(error) => {
+                    report.fail("container.image", error);
+                    return None;
+                }
+            }
+        }
+    };
+    let from_zero = launcher.as_ref().is_some_and(Launcher::renumbers_devices);
     let pack = ManagedPack {
         program,
+        launcher,
         manifest: manifest.clone(),
         devices: case
             .devices
             .iter()
-            .map(|device| DeviceAssignment {
+            .zip(0..)
+            .map(|(device, position)| DeviceAssignment {
                 kind: device.kind.clone(),
-                device_id: device.device_id,
+                device_id: if from_zero {
+                    position
+                } else {
+                    device.device_id
+                },
             })
             .collect(),
         model_manifest: case.model_manifest.clone(),
@@ -427,7 +471,20 @@ pub fn open(
 
 impl ManagedPack {
     fn spawn(&self) -> CallResult<Client> {
-        Client::spawn(&self.program, self.starts.fetch_add(1, Ordering::SeqCst))
+        let instance = self.starts.fetch_add(1, Ordering::SeqCst);
+        match &self.launcher {
+            None => {
+                let mut start = Process::new(&self.program);
+                start.arg(PROTOCOL_ARGUMENT);
+                Client::spawn(start, None, instance)
+            }
+            Some(launcher) => {
+                let (container, start) = launcher
+                    .create(PROTOCOL_ARGUMENT)
+                    .map_err(CallError::protocol)?;
+                Client::spawn(start, Some(container), instance)
+            }
+        }
     }
 
     /// Start an instance; `elastic_memory` is the model package's switch.
@@ -457,6 +514,60 @@ impl ManagedPack {
             declares_elastic_memory: self.manifest.capabilities.elastic_memory,
         })
     }
+}
+
+/// Stop the container while the adapter streams, the way the engine stops a
+/// backend that hangs. The stop counts only once the container is gone. Not run
+/// without a `stream_request`: no other request is sure to be running still.
+pub fn stop_during_request(pack: &ManagedPack, case: &Case, report: &mut Report) {
+    let Some(request) = case
+        .stream_request
+        .as_ref()
+        .filter(|_| pack.manifest.capabilities.streaming)
+    else {
+        return;
+    };
+    let outcome = pack
+        .instance(&case.settings, false)
+        .map_err(|error| error.to_string())
+        .and_then(|mut instance| stop_while_streaming(&mut instance, case, request));
+    report.record("container.stop-during-request", outcome);
+}
+
+fn stop_while_streaming(
+    instance: &mut ManagedInstance,
+    case: &Case,
+    request: &InferenceRequest,
+) -> Result<String, String> {
+    let planned = ok(instance.planned_memory(&case.model))?;
+    ok(instance.load(&case.model, &planned))?;
+    let request_id = Ids::new().next();
+    let command = Command::InferStream {
+        request: tensor_request(request_id, request),
+        admission: instance.request_grant(request_id, request),
+    };
+    let (_, answers) = ok(instance.client.send(&command))?;
+    let (_, first) = answers
+        .recv_timeout(CALL_TIMEOUT)
+        .map_err(|_| "the stream did not start".to_string())?;
+    if !matches!(first, Response::StreamChunk { .. })
+        || answers.try_iter().any(|(_, answer)| {
+            matches!(answer, Response::StreamEnd { .. } | Response::Error { .. })
+        })
+    {
+        return Err("the stream ended before the stop; it needs a longer `stream_request`".into());
+    }
+    let container = instance
+        .client
+        .container
+        .as_mut()
+        .ok_or("the adapter does not run in a container")?;
+    let started = Instant::now();
+    container.stop()?;
+    Ok(format!(
+        "the container was gone {:.1} s after the stop signal",
+        started.elapsed().as_secs_f64()
+    ))
 }
 
 impl Pack for ManagedPack {
