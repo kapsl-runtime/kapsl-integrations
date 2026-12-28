@@ -66,6 +66,9 @@ struct Configured {
     /// package asks for it. A model that cannot have one gets a fixed pool.
     elastic_by_default: bool,
     device_ids: Vec<usize>,
+    /// The ids the KV control plane knows `device_ids` by, in the same
+    /// order. In a container they are not the adapter's own numbers.
+    kv_device_ids: Vec<usize>,
     manifest: serde_json::Value,
     served_model_name: String,
     kv: KvConnection,
@@ -181,7 +184,7 @@ impl<G: KvGrants> VllmBackend<G> {
             let transfer = kv_transfer_config(
                 &config.kv,
                 fingerprint,
-                &config.device_ids,
+                &config.kv_device_ids,
                 None,
                 false,
                 false,
@@ -196,7 +199,9 @@ impl<G: KvGrants> VllmBackend<G> {
             model_root: model_root.to_path_buf(),
             model_fingerprint: fingerprint.to_string(),
             participant_base: config.kv.participant_base.clone(),
-            device_ids: config.device_ids.clone(),
+            // The planner labels each rank with its device, and the grant
+            // request names the memory by those labels.
+            device_ids: config.kv_device_ids.clone(),
             tensor_parallel_size: config.device_ids.len(),
             max_model_len: settings.max_model_len,
             resolved_target_concurrency: config.kv.target_concurrency.unwrap_or(1),
@@ -290,7 +295,7 @@ impl<G: KvGrants> VllmBackend<G> {
         let transfer = kv_transfer_config(
             &config.kv,
             fingerprint,
-            &config.device_ids,
+            &config.kv_device_ids,
             Some(&grant.proof),
             template.live_resize,
             vmm_conformance,
@@ -408,6 +413,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
         let mut settings = parsed.settings;
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "vLLM")
             .map_err(invalid)?;
+        let kv_device_ids = kv.device_ids(&device_ids).map_err(invalid)?;
         if matches!(
             settings.kv_cache_policy,
             KvCachePolicy::Auto {
@@ -453,6 +459,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
             settings,
             elastic_by_default,
             device_ids,
+            kv_device_ids,
             manifest: config.manifest,
             served_model_name,
             kv,

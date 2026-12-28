@@ -382,6 +382,45 @@ async fn a_load_starts_the_launcher_with_the_pool_and_an_opaque_participant() {
     );
 }
 
+/// In a container the adapter's device 0 is another one of the engine's.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_participant_names_its_device_by_the_engines_id() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let backend = new_backend(stub_python(runtime.path()), runtime.path());
+    let mut config =
+        initialize(serde_json::json!({"max_total_tokens": 6000, "context_length": 2048}));
+    config.kv_connection.as_mut().unwrap()["kapsl_memory_domains"] =
+        serde_json::json!([{ "kind": "cuda", "device_id": 3 }]);
+    backend.initialize(owner(), config).await.unwrap();
+
+    // What the adapter reports to the engine stays in its own numbers.
+    let planned = backend
+        .planned_memory(model.path().display().to_string())
+        .await
+        .unwrap();
+    assert!(planned
+        .allocations
+        .iter()
+        .all(|allocation| allocation.domain == MemoryDomain::Cuda { device_id: 0 }));
+
+    // The stub SGLang stops, and has kept what it was started with.
+    backend
+        .load(model.path().display().to_string(), admission(64 * GIB))
+        .await
+        .unwrap_err();
+    let participant: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(runtime.path().join("participant.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        participant["kapsl_memory_domains"],
+        serde_json::json!([{ "kind": "cuda", "device_id": 3 }])
+    );
+    assert_eq!(participant["kapsl_rank_device_map"]["0"], 3);
+}
+
 #[tokio::test]
 async fn an_elastic_backend_leaves_its_pool_to_the_engine() {
     let runtime = tempfile::tempdir().unwrap();

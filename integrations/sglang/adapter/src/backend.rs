@@ -81,6 +81,9 @@ struct Configured {
     owner: InstanceIdentity,
     settings: SglangSettings,
     device_id: usize,
+    /// The id the KV control plane knows the device by. In a container it
+    /// is not the adapter's own number.
+    kv_device_id: usize,
     manifest: serde_json::Value,
     served_model_name: String,
     kv: KvConnection,
@@ -183,7 +186,7 @@ impl<G: KvGrants> SglangBackend<G> {
         {
             return false;
         }
-        let Ok(device_id) = u32::try_from(config.device_id) else {
+        let Ok(device_id) = u32::try_from(config.kv_device_id) else {
             return false;
         };
         // The device has to map memory in pieces, and its granularity can
@@ -272,10 +275,10 @@ impl<G: KvGrants> SglangBackend<G> {
         let plan = PoolPlan {
             connection: &config.kv,
             model_fingerprint: fingerprint,
-            device_id: u32::try_from(config.device_id).map_err(|_| {
+            device_id: u32::try_from(config.kv_device_id).map_err(|_| {
                 invalid(format!(
                     "CUDA device {} does not fit the KV contract",
-                    config.device_id
+                    config.kv_device_id
                 ))
             })?,
             geometry: &geometry,
@@ -441,6 +444,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
         let settings = SglangSettings::from_options(&config.options).map_err(invalid)?;
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "SGLang")
             .map_err(invalid)?;
+        let kv_device_id = kv.device_ids(&device_ids).map_err(invalid)?[0];
         let tier = match &kv.live_resize {
             LiveResize::On(_) => Tier::Elastic,
             LiveResize::Unset if settings.kv_pool_bytes.is_none() => Tier::ForTheModel,
@@ -473,6 +477,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
             owner,
             settings,
             device_id,
+            kv_device_id,
             manifest: config.manifest,
             served_model_name,
             kv,
@@ -528,7 +533,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
                 participant_config: opaque_participant_config(
                     &config.kv,
                     &fingerprint,
-                    config.device_id,
+                    config.kv_device_id,
                 )
                 .map_err(backend_error)?,
                 max_total_tokens: config.pool_tokens,

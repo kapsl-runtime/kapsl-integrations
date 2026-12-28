@@ -113,7 +113,8 @@ impl Launch<'_> {
 }
 
 /// The `--kv-transfer-config` document: Kapsl's connector, with the KV ABI
-/// participant configuration as its extra config.
+/// participant configuration as its extra config. `device_ids` are the ids
+/// the KV control plane knows the devices by.
 pub fn kv_transfer_config(
     connection: &KvConnection,
     model_fingerprint: &str,

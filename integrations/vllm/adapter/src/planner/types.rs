@@ -12,6 +12,7 @@ pub struct PlannerInvocation {
     pub model_root: PathBuf,
     pub model_fingerprint: String,
     pub participant_base: String,
+    /// The device of each rank, as the KV control plane names it.
     pub device_ids: Vec<usize>,
     pub tensor_parallel_size: usize,
     pub max_model_len: usize,
