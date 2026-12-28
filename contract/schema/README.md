@@ -34,10 +34,9 @@ express:
 - `settings_schema` is itself a valid JSON Schema.
 - `concurrent_runs` requires `capabilities.concurrent_inference`, and
   `memory.per_run` requires `concurrent_runs`.
-- A container pack has no bootstrap installer, and does not take part in the
-  engine's KV memory (`kv_participation`, `kv_mode: shared_pool`) in this
-  version. The schema itself limits `container` to managed packs on Linux and
-  requires the image to be pinned by digest.
+- A container pack has no bootstrap installer. The schema itself limits
+  `container` to managed packs on Linux and requires the image to be pinned by
+  digest.
 - In an index: no pack appears twice with the same backend, profile, platform
   and version, and no id or alias names two different backends.
 

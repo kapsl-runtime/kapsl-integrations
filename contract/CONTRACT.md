@@ -100,8 +100,12 @@ engines refuse a manifest with `container`.
   adapter's shutdown rules do not change.
 - `container.shm_bytes` sizes the container's `/dev/shm` for a backend that
   shares memory between its own processes.
-- In this version a container pack *must not* take part in the engine's KV
-  memory (`kv_participation`, `kv_mode: shared_pool`).
+- A container pack may take part in the engine's KV memory
+  (`kv_participation`, `kv_mode: shared_pool`). The engine mounts its KV
+  control socket into the container, read-only, at the path `kv_connection`
+  names, and the memory arrives over it as it does in a process. The
+  participant *must* name its memory by the engine's device ids, which are
+  not the numbers the container has for its GPUs (section 7).
 - Containers are supported on Linux only, with Docker.
 
 ## 2. The methods
