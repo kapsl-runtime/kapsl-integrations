@@ -85,6 +85,7 @@ fn geometry_digest(geometry: &KvGeometry, minimum: u64, maximum: u64) -> String 
 pub struct PoolPlan<'a> {
     pub connection: &'a KvConnection,
     pub model_fingerprint: &'a str,
+    /// The device, as the KV control plane names it.
     pub device_id: u32,
     pub geometry: &'a KvGeometry,
     /// Longest request, and with it the smallest pool.

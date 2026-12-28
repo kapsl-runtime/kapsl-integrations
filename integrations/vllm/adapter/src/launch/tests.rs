@@ -11,6 +11,7 @@ fn connection() -> KvConnection {
         lease_ttl_ms: 30_000,
         target_concurrency: None,
         live_resize: Default::default(),
+        memory_domains: None,
     }
 }
 

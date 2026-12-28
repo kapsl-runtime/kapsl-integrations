@@ -84,6 +84,11 @@ pub struct KvConnection {
     /// What the model package says about elastic KV.
     #[serde(default)]
     pub live_resize: LiveResize,
+    /// The memory of the assigned devices as the KV control plane names it:
+    /// under the engine's device ids, in the order of `devices` at
+    /// initialize. An engine before Kapsl 0.3.4 sends none.
+    #[serde(default, rename = "kapsl_memory_domains")]
+    pub memory_domains: Option<Vec<KvMemoryDomain>>,
 }
 
 impl KvConnection {
@@ -121,9 +126,43 @@ impl KvConnection {
         Ok(connection)
     }
 
+    /// The ids the KV control plane knows the assigned CUDA devices by, in
+    /// the order of `assigned`.
+    ///
+    /// The control plane uses the engine's device ids. An adapter in a
+    /// container numbers its devices from 0, so those are not its own
+    /// numbers there, and the engine names the memory of the replica's
+    /// devices in `kapsl_memory_domains`. Everything a backend sends the
+    /// control plane names its memory by these ids: the participant
+    /// configuration, a request for a grant, a question about alignment.
+    /// An engine that sends no memory domains numbers the devices as the
+    /// adapter does.
+    pub fn device_ids(&self, assigned: &[usize]) -> Result<Vec<usize>, String> {
+        let Some(domains) = &self.memory_domains else {
+            return Ok(assigned.to_vec());
+        };
+        if domains.len() != assigned.len() {
+            return Err(format!(
+                "kv_connection.kapsl_memory_domains names {} memory domains for {} assigned devices",
+                domains.len(),
+                assigned.len()
+            ));
+        }
+        domains
+            .iter()
+            .map(|domain| match domain {
+                KvMemoryDomain::Cuda { device_id } => Ok(*device_id as usize),
+                other => Err(format!(
+                    "kv_connection.kapsl_memory_domains names {other:?}, which is not the memory of a CUDA device"
+                )),
+            })
+            .collect()
+    }
+
     /// The participant configuration for a server whose ranks run on
     /// `device_ids`, rank `n` on the `n`th: CUDA memory domains, the rank
     /// map, no live resize and no grant. Callers set those and validate.
+    /// The ids are the control plane's ([`Self::device_ids`]).
     pub fn participant_config(
         &self,
         model_fingerprint: &str,
@@ -177,6 +216,7 @@ mod tests {
                 lease_ttl_ms: 30_000,
                 target_concurrency: None,
                 live_resize: LiveResize::Unset,
+                memory_domains: None,
             }
         );
         assert!(KvConnection::from_initialize(None, "SGLang")
@@ -240,6 +280,53 @@ mod tests {
         assert!(with(serde_json::json!(true))
             .unwrap_err()
             .contains("an object or false"));
+    }
+
+    #[test]
+    fn the_control_plane_knows_the_devices_by_the_engines_ids() {
+        let with = |domains: serde_json::Value| {
+            let mut value = value();
+            value["kapsl_memory_domains"] = domains;
+            KvConnection::from_initialize(Some(&value), "vLLM").unwrap()
+        };
+        // An adapter in a container has devices 0 and 1, which are the
+        // engine's 3 and 1.
+        let connection = with(serde_json::json!([
+            { "kind": "cuda", "device_id": 3 },
+            { "kind": "cuda", "device_id": 1 },
+        ]));
+        assert_eq!(connection.device_ids(&[0, 1]).unwrap(), [3, 1]);
+        let config = connection
+            .participant_config(
+                "sha256:model",
+                KvParticipantMode::SharedPool,
+                &connection.device_ids(&[0, 1]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            config.memory_domains,
+            [
+                KvMemoryDomain::Cuda { device_id: 3 },
+                KvMemoryDomain::Cuda { device_id: 1 }
+            ]
+        );
+        assert_eq!(config.rank_device_map["0"], 3);
+        assert_eq!(config.rank_device_map["1"], 1);
+
+        // An engine that names no memory numbers the devices as the adapter
+        // does.
+        let unnamed = KvConnection::from_initialize(Some(&value()), "vLLM").unwrap();
+        assert_eq!(unnamed.device_ids(&[2, 0]).unwrap(), [2, 0]);
+
+        // One memory domain per device, and each the memory of a GPU.
+        assert!(connection
+            .device_ids(&[0])
+            .unwrap_err()
+            .contains("2 memory domains for 1 assigned devices"));
+        assert!(with(serde_json::json!([{ "kind": "host" }]))
+            .device_ids(&[0])
+            .unwrap_err()
+            .contains("not the memory of a CUDA device"));
     }
 
     #[test]

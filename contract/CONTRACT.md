@@ -345,6 +345,14 @@ implements the KV reports.
 - Out of process, the backend registers as a KV participant over the
   connection the engine passes at initialize (`kv_connection`), and follows the
   registration, lease, resize and detach rules of `kapsl-kv-abi`.
+- The KV control plane names memory by the engine's device ids. From Kapsl
+  0.3.4, `kv_connection.kapsl_memory_domains` lists the memory of the
+  replica's devices under those ids, in the order of `devices` in initialize.
+  A participant *must* name its memory by them in everything it sends the
+  control plane: its registration, a request for a grant, a question about
+  alignment. In a container they are not the numbers the adapter has for its
+  devices. A backend that is given no such list uses the `device_id`s of
+  initialize.
 - Elastic KV is a pool the engine grows and shrinks while the model serves.
   `kv_connection.live_resize` carries what the model package says about it
   (`metadata.serving.kv.live_resize`):

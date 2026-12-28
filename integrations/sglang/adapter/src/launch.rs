@@ -64,9 +64,9 @@ impl Launch<'_> {
     }
 }
 
-/// The participant configuration of an opaque-tier server on `device_id`:
-/// SGLang owns its pool, and the plugin registers it and takes a lease per
-/// request.
+/// The participant configuration of an opaque-tier server on `device_id`,
+/// the id the KV control plane knows the device by: SGLang owns its pool,
+/// and the plugin registers it and takes a lease per request.
 pub fn opaque_participant_config(
     connection: &KvConnection,
     model_fingerprint: &str,
