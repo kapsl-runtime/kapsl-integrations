@@ -169,6 +169,35 @@ fn the_descriptor_is_a_valid_managed_descriptor() {
     assert!(descriptor.capabilities.openai_wire);
 }
 
+/// The pack that runs this one in its container image starts this adapter,
+/// and the engine knows the adapter by that pack's profile.
+#[tokio::test]
+async fn another_pack_may_start_the_adapter() {
+    let runtime = tempfile::tempdir().unwrap();
+    let backend = new_backend(PathBuf::from("python"), runtime.path())
+        .started_by("cu130-container".to_string());
+    let descriptor = backend.descriptor();
+    descriptor.validate().unwrap();
+    assert_eq!(descriptor.profile, "cu130-container");
+
+    // It is no longer the pack it was built for.
+    let failure = backend
+        .initialize(owner(), initialize(serde_json::json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::InvalidArgument, "{failure:?}");
+    assert!(
+        failure
+            .message
+            .contains("this adapter is sglang/cu130-container, not sglang/cu130"),
+        "{failure:?}"
+    );
+
+    let mut named = initialize(serde_json::json!({}));
+    named.profile = "cu130-container".to_string();
+    backend.initialize(owner(), named).await.unwrap();
+}
+
 #[tokio::test]
 async fn initialize_refuses_what_sglang_cannot_serve() {
     let runtime = tempfile::tempdir().unwrap();

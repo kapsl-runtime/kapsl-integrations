@@ -40,7 +40,9 @@ use std::future::Future;
 pub use cancel::Cancellation;
 pub use kapsl_engine_api;
 pub use kapsl_managed_abi;
-pub use server::{run, serve, ServeEnd, StreamSink, PROTOCOL_ARGUMENT};
+pub use server::{
+    pack_profile, run, serve, ServeEnd, StreamSink, PACK_PROFILE_ARGUMENT, PROTOCOL_ARGUMENT,
+};
 
 use kapsl_engine_api::{
     EngineMetrics, EngineModelInfo, KvBackendCapabilities, KvTopology, MemoryReport,

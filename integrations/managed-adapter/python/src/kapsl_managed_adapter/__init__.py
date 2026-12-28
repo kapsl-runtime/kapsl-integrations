@@ -56,13 +56,23 @@ from .protocol import (
     ResultItem,
 )
 from .reports import BatchingMode, BatchingPolicy, Health, Metrics, ModelInfo
-from .server import PROTOCOL_ARGUMENT, ServeEnd, ServeEndKind, check_backend, run, serve
+from .server import (
+    PACK_PROFILE_ARGUMENT,
+    PROTOCOL_ARGUMENT,
+    ServeEnd,
+    ServeEndKind,
+    check_backend,
+    pack_profile,
+    run,
+    serve,
+)
 from .tensor import InferenceRequest, NamedTensor, RequestMetadata, TensorDtype, TensorPacket
 
 __version__ = "0.1.0"
 
 __all__ = [
     "MAX_FRAME_BYTES",
+    "PACK_PROFILE_ARGUMENT",
     "PROTOCOL_ARGUMENT",
     "PROTOCOL_ID",
     "PROTOCOL_VERSION",
@@ -113,6 +123,7 @@ __all__ = [
     "TensorDtype",
     "TensorPacket",
     "check_backend",
+    "pack_profile",
     "run",
     "serve",
 ]
