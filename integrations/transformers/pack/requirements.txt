@@ -1,0 +1,6 @@
+# What the pack's Python environment is resolved from, for every profile.
+# `models.py` relies on how these versions load, tokenize and pool, so raise
+# one only together with a run of tests/.
+torch==2.14.1
+transformers==5.19.0
+sentence-transformers==6.3.0

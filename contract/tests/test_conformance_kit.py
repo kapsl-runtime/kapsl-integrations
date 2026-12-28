@@ -39,6 +39,14 @@ FAULTS = {
 }
 # Faults in what only the in-process transport has.
 NATIVE_FAULTS = {"early-report": "infer-stream"}
+# Faults in elastic memory, which only the managed transport has.
+MANAGED_FAULTS = {
+    "ignore-elastic-switch": "elastic.load",
+    "refuse-to-wait": "elastic.waits-for-growth",
+    "keep-shrunk-memory": "elastic.shrink",
+    "accept-any-grant": "elastic.too-small-fails",
+    "keep-grown-memory": "elastic.reload",
+}
 
 
 def kit() -> pathlib.Path:
@@ -88,10 +96,12 @@ class ConformanceKit(unittest.TestCase):
                 status, checks, output = self.run_kit(pack)
                 self.assertEqual(status, 0, output)
                 self.assertGreaterEqual(len(checks), 30, output)
+                elastic = [check for check in checks if check.startswith("elastic.")]
+                self.assertEqual(len(elastic), 0 if pack == "fake-native" else 12, output)
 
     def test_each_fault_is_caught_by_its_check(self):
         for pack in PACKS:
-            faults = FAULTS | NATIVE_FAULTS if pack == "fake-native" else FAULTS
+            faults = FAULTS | (NATIVE_FAULTS if pack == "fake-native" else MANAGED_FAULTS)
             for fault, check in faults.items():
                 with self.subTest(pack=pack, fault=fault):
                     status, checks, output = self.run_kit(pack, fault=fault)

@@ -10,8 +10,11 @@
 //! arguments, 3 when a pack call hung.
 
 mod case;
+mod elastic;
 mod managed;
 mod manifest;
+#[cfg(test)]
+mod methods;
 mod native;
 mod report;
 mod suite;
@@ -83,6 +86,9 @@ fn run(arguments: &Arguments, report: &mut Report) -> Result<(), String> {
     } else if manifest.is_managed() {
         if let Some(pack) = managed::open(&manifest, &arguments.root, &case, report) {
             suite::run(&pack, &manifest, &case, report);
+            if manifest.capabilities.elastic_memory {
+                elastic::run(&pack, &manifest, &case, report);
+            }
         }
     } else {
         report.fail(

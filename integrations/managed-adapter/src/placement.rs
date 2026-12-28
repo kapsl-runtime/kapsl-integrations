@@ -117,6 +117,7 @@ mod tests {
             manifest: serde_json::json!({}),
             options: Default::default(),
             kv_connection: None,
+            elastic_memory: false,
         }
     }
 

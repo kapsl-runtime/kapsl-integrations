@@ -101,6 +101,7 @@ fn initialize(options: serde_json::Value) -> Initialize {
             "kapsl_participant_id": "kapsl-chat-7-0",
             "lease_ttl_ms": 30_000,
         })),
+        elastic_memory: false,
     }
 }
 

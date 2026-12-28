@@ -285,6 +285,108 @@ class AcceleratorPackagingTests(unittest.TestCase):
             self.assertFalse(source.exists())
             self.assertEqual(staged[source.name].read_bytes(), b"provider")
 
+    def test_a_renamed_library_gets_its_new_name_and_its_users_follow(self) -> None:
+        official = fetch_ort_runtime.RUNTIME_SONAME
+        private = package_accelerator.private_runtime_name("cuda12")
+        entrypoint = package_accelerator.ENTRYPOINT
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            candidates = {}
+            for name in (official, entrypoint):
+                source = root / name
+                source.write_bytes(name.encode())
+                candidates[name] = package_accelerator.CandidateLibrary(
+                    source, "fixture", hashlib.sha256(source.read_bytes()).hexdigest()
+                )
+
+            with mock.patch.object(package_accelerator, "run_tool") as run_tool:
+                staged = package_accelerator.stage_and_normalize(
+                    candidates,
+                    set(candidates),
+                    root / "staged",
+                    renames={official: private},
+                )
+
+            self.assertEqual(set(staged), {private, entrypoint})
+            self.assertEqual(staged[private].read_bytes(), official.encode())
+            commands = [call.args[0] for call in run_tool.call_args_list]
+            runtime = str(root / "staged" / private)
+            adapter = str(root / "staged" / entrypoint)
+            self.assertIn(["patchelf", "--set-soname", private, runtime], commands)
+            self.assertIn(
+                ["patchelf", "--replace-needed", official, private, adapter], commands
+            )
+            self.assertNotIn(
+                ["patchelf", "--replace-needed", official, private, runtime], commands
+            )
+
+    def test_each_gpu_profile_carries_the_official_runtime_under_its_own_name(
+        self,
+    ) -> None:
+        official = fetch_ort_runtime.RUNTIME_SONAME
+        for profile, private in (
+            ("cuda12", "libonnxruntime_kapsl_cuda12.so.1"),
+            ("tensorrt10", "libonnxruntime_kapsl_tensorrt10.so.1"),
+        ):
+            self.assertEqual(
+                package_accelerator.runtime_renames(
+                    package_accelerator.PROFILES[profile]
+                ),
+                {official: private},
+            )
+        # The source-built runtime has private names already.
+        governed = package_accelerator.with_governed_runtime(
+            package_accelerator.PROFILES["cuda12"]
+        )
+        self.assertEqual(package_accelerator.runtime_renames(governed), {})
+
+    def test_the_entrypoint_must_link_the_runtime_under_its_pack_name(self) -> None:
+        official = fetch_ort_runtime.RUNTIME_SONAME
+        private = package_accelerator.private_runtime_name("cuda12")
+        entrypoint = package_accelerator.ENTRYPOINT
+        for needed, soname, refusal in (
+            (["libc.so.6", private], private, None),
+            # Still linked to the official name: that is not in the pack.
+            (["libc.so.6", official], private, "incomplete pack-local closure"),
+            # Renamed file whose soname was left alone.
+            (["libc.so.6", private], official, "own name"),
+        ):
+            with (
+                self.subTest(needed=needed, soname=soname),
+                tempfile.TemporaryDirectory() as temporary,
+                mock.patch.object(package_accelerator, "inspect_elf_header"),
+                mock.patch.object(
+                    package_accelerator,
+                    "parse_dynamic_contract",
+                    side_effect=lambda path, name, needed=needed, soname=soname: (
+                        needed if name == entrypoint else ["libc.so.6"],
+                        soname if name == private else name,
+                        [package_accelerator.RUNPATH],
+                    ),
+                ),
+                mock.patch.object(
+                    package_accelerator, "inspect_glibc_contract", return_value="2.35"
+                ),
+                mock.patch.object(
+                    package_accelerator,
+                    "run_tool",
+                    return_value="0000 T kapsl_backend_v1\n",
+                ),
+            ):
+                paths = {}
+                for name in (entrypoint, private):
+                    paths[name] = Path(temporary) / name
+                    paths[name].write_bytes(name.encode())
+                if refusal is None:
+                    package_accelerator.inspect_staged_libraries(
+                        paths, runtime_name=private
+                    )
+                    continue
+                with self.assertRaisesRegex(package_accelerator.PackageError, refusal):
+                    package_accelerator.inspect_staged_libraries(
+                        paths, runtime_name=private
+                    )
+
     def test_tensorrt_roots_include_linux_builder_resource_only(self) -> None:
         names = {
             package_accelerator.ENTRYPOINT,
@@ -596,6 +698,19 @@ class AcceleratorPackagingTests(unittest.TestCase):
         )
         self.assertIn(package_cpu.PROVENANCE_PATH, manifest["files"])
         self.assertGreater(manifest["memory"]["accelerator_bytes"], 0)
+        self.assertEqual(manifest["memory"]["workspace_weight_ppm"], 500_000)
+        self.assertIs(manifest["memory"]["per_run"], True)
+
+    def test_concurrent_runs_match_the_adapter(self) -> None:
+        contract = package_cpu.common_pack_contract(True)
+        runs = contract["concurrent_runs"]
+        setting = contract["settings_schema"]
+        for name in runs["setting"].split("."):
+            setting = setting["properties"][name]
+        self.assertEqual(setting["type"], "integer")
+        model = (PACKAGING_ROOT.parent / "src/model.rs").read_text(encoding="utf-8")
+        limit = f"const DEFAULT_SESSION_POOL_LIMIT: usize = {runs['default_maximum']};"
+        self.assertIn(limit, model)
 
     def test_streaming_archive_is_deterministic_and_validates(self) -> None:
         profile = package_accelerator.PROFILES["cuda12"]

@@ -9,8 +9,8 @@ This repository is the backend-specific edge of the Kapsl architecture:
   signed-pack loading, and the host side of integration contracts.
 - `kapsl-sdk` owns the public, versioned `kapsl-backend-abi` and
   `kapsl-kv-abi` contracts.
-- `kapsl-integrations` owns adapters for ORT, vLLM, SGLang, llama.cpp, and the
-  release/conformance logic tied to those backends.
+- `kapsl-integrations` owns adapters for ORT, vLLM, SGLang, llama.cpp,
+  Transformers, and the release/conformance logic tied to those backends.
 
 ## Repository layout
 
@@ -20,6 +20,8 @@ integrations/
   ort/        in-process ORT native backend pack, packaging, and CPU conformance
   sglang/     SGLang adapter (planned)
   llama-cpp/  in-process llama.cpp native backend pack and CPU validation
+  transformers/  out-of-process PyTorch backend for Hugging Face embedding,
+              classification and rerank models
 ```
 
 The first migrated package is `integrations/vllm`. Its source and host tests

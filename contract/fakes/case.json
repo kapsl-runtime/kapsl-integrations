@@ -21,6 +21,13 @@
       "max_new_tokens": 500
     }
   },
+  "elastic_request": {
+    "input": {
+      "shape": [23],
+      "dtype": "utf8",
+      "data_base64": "aGVsbG8gaGVsbG8gaGVsbG8gaGVsbG8="
+    }
+  },
   "expect_output": {
     "shape": [5],
     "dtype": "utf8",

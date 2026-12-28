@@ -168,6 +168,11 @@ impl Requests {
         self.live.is_empty()
     }
 
+    /// How many requests run.
+    pub(crate) fn running(&self) -> usize {
+        self.live.len()
+    }
+
     /// Registers the requests of one dispatch. Their shared `done` signal is
     /// set after their terminal responses were sent.
     pub(crate) fn start(

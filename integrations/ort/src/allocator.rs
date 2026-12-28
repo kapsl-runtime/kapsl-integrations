@@ -25,11 +25,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "scoped-provider-runtime")]
 pub(crate) mod provider;
+// These tests run ONNX Runtime inside the test binary. A build for the scoped
+// provider runtime has none: it loads the runtime of a pack when a model loads.
+#[cfg(all(
+    test,
+    kapsl_ort_refusal_throws,
+    not(feature = "scoped-provider-runtime")
+))]
+mod refusal_tests;
 
 pub(crate) const USE_ENV_ALLOCATORS_KEY: &str = "session.use_env_allocators";
 
@@ -135,6 +143,40 @@ struct AllocationContext {
     scope_kind: u32,
     scope_id: u64,
     request_ids: Vec<u64>,
+    /// Counts the memory of the scope when its caller asked for it.
+    meter: Option<Arc<RunMeter>>,
+}
+
+/// What the allocations of one scope hold, and the most they held at once.
+/// ONNX Runtime may allocate and free on any thread, also after the scope.
+#[derive(Default)]
+pub(crate) struct RunMeter {
+    held: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl RunMeter {
+    pub(crate) fn peak(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    fn count(self: Arc<Self>, bytes: usize) -> CountedBytes {
+        let held = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak.fetch_max(held, Ordering::Relaxed);
+        CountedBytes { meter: self, bytes }
+    }
+}
+
+/// The bytes of one live allocation in the meter of its scope.
+struct CountedBytes {
+    meter: Arc<RunMeter>,
+    bytes: usize,
+}
+
+impl Drop for CountedBytes {
+    fn drop(&mut self) {
+        self.meter.held.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 thread_local! {
@@ -172,9 +214,22 @@ impl AllocationScope {
                 scope_kind,
                 scope_id,
                 request_ids: request_ids.to_vec(),
+                meter: None,
             })
         });
         Ok(Self { previous })
+    }
+
+    /// Count what this scope allocates from now on. The scope must be the
+    /// innermost one of the calling thread.
+    pub(crate) fn measure(&self) -> Arc<RunMeter> {
+        let meter = Arc::new(RunMeter::default());
+        ALLOCATION_CONTEXT.with(|active| {
+            if let Some(context) = active.borrow_mut().as_mut() {
+                context.meter = Some(Arc::clone(&meter));
+            }
+        });
+        meter
     }
 }
 
@@ -283,6 +338,8 @@ struct LiveAllocation {
     // Set only for allocations of the scoped provider runtime.
     #[cfg_attr(not(feature = "scoped-provider-runtime"), allow(dead_code))]
     provider_id: Option<u64>,
+    // Held only to be dropped: that takes the bytes off the scope's meter.
+    _counted: Option<CountedBytes>,
 }
 
 // SAFETY: the opaque device pointer is never dereferenced here. The matching
@@ -301,11 +358,89 @@ struct AllocatorState {
     inner: Arc<Mutex<AllocatorInner>>,
 }
 
+/// Decides one allocation: a pointer, or null to refuse it.
+type AllocateFn =
+    unsafe extern "system" fn(this_: *mut ort_sys::OrtAllocator, size: usize) -> *mut c_void;
+type FreeFn = unsafe extern "system" fn(this_: *mut ort_sys::OrtAllocator, pointer: *mut c_void);
+type InfoFn =
+    unsafe extern "system" fn(this_: *const ort_sys::OrtAllocator) -> *const ort_sys::OrtMemoryInfo;
+
+// allocator/refusal.cpp. ONNX Runtime calls these two. Rust only puts them in
+// the table and never calls them, because they throw.
+#[cfg(kapsl_ort_refusal_throws)]
+extern "system" {
+    fn kapsl_ort_alloc_or_throw(this_: *mut ort_sys::OrtAllocator, size: usize) -> *mut c_void;
+    fn kapsl_ort_reserve_or_throw(this_: *const ort_sys::OrtAllocator, size: usize) -> *mut c_void;
+}
+
+// allocator/refusal.cpp finds `RefusableOrtAllocator::allocate` by this size.
+const _: () = assert!(
+    std::mem::size_of::<ort_sys::OrtAllocator>() == 5 * std::mem::size_of::<usize>(),
+    "OrtAllocator is a version number and four functions"
+);
+
+/// The allocator table ONNX Runtime is handed, with the function that
+/// decides an allocation behind it.
+///
+/// ONNX Runtime expects a refused allocation as a C++ exception: its own
+/// allocators throw, and the run that asked ends with an error. Many of its
+/// kernels use a null pointer without a check. Where the build sets
+/// `kapsl_ort_refusal_throws` (build.rs), `Alloc` and `Reserve` are the C++
+/// functions of allocator/refusal.cpp, which call `allocate` and throw
+/// `std::bad_alloc` when it returns null. Elsewhere a refusal stays a null
+/// pointer.
 #[repr(C)]
-struct HostOrtAllocator {
+struct RefusableOrtAllocator {
     // MUST remain first: ORT retains a pointer to this vtable and callbacks
     // cast it back to the containing allocation.
     ort: ort_sys::OrtAllocator,
+    // MUST remain second: allocator/refusal.cpp reads it at this offset.
+    allocate: AllocateFn,
+}
+
+impl RefusableOrtAllocator {
+    fn new(allocate: AllocateFn, free: FreeFn, info: InfoFn) -> Self {
+        Self {
+            ort: ort_sys::OrtAllocator {
+                version: ORT_ALLOCATOR_ABI_VERSION,
+                #[cfg(kapsl_ort_refusal_throws)]
+                Alloc: Some(kapsl_ort_alloc_or_throw),
+                #[cfg(not(kapsl_ort_refusal_throws))]
+                Alloc: Some(allocate),
+                Free: Some(free),
+                Info: Some(info),
+                #[cfg(kapsl_ort_refusal_throws)]
+                Reserve: Some(kapsl_ort_reserve_or_throw),
+                #[cfg(not(kapsl_ort_refusal_throws))]
+                Reserve: Some(reserve_or_null),
+            },
+            allocate,
+        }
+    }
+}
+
+/// `Reserve` where a refusal stays a null pointer: the same path as `Alloc`.
+#[cfg(not(kapsl_ort_refusal_throws))]
+unsafe extern "system" fn reserve_or_null(
+    this_: *const ort_sys::OrtAllocator,
+    size: usize,
+) -> *mut c_void {
+    if this_.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: ORT passes the registered table, which is the first field of a
+    // pinned RefusableOrtAllocator, and `allocate` takes that same pointer.
+    unsafe {
+        let allocate = (*this_.cast::<RefusableOrtAllocator>()).allocate;
+        allocate(this_.cast_mut(), size)
+    }
+}
+
+#[repr(C)]
+struct HostOrtAllocator {
+    // MUST remain first: ORT retains a pointer to this table and callbacks
+    // cast it back to the containing allocation.
+    table: RefusableOrtAllocator,
     state: AllocatorState,
 }
 
@@ -410,6 +545,10 @@ fn allocate_with_context(
             callbacks,
             client: context.client,
             provider_id,
+            _counted: context
+                .meter
+                .clone()
+                .map(|meter| meter.count(allocation.granted_bytes as usize)),
         },
     );
     pointer as *mut c_void
@@ -436,6 +575,7 @@ fn free_scoped(state: &Mutex<AllocatorInner>, pointer: *mut c_void) {
     }
 }
 
+/// The governed allocator's [`AllocateFn`]. Null when the host refuses.
 unsafe extern "system" fn host_alloc(
     this_: *mut ort_sys::OrtAllocator,
     size: usize,
@@ -472,14 +612,6 @@ unsafe extern "system" fn host_info(
     // SAFETY: ORT passes the registered, registry-pinned vtable pointer.
     let state = unsafe { &(*(this_.cast::<HostOrtAllocator>())).state };
     state.memory_info.ptr()
-}
-
-unsafe extern "system" fn host_reserve(
-    this_: *const ort_sys::OrtAllocator,
-    size: usize,
-) -> *mut c_void {
-    // Reserve uses the same governed allocation path as Alloc.
-    unsafe { host_alloc(this_.cast_mut(), size) }
 }
 
 struct Registration {
@@ -586,13 +718,7 @@ pub(crate) fn register_client(
     let mut clients = HashMap::new();
     clients.insert(client, callbacks);
     let mut allocator = Box::new(HostOrtAllocator {
-        ort: ort_sys::OrtAllocator {
-            version: ORT_ALLOCATOR_ABI_VERSION,
-            Alloc: Some(host_alloc),
-            Free: Some(host_free),
-            Info: Some(host_info),
-            Reserve: Some(host_reserve),
-        },
+        table: RefusableOrtAllocator::new(host_alloc, host_free, host_info),
         state: AllocatorState {
             memory_info,
             device_id,
@@ -603,8 +729,9 @@ pub(crate) fn register_client(
         },
     });
     // SAFETY: the Box pins the allocator until successful unregistration.
-    let status =
-        unsafe { (ort::api().RegisterAllocator)(environment.ptr().cast_mut(), &mut allocator.ort) };
+    let status = unsafe {
+        (ort::api().RegisterAllocator)(environment.ptr().cast_mut(), &mut allocator.table.ort)
+    };
     status_to_result(status).map_err(|error| format!("ORT RegisterAllocator failed: {error}"))?;
     #[cfg(feature = "scoped-provider-runtime")]
     let provider_allocator =
@@ -1256,6 +1383,55 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty());
+    }
+
+    #[test]
+    fn a_measured_scope_reports_the_most_its_allocations_held_at_once() {
+        let probe = Box::new(HostProbe::default());
+        let client = ClientKey::new(31, 0);
+        let bridge = AllocationScopeBridge::new(0, client);
+        let state = Mutex::new(AllocatorInner {
+            clients: HashMap::from([(client, callbacks(&probe))]),
+            live: HashMap::new(),
+        });
+        let run = bridge
+            .enter_adapter_scope(KAPSL_ALLOCATION_CLASS_WORKSPACE, &[5])
+            .unwrap();
+        // Memory taken before the scope is measured is not the run's.
+        let earlier = allocate_scoped(0, &state, 4096);
+        let meter = run.measure();
+        let first = allocate_scoped(0, &state, 1024);
+        let second = allocate_scoped(0, &state, 512);
+        free_scoped(&state, first);
+        let third = allocate_scoped(0, &state, 256);
+        assert_eq!(meter.peak(), 1536);
+
+        {
+            // A session made during the run loads weights, which stay.
+            let _weights = bridge
+                .enter_adapter_scope(KAPSL_ALLOCATION_CLASS_WEIGHTS, &[5])
+                .unwrap();
+            assert!(!allocate_scoped(0, &state, 8192).is_null());
+        }
+        // A refused allocation holds nothing.
+        probe.reject_allocations.store(true, Ordering::Relaxed);
+        assert!(allocate_scoped(0, &state, 8192).is_null());
+        probe.reject_allocations.store(false, Ordering::Relaxed);
+        assert_eq!(meter.peak(), 1536);
+
+        // A free the host rejects keeps the memory, and its count.
+        probe.fail_free.store(true, Ordering::Relaxed);
+        free_scoped(&state, second);
+        probe.fail_free.store(false, Ordering::Relaxed);
+        assert_eq!(meter.held.load(Ordering::Relaxed), 768);
+
+        // Memory may outlive the scope that took it.
+        drop(run);
+        for pointer in [earlier, second, third] {
+            free_scoped(&state, pointer);
+        }
+        assert_eq!(meter.held.load(Ordering::Relaxed), 0);
+        assert_eq!(meter.peak(), 1536);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 """Memory reports and admission grants, as kapsl-engine-api 0.3.0 and
-kapsl-managed-abi 0.1.1 write them in JSON."""
+kapsl-managed-abi 0.2.0 write them in JSON."""
 
 from __future__ import annotations
 
@@ -208,6 +208,56 @@ class MemoryReport:
 
     def to_json(self) -> Dict[str, Any]:
         return {"allocations": [allocation.to_json() for allocation in self.allocations]}
+
+
+@dataclass(frozen=True)
+class ElasticAllocation:
+    """An allocation of the loaded model that the engine can grow and shrink.
+
+    `allocation_id` and `domain` name its row in the memory reports. `steps`
+    are the sizes in bytes it can have, ascending; they stay the same while
+    the model is loaded. `held`, `required` and `wanted` are each one of
+    them: the step it has now, the smallest one that serves the waiting work,
+    and the one that would have served the work since the last demand report
+    best.
+    """
+
+    allocation_id: str
+    domain: MemoryDomain
+    steps: Tuple[int, ...]
+    held: int
+    required: int
+    wanted: int
+
+    def validate(self) -> None:
+        """Raises ValueError for a row the engine would refuse."""
+        if (
+            not isinstance(self.allocation_id, str)
+            or not isinstance(self.domain, MemoryDomain)
+            or not all(_is_uint(value) for value in (*self.steps, self.held, self.required, self.wanted))
+        ):
+            raise ValueError("an elastic allocation has an id, a MemoryDomain and integer sizes")
+        self.domain.validate()
+        if not self.allocation_id.strip():
+            raise ValueError("an elastic allocation needs an id")
+        name = self.allocation_id
+        if not self.steps or self.steps[0] == 0 or any(low >= high for low, high in zip(self.steps, self.steps[1:])):
+            raise ValueError(f"the steps of {name} must be nonzero and ascending")
+        for label, size in (("held", self.held), ("required", self.required), ("wanted", self.wanted)):
+            if size not in self.steps:
+                raise ValueError(f"{label} of {name} is {size} bytes, which is none of its steps")
+        if self.required > self.wanted:
+            raise ValueError(f"{name} requires more memory than it wants")
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "allocation_id": self.allocation_id,
+            "domain": self.domain.to_json(),
+            "steps": list(self.steps),
+            "held": self.held,
+            "required": self.required,
+            "wanted": self.wanted,
+        }
 
 
 @dataclass(frozen=True)

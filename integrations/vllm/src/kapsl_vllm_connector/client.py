@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import array
+import bisect
+import json
+import logging
 import os
 import socket
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -28,6 +31,9 @@ from .contract import (
 )
 
 
+logger = logging.getLogger(f"vllm.{__name__}")
+
+
 class KapslKvControlError(RuntimeError):
     """Control-plane connection, protocol, or coordinator error."""
 
@@ -42,6 +48,93 @@ class KapslKvControlError(RuntimeError):
 # the default two-second timeout bound the wait near nine seconds, well inside
 # the thirty-second lease TTL.
 DEFAULT_TRANSPORT_RETRY_DELAYS_SECONDS: tuple[float, ...] = (0.05, 0.25, 1.0)
+
+# How often a client logs how long its KV control calls took.
+TIMING_LOG_INTERVAL_SECONDS = 60.0
+# Upper bounds of the timing buckets, in milliseconds.
+_TIMING_BUCKETS_MS: tuple[float, ...] = (
+    0.5,
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    20.0,
+    50.0,
+    100.0,
+    200.0,
+    500.0,
+    1000.0,
+    2000.0,
+)
+
+
+class _OperationTimes:
+    def __init__(self) -> None:
+        self.count = 0
+        self.total_ms = 0.0
+        self.max_ms = 0.0
+        self.buckets = [0] * (len(_TIMING_BUCKETS_MS) + 1)
+
+    def add(self, milliseconds: float) -> None:
+        self.count += 1
+        self.total_ms += milliseconds
+        self.max_ms = max(self.max_ms, milliseconds)
+        self.buckets[bisect.bisect_left(_TIMING_BUCKETS_MS, milliseconds)] += 1
+
+    def bound(self, quantile: float) -> str:
+        """The bucket bound the quantile falls under."""
+
+        target = quantile * self.count
+        seen = 0
+        for index, count in enumerate(self.buckets):
+            seen += count
+            if seen >= target and index < len(_TIMING_BUCKETS_MS):
+                return f"<={_TIMING_BUCKETS_MS[index]:g}ms"
+        return f">{_TIMING_BUCKETS_MS[-1]:g}ms"
+
+    def describe(self) -> str:
+        return (
+            f"n={self.count} mean={self.total_ms / self.count:.2f}ms "
+            f"p50{self.bound(0.5)} p99{self.bound(0.99)} max={self.max_ms:.2f}ms"
+        )
+
+
+class RpcTimings:
+    """How long each KV control operation took, logged once per interval.
+
+    reserve, commit and release run on vLLM's scheduler thread, one round
+    trip on a fresh connection each, so their time adds to every request's
+    (kapsl-engine#576). A window without calls logs nothing.
+    """
+
+    def __init__(
+        self,
+        *,
+        interval_seconds: float = TIMING_LOG_INTERVAL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        self._interval_seconds = interval_seconds
+        self._clock = clock
+        self._log = log or logger.info
+        self._lock = threading.Lock()
+        self._since = clock()
+        self._operations: dict[str, _OperationTimes] = {}
+
+    def record(self, operation: str, seconds: float) -> None:
+        with self._lock:
+            self._operations.setdefault(operation, _OperationTimes()).add(seconds * 1000.0)
+            now = self._clock()
+            window = now - self._since
+            if window < self._interval_seconds:
+                return
+            summary = "; ".join(
+                f"{name} {times.describe()}"
+                for name, times in sorted(self._operations.items())
+            )
+            self._operations = {}
+            self._since = now
+        self._log(f"Kapsl KV control calls over the last {window:.0f}s: {summary}")
 
 
 class KapslKvControlClient:
@@ -67,6 +160,7 @@ class KapslKvControlClient:
             DEFAULT_TRANSPORT_RETRY_DELAYS_SECONDS
         ),
         sleep: Callable[[float], None] = time.sleep,
+        timings: RpcTimings | None = None,
     ) -> None:
         self.socket_path = _unix_socket_path(endpoint)
         if not participant_id.strip():
@@ -84,6 +178,7 @@ class KapslKvControlClient:
             raise ValueError("transport retry delays cannot be negative")
         self._transport_retry_delays_seconds = retry_delays
         self._sleep = sleep
+        self._timings = timings or RpcTimings()
 
     def register(self, registration: Mapping[str, Any]) -> dict[str, Any]:
         receipt, handles = self.register_with_handles(registration)
@@ -349,6 +444,7 @@ class KapslKvControlClient:
             raise KapslKvControlError("KV control request exceeds maximum frame size")
 
         handles: list[int] = []
+        started = time.monotonic()
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                 connection.settimeout(self.timeout_seconds)
@@ -357,6 +453,7 @@ class KapslKvControlClient:
                 raw_response, handles = _read_frame_with_handles(
                     connection, self.max_frame_bytes
                 )
+            self._timings.record(operation, time.monotonic() - started)
         except (OSError, TimeoutError) as error:
             _close_handles(handles)
             raise KapslKvControlError(

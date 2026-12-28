@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 kapsl-backend-abi = "=0.2.1"
 kapsl-engine-api = "=0.3.3"
-kapsl-managed-abi = "=0.1.1"
+kapsl-managed-abi = "=0.2.0"
 libloading = "=0.8.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

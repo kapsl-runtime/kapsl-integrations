@@ -61,6 +61,7 @@ FIELDS = {
         "kv_participation": fake.CAPABILITIES.kv_participation,
         "concurrent_inference": fake.CAPABILITIES.concurrent_inference,
         "openai_wire": fake.CAPABILITIES.openai_wire,
+        "elastic_memory": fake.CAPABILITIES.elastic_memory,
     },
     "memory_behavior": {
         "planned_reporting": True,
