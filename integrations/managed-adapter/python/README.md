@@ -111,6 +111,15 @@ launcher that starts the pack's Python on the backend module; see
 [`launcher.sh`](examples/fake_pack/launcher.sh). A shell launcher runs on
 Linux and macOS; Windows needs an executable.
 
+A launcher may put one argument before that one:
+`--kapsl-pack-profile=<profile>`. It names the pack that starts the backend
+when that is another pack than the one the backend was installed from: a pack
+that runs this one in its container image starts this pack's backend, and the
+engine knows the backend by the profile of the pack it started.
+`pack_profile(own)` returns the named profile, or `own` when none was named.
+Describe the backend with it and expect it at `initialize`, as the example
+does.
+
 A pack is self-contained: it carries its Python environment and a copy of
 this package. [`package.py`](examples/fake_pack/package.py) lays the example
 out and writes its manifest:

@@ -28,6 +28,7 @@ import asyncio
 import enum
 import inspect
 import os
+import re
 import sys
 import threading
 import time
@@ -61,6 +62,14 @@ from .tensor import TensorPacket
 
 # The only argument the engine starts a managed adapter with.
 PROTOCOL_ARGUMENT = "--kapsl-managed-protocol=1"
+# What a pack's launcher may put before it, followed by a profile: the profile
+# of the pack that starts the adapter, when that is another pack than the one
+# the adapter was installed from. A pack that runs a pack in its container
+# image starts that pack's adapter, and the engine knows the adapter by the
+# profile of the pack it started.
+PACK_PROFILE_ARGUMENT = "--kapsl-pack-profile="
+# What the pack manifest's schema takes as a profile.
+_PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,127}")
 
 # How long shutdown waits for cancelled requests to send their terminal
 # responses after the backend shut down.
@@ -142,6 +151,33 @@ def check_backend(backend: Any) -> Descriptor:
     return descriptor
 
 
+def _named_profile(arguments: Sequence[str]) -> Optional[str]:
+    """The profile a launcher named on a command line that starts the
+    protocol, or None if it named none. Raises ValueError for a command line
+    that does not start the protocol."""
+    arguments = list(arguments)
+    if arguments == [PROTOCOL_ARGUMENT]:
+        return None
+    if len(arguments) == 2 and arguments[1] == PROTOCOL_ARGUMENT and arguments[0].startswith(PACK_PROFILE_ARGUMENT):
+        profile = arguments[0][len(PACK_PROFILE_ARGUMENT):]
+        if _PROFILE.fullmatch(profile):
+            return profile
+    raise ValueError("the command line does not start the protocol")
+
+
+def pack_profile(own: str, argv: Optional[Sequence[str]] = None) -> str:
+    """The profile of the pack that started this process: the one its
+    launcher named with `--kapsl-pack-profile=`, and `own`, the profile the
+    adapter was installed with, when it named none. The backend describes
+    itself with it and expects it at initialize."""
+    try:
+        named = _named_profile(sys.argv[1:] if argv is None else argv)
+    except ValueError:
+        # `run` refuses a command line that does not start the protocol.
+        return own
+    return own if named is None else named
+
+
 def run(backend: ManagedBackend, argv: Optional[Sequence[str]] = None) -> NoReturn:
     """Checks the command line, serves the protocol on stdin and stdout, and
     exits the process. Call it last in `main`.
@@ -150,10 +186,11 @@ def run(backend: ManagedBackend, argv: Optional[Sequence[str]] = None) -> NoRetu
     banner) is sent to stderr, where logs belong, so it cannot corrupt a
     frame.
     """
-    arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments != [PROTOCOL_ARGUMENT]:
+    try:
+        _named_profile(sys.argv[1:] if argv is None else argv)
+    except ValueError:
         print(f"usage: {sys.argv[0]} {PROTOCOL_ARGUMENT}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(2) from None
     writer = _claim_stdout()
     end = serve(backend, _FdReader(_binary(os.dup(0))), writer)
     if end.kind is ServeEndKind.PROTOCOL_ERROR:

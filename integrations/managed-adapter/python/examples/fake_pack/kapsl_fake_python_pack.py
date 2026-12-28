@@ -36,6 +36,7 @@ from kapsl_managed_adapter import (
     Request,
     ResultItem,
     StreamSink,
+    pack_profile,
     run,
 )
 
@@ -89,7 +90,10 @@ def read_model(model_path: str) -> Dict[str, Any]:
 
 
 class FakeBackend(ManagedBackend):
-    def __init__(self) -> None:
+    def __init__(self, profile: str = PROFILE) -> None:
+        # The profile of the pack that started this process. Another pack may
+        # start this backend: the one that runs it in its container image.
+        self._profile = profile
         self._owner: Optional[InstanceIdentity] = None
         self._settings = dict(DEFAULT_SETTINGS)
         self._model: Optional[Dict[str, Any]] = None
@@ -100,7 +104,7 @@ class FakeBackend(ManagedBackend):
     def descriptor(self) -> Descriptor:
         return Descriptor.for_pack(
             backend=BACKEND,
-            profile=PROFILE,
+            profile=self._profile,
             pack_version=PACK_VERSION,
             formats=FORMATS,
             model_types=MODEL_TYPES,
@@ -109,8 +113,8 @@ class FakeBackend(ManagedBackend):
         )
 
     async def initialize(self, owner: InstanceIdentity, config: Initialize) -> None:
-        if (config.backend, config.profile, config.pack_version) != (BACKEND, PROFILE, PACK_VERSION):
-            raise Failure.invalid_argument(f"this adapter is {BACKEND}/{PROFILE} {PACK_VERSION}")
+        if (config.backend, config.profile, config.pack_version) != (BACKEND, self._profile, PACK_VERSION):
+            raise Failure.invalid_argument(f"this adapter is {BACKEND}/{self._profile} {PACK_VERSION}")
         if any(device.kind != "cpu" for device in config.devices):
             raise Failure.invalid_argument("this pack runs on cpu only")
         settings = dict(DEFAULT_SETTINGS)
@@ -231,4 +235,4 @@ class FakeBackend(ManagedBackend):
 
 
 if __name__ == "__main__":
-    run(FakeBackend())
+    run(FakeBackend(pack_profile(PROFILE)))

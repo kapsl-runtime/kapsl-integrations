@@ -64,8 +64,12 @@ class Job:
 
 
 class TransformersBackend(ManagedBackend):
-    def __init__(self, profile: str) -> None:
-        self._profile = profile
+    def __init__(self, profile: str, started_by: Optional[str] = None) -> None:
+        # `profile` is the build these files are, and decides the device.
+        # `started_by` is the profile of the pack that started the process
+        # when that is another pack: the one that runs this build in its
+        # container image. The engine knows the adapter by it.
+        self._profile = started_by or profile
         self._device_kind = PROFILES[profile]
         self._owner: Optional[InstanceIdentity] = None
         self._cuda_device: Optional[int] = None
