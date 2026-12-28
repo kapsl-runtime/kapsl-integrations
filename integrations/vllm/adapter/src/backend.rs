@@ -54,6 +54,10 @@ pub struct VllmBackend<G> {
     grants: Arc<G>,
     find_python: Arc<FindPython>,
     runtime_dir: PathBuf,
+    /// The profile of the pack that started the adapter: [`PACK_PROFILE`],
+    /// unless another pack runs this one, as the pack that runs it in its
+    /// container image does.
+    profile: String,
     configured: Mutex<Option<Arc<Configured>>>,
     loaded: Mutex<Option<Arc<Loaded>>>,
 }
@@ -130,7 +134,8 @@ impl VllmBackend<EngineKvGrants> {
             Arc::new(EngineKvGrants),
             Arc::new(find_certified_python),
             runtime_dir,
-        ))
+        )
+        .started_by(kapsl_managed_adapter::pack_profile(PACK_PROFILE)))
     }
 }
 
@@ -140,9 +145,16 @@ impl<G: KvGrants> VllmBackend<G> {
             grants,
             find_python,
             runtime_dir,
+            profile: PACK_PROFILE.to_string(),
             configured: Mutex::new(None),
             loaded: Mutex::new(None),
         }
+    }
+
+    /// The same backend, started by the pack with this profile.
+    pub fn started_by(mut self, profile: String) -> Self {
+        self.profile = profile;
+        self
     }
 
     fn configured(&self) -> Result<Arc<Configured>, Failure> {
@@ -357,7 +369,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
             protocol_version: MANAGED_BACKEND_PROTOCOL_VERSION,
             execution_mode: "managed".to_string(),
             backend: BACKEND.to_string(),
-            profile: PACK_PROFILE.to_string(),
+            profile: self.profile.clone(),
             pack_version: PACK_VERSION.to_string(),
             formats: vec!["safetensors".to_string()],
             model_types: Vec::new(),
@@ -398,10 +410,10 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
 
     async fn initialize(&self, owner: InstanceIdentity, config: Initialize) -> Result<(), Failure> {
         let invalid = |message: String| failure(ErrorCode::InvalidArgument, message);
-        if config.backend != BACKEND || config.profile != PACK_PROFILE {
+        if config.backend != BACKEND || config.profile != self.profile {
             return Err(invalid(format!(
-                "this adapter is {BACKEND}/{PACK_PROFILE}, not {}/{}",
-                config.backend, config.profile
+                "this adapter is {BACKEND}/{}, not {}/{}",
+                self.profile, config.backend, config.profile
             )));
         }
         let device_ids = cuda_devices(&config, "vLLM")?;
