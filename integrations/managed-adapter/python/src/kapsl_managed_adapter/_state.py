@@ -16,7 +16,8 @@ from .protocol import Failure, Method
 # the window only bounds memory in a long-running adapter.
 ID_WINDOW = 1 << 16
 
-_INFERENCE = (Method.INFER, Method.INFER_BATCH, Method.INFER_STREAM)
+# The methods that need a loaded model.
+_LOADED_ONLY = (Method.INFER, Method.INFER_BATCH, Method.INFER_STREAM, Method.RESIZE_MEMORY)
 
 
 class Phase(enum.Enum):
@@ -32,6 +33,10 @@ class Phase(enum.Enum):
 class Lifecycle:
     def __init__(self) -> None:
         self.phase = Phase.CREATED
+
+    @property
+    def loaded(self) -> bool:
+        return self.phase is Phase.LOADED
 
     def begin(self, method: Method) -> None:
         """Checks `method` against the phase, raising the failure to answer
@@ -60,7 +65,7 @@ class Lifecycle:
             if phase is Phase.LOADED:
                 raise Failure.invalid_argument("a model is already loaded")
             raise Failure.not_ready("the model is unloading")
-        if method in _INFERENCE:
+        if method in _LOADED_ONLY:
             if phase is Phase.LOADED:
                 return
             if phase is Phase.LOADING:

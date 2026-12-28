@@ -127,6 +127,31 @@ count applies to each session, not to the model as a whole. Without it each
 session keeps ONNX Runtime's default of one thread per physical core. CUDA and
 TensorRT sessions keep their one thread.
 
+### Device memory in the reports
+
+`planned_memory` has a row for the working memory of runs: a quarter of the
+model file, at least 256 MiB. The engine plans the same bytes for a pack that
+reports none, so the row changes no load.
+
+`planned_request_memory` has a device row only for a stateless model on the
+`cuda12` profile whose package sets `metadata.serving.kv.live_resize`. An
+engine without elastic memory for ONNX models still holds a request to that
+row and may refuse it, so leave the switch off there.
+
+The row comes from the peaks the pack records while the model runs, one for
+each input size. Every row has an eighth on top:
+
+| Input size | Planned | Row ID |
+|---|---|---|
+| One session ran it twice | the highest peak | `request:device-workspace:measured` |
+| Ran, but not twice on one session | twice the peak | `request:device-workspace:estimated` |
+| New, a size of the same inputs is known | the smallest estimate from a known size: in proportion to the batch, squared for every other dimension that is larger | `request:device-workspace:estimated` |
+| Nothing comparable ran | a quarter of the model file, at least 256 MiB | `request:device-workspace:estimated` |
+
+An estimate may be far too high. It is meant to make room, and only a measured
+row should refuse a request. The pack remembers 256 sizes and forgets them all
+when the model is unloaded.
+
 A host-only regression counts actual ORT worker creation across four sessions
 per profile and verifies tensor output without registering a GPU provider.
 
@@ -189,14 +214,20 @@ provider configuration.
 
 Published CUDA and TensorRT packs carry Microsoft's official ONNX Runtime 1.23.2
 GPU libraries, pinned by size and SHA-256. Session memory still comes from the
-engine: ORT takes it from the governed environment allocator above. Three things
-in the official libraries are outside that allocator's control:
+engine: ORT takes it from the governed environment allocator above. Each GPU pack
+carries the core library under a name of its own (`libonnxruntime_kapsl_cuda12.so.1`,
+`libonnxruntime_kapsl_tensorrt10.so.1`; soname and the adapter's link patched), so
+the CPU pack's `libonnxruntime.so.1` and a GPU pack load side by side in one
+engine. Before Kapsl 0.3.4 a CPU pack loaded first gave the GPU pack the CPU build.
+Things in the official libraries outside the allocator's control:
 
 - TensorRT allocates an output whose shape depends on the data itself;
-- an allocation that the engine refuses reaches some ORT kernels as a null
-  pointer instead of an error;
-- two ONNX packs in one process (for example CPU and CUDA) share whichever
-  `libonnxruntime.so.1` was loaded first, because Linux matches it by name.
+- an allocation that the engine refuses reaches some ORT kernels of the
+  TensorRT pack as a null pointer instead of an error. In the CUDA pack it
+  raises `std::bad_alloc`, which ORT reports as the error of that run; this is
+  tested with ORT on the CPU and not yet on a GPU;
+- the CUDA and TensorRT packs in one process would still share
+  `libonnxruntime_providers_shared.so`, which ORT loads with global symbols.
 
 The [integration-owned provider runtime](runtime/README.md) is a patched build of
 ORT that closes these gaps. It has not been qualified on a GPU and its libraries

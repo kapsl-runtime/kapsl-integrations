@@ -14,7 +14,8 @@ use kapsl_engine_api::{
     BinaryTensorPacket, InferenceRequest, NamedTensor, RequestMetadata, TensorDtype,
 };
 use kapsl_fake_backend::{
-    Active, FakeBackend, FakeError, Fault, Settings, MODEL_TYPES, NATIVE_BACKEND, PROFILE, TASKS,
+    Active, FakeBackend, FakeError, Fault, Settings, Workspace, MODEL_TYPES, NATIVE_BACKEND,
+    PROFILE, TASKS,
 };
 
 const CAPABILITIES: u64 = KAPSL_BACKEND_CAP_CPU
@@ -32,7 +33,9 @@ fn failure(error: FakeError) -> Failure {
     let status = match error {
         FakeError::InvalidArgument(_) => KAPSL_STATUS_INVALID_ARGUMENT,
         FakeError::Cancelled(_) => KAPSL_STATUS_CANCELLED,
-        FakeError::NotReady(_) | FakeError::Backend(_) => KAPSL_STATUS_BACKEND_ERROR,
+        FakeError::NotReady(_) | FakeError::ResourceExhausted(_) | FakeError::Backend(_) => {
+            KAPSL_STATUS_BACKEND_ERROR
+        }
     };
     (status, error.to_string())
 }
@@ -448,7 +451,7 @@ unsafe extern "C" fn initialize(
                 host.log.map(|log| (host.user_data as usize, log))
             };
             let instance = Instance {
-                backend: FakeBackend::new(settings, fault),
+                backend: FakeBackend::new(settings, Workspace::None, fault),
                 log,
             };
             instance.log("fake native pack initialized");

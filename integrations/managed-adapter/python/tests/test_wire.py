@@ -15,6 +15,7 @@ from kapsl_managed_adapter import (
     BatchingPolicy,
     Capabilities,
     Descriptor,
+    ElasticAllocation,
     ErrorCode,
     Failure,
     Health,
@@ -73,9 +74,27 @@ def built():
         tasks=["generate", "embed"],
         capabilities=Capabilities(openai_wire=True, kv_participation=True),
     )
+    descriptor_elastic = Descriptor.for_pack(
+        backend="fake-python",
+        profile="cpu",
+        pack_version="0.1.0",
+        formats=["kapsl-fake"],
+        model_types=["fake-echo"],
+        tasks=["generate"],
+        capabilities=Capabilities(concurrent_inference=True, elastic_memory=True),
+    )
+    workspace = ElasticAllocation(
+        "fake-python:7:2:workspace",
+        MemoryDomain.cuda(1),
+        (4096, 8192, 18446744073709551615),
+        held=4096,
+        required=8192,
+        wanted=18446744073709551615,
+    )
     responses = {
         "descriptor": Response.descriptor(descriptor),
         "descriptor_kv": Response.descriptor(descriptor_kv),
+        "descriptor_elastic": Response.descriptor(descriptor_elastic),
         "ack": Response.ack(),
         "memory": Response.memory(
             MemoryReport.of(
@@ -90,6 +109,8 @@ def built():
             )
         ),
         "memory_empty": Response.memory(MemoryReport()),
+        "memory_demand": Response.memory_demand([workspace]),
+        "memory_demand_empty": Response.memory_demand([]),
         "metrics": Response.metrics(
             Metrics(
                 inference_time=0.5,

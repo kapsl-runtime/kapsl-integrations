@@ -41,12 +41,27 @@ The kit prints one line per check: `PASS` or `FAIL`, the check id, and a detail.
 | `infer-batch` | A batch returns one result per request (when declared). |
 | `infer-stream` | A stream sends at least one chunk, in order, for its own request (when declared). A native generation report is valid and comes last. |
 | `cancel.stream`, `cancel.finished-succeeds`, `cancel.unknown-fails` | Cancel stops a stream, succeeds on a finished request and fails on an unknown one. |
+| `elastic.off` | With `elastic_memory`: the demand is empty while the model package leaves it off. |
 | `admission.foreign-grant-fails`, `protocol.clean` | Managed only: a grant for another request is refused, and the process never broke the protocol. |
 | `unload`, `infer.after-unload-fails`, `unload.releases-memory` | Unload works, inference fails afterwards, and loaded memory is released. |
 | `reload`, `shutdown` | The instance loads again after unload and shuts down cleanly (a managed process must exit with success). |
 
+A managed pack that declares `elastic_memory` then runs a second instance with
+elastic memory turned on (CONTRACT.md section 3):
+
+| Check | What the pack must do |
+|---|---|
+| `elastic.initialize`, `elastic.before-load` | The switch is accepted. Without a model the demand is empty and a resize fails. |
+| `elastic.load` | Each elastic allocation is planned at its smallest step and holds it after load, and the case's `request` is served. |
+| `elastic.waits-for-growth` | `elastic_request` waits, the demand requires a larger step, and the request is served once the step is granted. With `concurrent_inference`, `request` is served meanwhile. Not run without an `elastic_request`. |
+| `elastic.grow`, `elastic.shrink` | The pack stays within a larger and a smaller grant, in its demand report and in live memory, and serves with both. |
+| `elastic.overlaps-inference` | Requests, a shrink and a demand report sent together all succeed. |
+| `elastic.too-small-fails` | A grant below the smallest step fails as out of resources and changes nothing. |
+| `elastic.reload` | Unload releases memory the model had grown to, and the model loads again at its smallest step. |
+| `elastic.protocol-clean`, `elastic.shutdown` | The process never broke the protocol and exits with success. |
+
 Checks for capabilities a pack does not declare (concurrency, batching,
-streaming, cancellation) are not run.
+streaming, cancellation, elastic memory) are not run.
 
 ## Case file
 
@@ -68,7 +83,9 @@ Paths are relative to the case file. `kv_connection` (optional) is passed to a
 managed pack at initialize, for packs that share the engine's KV memory and
 need its KV control connection. `stream_request` is needed when the pack
 declares streaming and cancellation; it must stream at least two chunks, slowly
-enough to cancel after the first. `expect_output` is optional.
+enough to cancel after the first. `expect_output` is optional. For a pack with
+elastic memory, `request` must fit the smallest step, and `elastic_request`
+(optional) must not.
 [`../fakes/case.json`](../fakes/case.json) is the case the fake packs run with.
 
 ## Tests

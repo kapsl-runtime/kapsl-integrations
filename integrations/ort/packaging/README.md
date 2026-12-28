@@ -131,8 +131,11 @@ The archive contains:
 
 - `libkapsl_backend_ort.so`, linked only to the pack-local ORT runtime and the
   allowlisted host system libraries;
-- `libonnxruntime.so.1`, extracted from Microsoft's exact official CPU or GPU
-  release asset and covered by the manifest's installed-file digest map;
+- `libonnxruntime.so.1` (CPU packs) or `libonnxruntime_kapsl_<profile>.so.1`
+  (GPU packs), extracted from Microsoft's exact official CPU or GPU release
+  asset and covered by the manifest's installed-file digest map. A GPU pack
+  renames it, with its soname and the adapter's link, so it does not take the
+  CPU pack's place in a process that loads both;
 - `backend-pack.json`, explicitly marked with `adapter_abi:
   kapsl-backend-v1` and the profile's formats, tasks, provider requirements,
   capabilities, memory-ownership behavior, detached-signature contract, and

@@ -37,7 +37,7 @@ fn commands_round_trip_through_the_abi() {
         methods.insert(envelope.body.method());
         assert_eq!(&serde_json::to_value(&envelope).unwrap(), frame);
     }
-    assert_eq!(methods.len(), 18, "the fixture covers every method");
+    assert_eq!(methods.len(), 20, "the fixture covers every method");
 }
 
 #[test]
@@ -63,5 +63,5 @@ fn responses_round_trip_through_the_abi() {
     }
     // Every response kind but kv_topology, which the Python side passes
     // through as the KV contract's own JSON.
-    assert_eq!(kinds.len(), 14, "{kinds:?}");
+    assert_eq!(kinds.len(), 15, "{kinds:?}");
 }

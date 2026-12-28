@@ -39,7 +39,7 @@ from ._json import ProtocolError
 from ._out import Out, StreamSink, log
 from ._state import ID_WINDOW, IdWindow, Lifecycle, Requests
 from .backend import ManagedBackend
-from .memory import MemoryReport
+from .memory import Admission, ElasticAllocation, MemoryReport
 from .openai import OpenAiWireRequest, OpenAiWireResponse
 from .protocol import (
     MAX_FRAME_BYTES,
@@ -81,6 +81,8 @@ _COROUTINES = (
     "infer_batch",
     "infer_stream",
     "actual_memory",
+    "memory_demand",
+    "resize_memory",
     "metrics",
     "model_info",
     "kv_capabilities",
@@ -95,6 +97,8 @@ _CAPABILITY_METHODS = (
     ("streaming", "infer_stream"),
     ("kv_participation", "kv_capabilities"),
     ("kv_participation", "kv_topology"),
+    ("elastic_memory", "memory_demand"),
+    ("elastic_memory", "resize_memory"),
 )
 
 
@@ -307,6 +311,33 @@ _policy = _expect(BatchingPolicy, "BatchingPolicy")
 _mapping = _expect(Mapping, "a mapping")  # type: ignore[type-abstract]
 
 
+def _demand(value: Any) -> Sequence[ElasticAllocation]:
+    if not isinstance(value, (list, tuple)) or not all(isinstance(row, ElasticAllocation) for row in value):
+        raise _BadReturn("did not return a list of ElasticAllocation")
+    try:
+        for row in value:
+            row.validate()
+    except ValueError as error:
+        raise _BadReturn(f"returned an invalid ElasticAllocation: {error}") from None
+    if len({(row.domain, row.allocation_id) for row in value}) != len(value):
+        raise _BadReturn("returned the same elastic allocation twice")
+    return value
+
+
+def _inside(admission: Admission) -> Callable[[Any], MemoryReport]:
+    """Checks the memory held after a resize to `admission`."""
+
+    def check(value: Any) -> MemoryReport:
+        report = _memory(value)
+        for domain in {row.domain for row in report.allocations}:
+            held, admitted = report.bytes_for_domain(domain), admission.limits.bytes_for_domain(domain)
+            if held > admitted:
+                raise _BadReturn(f"holds {held} bytes of {domain.kind} memory after a resize to {admitted}")
+        return report
+
+    return check
+
+
 def _health(value: Any) -> Health:
     if not isinstance(value, Health) or not isinstance(value.healthy, bool) or not isinstance(value.details, str):
         raise _BadReturn(f"returned {type(value).__name__}, not a Health of a bool and a string")
@@ -338,11 +369,16 @@ class _Loop:
         self.out = out
         self.lifecycle = Lifecycle()
         self.requests: Requests
+        # The model package turned elastic memory on.
+        self.elastic = False
+        # Held by `resize_memory` and `unload`, so they never overlap.
+        self.resizing: asyncio.Lock
         self.tasks: Set["asyncio.Task[None]"] = set()
 
     async def run(self, reader: Any) -> ServeEnd:
         loop = asyncio.get_running_loop()
         self.requests = Requests()
+        self.resizing = asyncio.Lock()
         frames: "asyncio.Queue[Any]" = asyncio.Queue()
         threading.Thread(
             target=_read_frames, args=(reader, loop, frames), name="managed-adapter-reader", daemon=True
@@ -463,6 +499,10 @@ class _Loop:
         ):
             self.fail(command_id, Failure.unsupported("this backend does not declare openai_wire"))
             return
+        config = command.config
+        if config is not None and config.elastic_memory and not self.descriptor.capabilities.elastic_memory:
+            self.fail(command_id, Failure.unsupported("this backend does not declare elastic_memory"))
+            return
         try:
             self.lifecycle.begin(method)
         except Failure as failure:
@@ -474,14 +514,20 @@ class _Loop:
         elif method is Method.BATCHING_POLICY:
             self.batching_policy(command_id)
         elif method is Method.INITIALIZE:
-            self.lifecycle_call(command_id, method, lambda: backend.initialize(owner, command.config))
+
+            async def initialize() -> None:
+                await backend.initialize(owner, config)  # type: ignore[arg-type]
+                self.elastic = config.elastic_memory  # type: ignore[union-attr]
+
+            self.lifecycle_call(command_id, method, initialize)
         elif method is Method.LOAD:
             self.lifecycle_call(command_id, method, lambda: backend.load(command.model_path, command.admission))
         elif method is Method.UNLOAD:
 
             async def unload() -> None:
                 await self.requests.idle.wait()
-                await backend.unload()
+                async with self.resizing:
+                    await backend.unload()
 
             self.lifecycle_call(command_id, method, unload)
         elif method is Method.PLANNED_MEMORY:
@@ -498,6 +544,13 @@ class _Loop:
             )
         elif method is Method.ACTUAL_MEMORY:
             self.report(command_id, method, backend.actual_memory, _memory, Response.memory)
+        elif method is Method.MEMORY_DEMAND:
+            if self.elastic and self.lifecycle.loaded:
+                self.report(command_id, method, backend.memory_demand, _demand, Response.memory_demand)
+            else:
+                self.out.reply(command_id, Response.memory_demand(()))
+        elif method is Method.RESIZE_MEMORY:
+            self.resize_memory(command_id, command.admission)  # type: ignore[arg-type]
         elif method is Method.METRICS:
             self.report(command_id, method, backend.metrics, _metrics, Response.metrics)
         elif method is Method.MODEL_INFO:
@@ -560,6 +613,17 @@ class _Loop:
                 self.out.reply(command_id, build(value))
 
         self.spawn(work())
+
+    def resize_memory(self, command_id: int, admission: Admission) -> None:
+        if not self.elastic:
+            self.fail(command_id, Failure.invalid_argument("the model package did not turn elastic memory on"))
+            return
+
+        async def resize() -> MemoryReport:
+            async with self.resizing:
+                return await self.backend.resize_memory(admission)
+
+        self.report(command_id, Method.RESIZE_MEMORY, resize, _inside(admission), Response.memory)
 
     def start(self, command_id: int, ids: Sequence[int]) -> Optional[Any]:
         try:

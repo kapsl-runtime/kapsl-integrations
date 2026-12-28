@@ -565,6 +565,75 @@
         "model_id": 7,
         "replica_id": 2
       },
+      "id": 20,
+      "body": {
+        "method": "initialize",
+        "config": {
+          "backend": "fake-python",
+          "profile": "cpu",
+          "pack_version": "0.1.0",
+          "devices": [
+            {
+              "kind": "cuda",
+              "device_id": 1
+            }
+          ],
+          "manifest": {},
+          "options": {},
+          "kv_connection": null,
+          "elastic_memory": true
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 21,
+      "body": {
+        "method": "memory_demand"
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
+      "id": 22,
+      "body": {
+        "method": "resize_memory",
+        "admission": {
+          "grant_id": "grant-resize",
+          "request_ids": [],
+          "limits": {
+            "allocations": [
+              {
+                "allocation_id": "fake-python:7:2:workspace",
+                "domain": {
+                  "kind": "cuda",
+                  "device_id": 1
+                },
+                "class": "transient-workspace",
+                "source": "backend-managed",
+                "bytes": 8192
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "protocol_version": 1,
+      "owner": {
+        "instance_id": "wire-1",
+        "model_id": 7,
+        "replica_id": 2
+      },
       "id": 18446744073709551615,
       "body": {
         "method": "shutdown"
@@ -664,6 +733,53 @@
         ]
       }
     },
+    "descriptor_elastic": {
+      "kind": "descriptor",
+      "descriptor": {
+        "schema_version": 1,
+        "protocol_version": 1,
+        "execution_mode": "managed",
+        "backend": "fake-python",
+        "profile": "cpu",
+        "pack_version": "0.1.0",
+        "formats": [
+          "kapsl-fake"
+        ],
+        "model_types": [
+          "fake-echo"
+        ],
+        "tasks": [
+          "generate"
+        ],
+        "capabilities": {
+          "batching": false,
+          "streaming": false,
+          "cancellation": false,
+          "memory_reporting": true,
+          "concurrent_inference": true,
+          "openai_wire": false,
+          "kv_participation": false,
+          "elastic_memory": true
+        },
+        "methods": [
+          "describe",
+          "initialize",
+          "planned_memory",
+          "load",
+          "planned_request_memory",
+          "infer",
+          "actual_memory",
+          "memory_demand",
+          "resize_memory",
+          "metrics",
+          "model_info",
+          "batching_policy",
+          "health",
+          "unload",
+          "shutdown"
+        ]
+      }
+    },
     "ack": {
       "kind": "ack"
     },
@@ -698,6 +814,30 @@
       "report": {
         "allocations": []
       }
+    },
+    "memory_demand": {
+      "kind": "memory_demand",
+      "allocations": [
+        {
+          "allocation_id": "fake-python:7:2:workspace",
+          "domain": {
+            "kind": "cuda",
+            "device_id": 1
+          },
+          "steps": [
+            4096,
+            8192,
+            18446744073709551615
+          ],
+          "held": 4096,
+          "required": 8192,
+          "wanted": 18446744073709551615
+        }
+      ]
+    },
+    "memory_demand_empty": {
+      "kind": "memory_demand",
+      "allocations": []
     },
     "metrics": {
       "kind": "metrics",

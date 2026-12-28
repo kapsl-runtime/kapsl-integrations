@@ -210,8 +210,24 @@ fn describe_packet(packet: &BinaryTensorPacket) -> String {
     )
 }
 
-fn ok<T>(outcome: CallResult<T>) -> Result<T, String> {
+pub fn ok<T>(outcome: CallResult<T>) -> Result<T, String> {
     outcome.map_err(|error| error.to_string())
+}
+
+/// `outcome` as the answer to the case's `request`.
+pub fn expected_output(
+    outcome: CallResult<BinaryTensorPacket>,
+    case: &Case,
+) -> Result<String, String> {
+    let output = ok(outcome)?;
+    match &case.expect_output {
+        Some(expected) if !same_packet(expected, &output) => Err(format!(
+            "output is {}, expected {}",
+            describe_packet(&output),
+            describe_packet(expected)
+        )),
+        _ => Ok(describe_packet(&output)),
+    }
 }
 
 /// The verdict on a `kv_topology` answer. "No layout" is the error
@@ -388,14 +404,7 @@ pub fn run(pack: &dyn Pack, manifest: &PackManifest, case: &Case, report: &mut R
     let infer_id = ids.next();
     report.record(
         "infer",
-        ok(instance.infer(infer_id, &case.request)).and_then(|output| match &case.expect_output {
-            Some(expected) if !same_packet(expected, &output) => Err(format!(
-                "output is {}, expected {}",
-                describe_packet(&output),
-                describe_packet(expected)
-            )),
-            _ => Ok(describe_packet(&output)),
-        }),
+        expected_output(instance.infer(infer_id, &case.request), case),
     );
 
     if capabilities.concurrent_inference {

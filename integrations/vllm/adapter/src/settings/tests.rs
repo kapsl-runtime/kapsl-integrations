@@ -38,13 +38,25 @@ fn unknown_keys_are_refused_at_every_level() {
         error.contains("strict conflicts with mode fixed"),
         "{error}"
     );
-    let error =
-        parse(json!({"kv_cache": {"mode": "auto", "live_resize": {"step": 1}}})).unwrap_err();
-    assert!(error.contains("live_resize.step"), "{error}");
+    let error = parse(json!({"kv_cache": {"mode": "auto", "step": 1}})).unwrap_err();
+    assert!(error.contains("kv_cache.step"), "{error}");
 }
 
 #[test]
-fn auto_policy_with_live_resize() {
+fn the_0_3_2_spelling_of_elastic_kv_is_refused_with_its_replacement() {
+    for live_resize in [json!({"maximum_concurrency": 4}), json!({"enabled": false})] {
+        let error =
+            parse(json!({"kv_cache": {"mode": "auto", "live_resize": live_resize}})).unwrap_err();
+        assert!(
+            error.starts_with("metadata.serving.vllm.kv_cache.live_resize was removed")
+                && error.contains("metadata.serving.kv.live_resize"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn auto_policy_is_read() {
     let parsed = parse(json!({
         "max_model_len": 4096,
         "enforce_eager": true,
@@ -52,8 +64,7 @@ fn auto_policy_with_live_resize() {
             "mode": "auto",
             "target_concurrency": 8,
             "headroom_percent": 10,
-            "strict": true,
-            "live_resize": {"maximum_concurrency": 16, "shrink_idle_seconds": 30}
+            "strict": true
         }
     }))
     .unwrap();
@@ -71,15 +82,8 @@ fn auto_policy_with_live_resize() {
             strict: true,
         }
     );
-    assert_eq!(
-        settings.live_resize,
-        Some(LiveResizeSettings {
-            maximum_concurrency: 16,
-            grow_utilization_percent: DEFAULT_KV_GROW_UTILIZATION_PERCENT,
-            shrink_utilization_percent: DEFAULT_KV_SHRINK_UTILIZATION_PERCENT,
-            shrink_idle: Duration::from_secs(30),
-        })
-    );
+    // Elastic KV comes only from the engine.
+    assert_eq!(settings.live_resize, None);
 }
 
 #[test]
@@ -101,16 +105,6 @@ fn elastic_kv_is_taken_from_the_engine() {
 
     // A package that sets no vLLM setting at all gets an elastic pool.
     let mut settings = parse(json!({})).unwrap().settings;
-    settings.take_engine_live_resize(&engine, 4).unwrap();
-    assert_eq!(settings.live_resize, Some(taken.clone()));
-
-    // The engine's value stands over the 0.3.2 spelling, which warns.
-    let parsed = parse(json!({"kv_cache": {"mode": "auto",
-        "live_resize": {"maximum_concurrency": 4}}}))
-    .unwrap();
-    assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
-    assert!(parsed.warnings[0].contains("metadata.serving.kv.live_resize"));
-    let mut settings = parsed.settings;
     settings.take_engine_live_resize(&engine, 4).unwrap();
     assert_eq!(settings.live_resize, Some(taken));
 
@@ -194,30 +188,9 @@ fn a_pool_is_elastic_by_default_where_that_costs_nothing_asked_for() {
 }
 
 #[test]
-fn elastic_kv_turned_off_in_the_0_3_2_spelling_is_not_the_same_as_not_set() {
-    let off = |options: Value| parse(options).unwrap().live_resize_off;
-    assert!(off(
-        json!({"kv_cache": {"mode": "auto", "live_resize": {"enabled": false}}})
-    ));
-    assert!(!off(json!({})));
-    assert!(!off(json!({"kv_cache": {"mode": "auto"}})));
-    assert!(!off(
-        json!({"kv_cache": {"mode": "auto", "live_resize": {"maximum_concurrency": 4}}})
-    ));
-}
-
-#[test]
 fn launch_policy_conflicts_are_refused() {
     assert!(parse(json!({"gpu_memory_utilization": 0.5, "kv_cache": {"mode": "auto"}})).is_err());
-    assert!(
-        parse(json!({"kv_cache": {"mode": "auto", "target_concurrency": 8,
-        "live_resize": {"maximum_concurrency": 4}}}))
-        .is_err()
-    );
     assert!(parse(json!({"kv_cache": {"mode": "auto", "min_bytes": 9, "max_bytes": 3}})).is_err());
-    assert!(parse(json!({"kv_cache": {"mode": "auto",
-        "live_resize": {"enabled": false, "maximum_concurrency": 4}}}))
-    .is_err());
     assert!(parse(json!({"startup_timeout_seconds": 10})).is_err());
     assert!(parse(json!({"max_model_len": 0})).is_err());
 }

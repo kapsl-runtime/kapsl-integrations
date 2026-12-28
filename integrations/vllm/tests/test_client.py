@@ -13,6 +13,7 @@ from typing import Any
 from kapsl_vllm_connector.client import (
     KapslKvControlClient,
     KapslKvControlError,
+    RpcTimings,
     _read_frame_with_handles,
 )
 from kapsl_vllm_connector.contract import (
@@ -190,6 +191,38 @@ class FakeCoordinator:
         return {**base, "result": "ack"}
 
 
+class RpcTimingsTests(unittest.TestCase):
+    def test_calls_are_summed_up_once_per_interval(self) -> None:
+        now = [100.0]
+        lines: list[str] = []
+        timings = RpcTimings(interval_seconds=60.0, clock=lambda: now[0], log=lines.append)
+        timings.record("reserve", 0.0008)
+        now[0] = 130.0
+        timings.record("commit", 0.003)
+        timings.record("reserve", 0.0012)
+        self.assertEqual(lines, [])
+
+        now[0] = 161.0
+        timings.record("reserve", 0.040)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("over the last 61s", lines[0])
+        self.assertIn("commit n=1 mean=3.00ms p50<=5ms p99<=5ms max=3.00ms", lines[0])
+        self.assertIn("reserve n=3 mean=14.00ms p50<=2ms p99<=50ms max=40.00ms", lines[0])
+
+        # The next window starts empty.
+        now[0] = 162.0
+        timings.record("release", 0.001)
+        self.assertEqual(len(lines), 1)
+
+    def test_a_call_slower_than_every_bucket_says_so(self) -> None:
+        lines: list[str] = []
+        timings = RpcTimings(interval_seconds=0.0, clock=lambda: 0.0, log=lines.append)
+        timings.record("heartbeat", 3.0)
+        self.assertIn(
+            "heartbeat n=1 mean=3000.00ms p50>2000ms p99>2000ms max=3000.00ms", lines[0]
+        )
+
+
 class ClientTests(unittest.TestCase):
     def test_unix_response_receives_vmm_handles_out_of_band(self) -> None:
         sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -255,10 +288,12 @@ class ClientTests(unittest.TestCase):
             server = FakeCoordinator(socket_path, 6)
             server.start()
             request_ids = iter(f"rpc-{index}" for index in range(6))
+            timed: list[str] = []
             client = KapslKvControlClient(
                 f"unix://{socket_path}",
                 "vllm-0",
                 request_id_factory=lambda: next(request_ids),
+                timings=RpcTimings(interval_seconds=0.0, log=timed.append),
             )
 
             receipt = client.register(
@@ -281,6 +316,11 @@ class ClientTests(unittest.TestCase):
 
             self.assertEqual(
                 [request["operation"] for request in server.requests],
+                ["register", "reserve", "commit", "touch", "heartbeat", "release"],
+            )
+            # Every call is timed, under its operation.
+            self.assertEqual(
+                [line.split(": ", 1)[1].split(" ", 1)[0] for line in timed],
                 ["register", "reserve", "commit", "touch", "heartbeat", "release"],
             )
             self.assertEqual(server.requests[0]["abi_version"], ABI_VERSION)

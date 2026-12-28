@@ -365,6 +365,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
                 concurrent_inference: true,
                 openai_wire: true,
                 kv_participation: true,
+                elastic_memory: false,
             },
             methods: [
                 Describe,
@@ -441,8 +442,6 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
             .await?
             .map_err(backend_error)?;
         let elastic_by_default = kv.live_resize == LiveResize::Unset
-            && settings.live_resize.is_none()
-            && !parsed.live_resize_off
             && settings.elastic_by_default(device_ids.len(), python.capabilities);
         if elastic_by_default {
             settings

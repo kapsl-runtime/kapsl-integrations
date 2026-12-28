@@ -34,6 +34,11 @@
       "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
       "packaging_sha256": "36e8885c29a10e41821efc9e71f196384eac30e74171b3a5ae425218ef7402e8",
       "reason": "The accelerator profiles no longer turn on scoped-provider-runtime by themselves, so published packs link the official ONNX Runtime GPU libraries; a pack with the governed runtime now asks for the feature. libloading, at its existing pin, also becomes a test dependency. All other dependencies and pins are unchanged from the previous entry. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
+    },
+    {
+      "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
+      "packaging_sha256": "977813852979dc13df59d94a2759c44b2b2b0dc757502ce6f1ac808527723567",
+      "reason": "A build dependency is added: cc at 1, which compiles src/allocator/refusal.cpp into the CUDA pack's adapter so that a device allocation the engine refuses reaches ONNX Runtime as std::bad_alloc. It is compiled into the Rust adapter, not into the runtime. All other dependencies and pins are unchanged from the previous entry. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
     }
   ],
   "profiles": {

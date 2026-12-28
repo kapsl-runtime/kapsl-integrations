@@ -360,6 +360,7 @@ fn initialize() -> Command {
             manifest: serde_json::json!({}),
             options: BTreeMap::new(),
             kv_connection: None,
+            elastic_memory: false,
         },
     }
 }
@@ -625,6 +626,26 @@ fn unload_waits_for_running_inference() {
         "inference finishes before unload answers"
     );
     expect_ack(harness.response(unload));
+    harness.close();
+}
+
+#[test]
+fn unload_cancels_requests_that_outlast_its_wait() {
+    let mut harness = Harness::loaded();
+    let stuck = harness.send(infer(42, "wait"));
+    let script = harness.script.clone();
+    wait_until("the request runs", || {
+        script.running.load(Ordering::SeqCst) == 1
+    });
+    let started = std::time::Instant::now();
+    let unload = harness.send(Command::Unload);
+    expect_error(harness.response(stuck), ErrorCode::Cancelled);
+    expect_ack(harness.response(unload));
+    assert!(
+        started.elapsed() >= crate::server::UNLOAD_DRAIN,
+        "the request had its wait first"
+    );
+    assert_eq!(harness.script.unloads.load(Ordering::SeqCst), 1);
     harness.close();
 }
 

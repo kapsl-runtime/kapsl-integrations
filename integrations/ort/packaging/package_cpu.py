@@ -300,12 +300,22 @@ def ort_settings_schema() -> dict[str, Any]:
     }
 
 
+def concurrent_runs() -> dict[str, Any]:
+    """One run for each session. `default_session_pool_size` in the adapter's
+    `model.rs` uses the same setting and the same default."""
+    return {
+        "setting": "onnx_tuning.peak_concurrency_hint",
+        "default_maximum": 4,
+    }
+
+
 def common_pack_contract(governed_device_allocator: bool) -> dict[str, Any]:
     return {
         "formats": list(SUPPORTED_FORMATS),
         "tasks": list(SUPPORTED_TASKS),
         "capabilities": capability_contract(governed_device_allocator),
         "memory_behavior": memory_behavior(governed_device_allocator),
+        "concurrent_runs": concurrent_runs(),
         "settings_schema": ort_settings_schema(),
     }
 
@@ -325,6 +335,7 @@ PACK_CONTRACT_FIELDS = (
     "capabilities",
     "accelerator_requirements",
     "memory_behavior",
+    "concurrent_runs",
     "settings_schema",
 )
 
@@ -1052,6 +1063,7 @@ def manifest_template(
             "accelerator_bytes": 0,
             "workspace_weight_ppm": 250_000,
             "minimum_workspace_bytes": 256 * 1024 * 1024,
+            "per_run": True,
         },
         "installer": {"kind": "extract"},
         "files": files,
