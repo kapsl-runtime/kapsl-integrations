@@ -107,6 +107,17 @@ fn an_exact_kv_config_carries_the_single_use_authority_proof() {
 }
 
 #[test]
+fn sampling_needs_no_cuda_compiler() {
+    let settings = eager_settings();
+    let command = launch(&settings, Path::new("model")).command().unwrap();
+    let sampler = command
+        .get_envs()
+        .find(|(name, _)| *name == FLASHINFER_SAMPLER_ENV)
+        .and_then(|(_, value)| value);
+    assert_eq!(sampler, Some("0".as_ref()));
+}
+
+#[test]
 fn the_model_is_a_named_vllm_argument() {
     let settings = eager_settings();
     let model_root = PathBuf::from("models").join("chat");
