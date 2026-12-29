@@ -64,7 +64,7 @@ they serve: `live_resize` is refused. The plan has three parts.
 | Part | From |
 |---|---|
 | Weights | The headers of the SafeTensors files, in the type they run in |
-| Workspace | The largest batches `max_batch_tokens` allows, and 30% for PyTorch's allocator |
+| Workspace | The largest batches `max_batch_tokens` allows, and 50% and 96 MiB for PyTorch's allocator |
 | The process, and on a GPU its CUDA context | Fixed estimates |
 
 The workspace is counted, not guessed: the adapter runs the model's own code on

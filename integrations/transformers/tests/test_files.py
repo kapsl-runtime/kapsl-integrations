@@ -131,8 +131,17 @@ class MemoryTest(Folder):
             weight_bytes(files, "float32")
 
     def test_the_workspace_has_a_margin_and_a_least_size(self):
-        self.assertEqual(Plan.of(None, 5, 1000 << 20), Plan(None, 5, 1300 << 20))
-        self.assertEqual(Plan.of(None, 5, 10).workspace, WORKSPACE_MIN_BYTES)
+        self.assertEqual(Plan.of(None, 5, 1000 << 20), Plan(None, 5, WORKSPACE_MIN_BYTES + (1500 << 20)))
+        self.assertEqual(Plan.of(None, 5, 0).workspace, WORKSPACE_MIN_BYTES)
+
+    def test_the_plan_has_room_for_what_pytorch_took_on_a_gpu(self):
+        # Weights, tensors of the largest batch, and what the allocator took
+        # in all, in MiB: MiniLM-L6 as `embed`, an MS MARCO MiniLM-L6 as
+        # `rerank` and a DistilBERT as `classify`, on an RTX 3090.
+        for weights, tensors, taken in ((87, 272, 538), (87, 272, 474), (255, 536, 998)):
+            with self.subTest(taken=taken):
+                plan = Plan.of(0, weights << 20, tensors << 20)
+                self.assertGreaterEqual(plan.weights + plan.workspace, taken * (1 << 20))
 
     def test_the_report(self):
         host, device = MemoryDomain.host(), MemoryDomain.cuda(3)

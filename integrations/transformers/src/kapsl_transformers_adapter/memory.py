@@ -28,10 +28,15 @@ MIB = 1024 * 1024
 HOST_PROCESS_BYTES = {"cpu": 768 * MIB, "cuda": 1536 * MIB}
 # What the CUDA driver takes for a process, outside PyTorch's allocator.
 CUDA_CONTEXT_BYTES = 512 * MIB
-WORKSPACE_MIN_BYTES = 64 * MIB
-# `workspace` counts tensors. PyTorch's allocator rounds them up and leaves
-# gaps between them, for which this is added, in percent.
-WORKSPACE_MARGIN = 130
+# `workspace` counts tensors. PyTorch's allocator takes more from the GPU than
+# they need: it takes memory in pieces of 2 or 20 MiB and leaves gaps between
+# the tensors in them. The limit in `backend` counts those pieces, so the plan
+# does too: this much is added to every workspace, because small batches leave
+# the largest gaps for their size, and the tensors count with this percentage.
+# On an RTX 3090 three small models took 39 to 66 percent more than their
+# tensors with the default batch.
+WORKSPACE_MIN_BYTES = 96 * MIB
+WORKSPACE_MARGIN = 150
 
 FLOAT_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 OTHER_BYTES = {"I64": 8, "U64": 8, "I32": 4, "U32": 4, "I16": 2, "U16": 2, "I8": 1, "U8": 1, "BOOL": 1}
@@ -78,7 +83,7 @@ class Plan:
     @classmethod
     def of(cls, cuda_device: Optional[int], weights: int, batch_peak: int) -> "Plan":
         """`batch_peak` is the most the tensors of one batch take."""
-        return cls(cuda_device, weights, max(batch_peak * WORKSPACE_MARGIN // 100, WORKSPACE_MIN_BYTES))
+        return cls(cuda_device, weights, WORKSPACE_MIN_BYTES + batch_peak * WORKSPACE_MARGIN // 100)
 
     @property
     def device_kind(self) -> str:
