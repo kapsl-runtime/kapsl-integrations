@@ -10,6 +10,7 @@ use crate::tensor::{dtype_bytes, from_ort_value, to_session_input, BorrowedTenso
 use crate::{backend_error, cancelled_error, invalid_argument, FfiResult};
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 use kapsl_backend_abi::{KAPSL_ALLOCATION_CLASS_WEIGHTS, KAPSL_ALLOCATION_CLASS_WORKSPACE};
+use kapsl_core::OnnxModelBytes;
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 use kapsl_engine_api::MemoryAllocation;
 use kapsl_engine_api::{EngineModelInfo, MemoryAllocationClass, MemoryDomain, MemoryReport};
@@ -58,7 +59,7 @@ struct ModelMetadata {
 
 struct LoadedModel {
     model_path: PathBuf,
-    bytes: usize,
+    bytes: OnnxModelBytes,
     metadata: ModelMetadata,
     primary_pool: Arc<SessionPool>,
     bucket_sessions: Mutex<BucketSessionState>,
@@ -539,12 +540,12 @@ impl OrtBackend {
         model_path: &Path,
         allocation_id: &str,
     ) -> FfiResult<MemoryReport> {
-        let model_bytes = file_bytes(model_path)?;
+        let model = model_bytes(model_path)?;
         let report = MemoryReport::single(
             allocation_id,
             MemoryDomain::Host,
             MemoryAllocationClass::ModelSession,
-            model_bytes.saturating_mul(self.session_pool_size()),
+            session_host_bytes(model).saturating_mul(self.session_pool_size()),
         );
         // The engine adds its own estimate of the weights on the device.
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
@@ -553,7 +554,7 @@ impl OrtBackend {
             report.push(workspace_row(
                 format!("{allocation_id}:device-workspace"),
                 self.device_id as usize,
-                workspace_estimate(model_bytes),
+                workspace_estimate(model.stored()),
             ));
             report
         };
@@ -572,7 +573,7 @@ impl OrtBackend {
         let peaks = self.peaks.as_ref()?;
         let model = self.loaded_model().ok()?;
         let size = InputSize::of(&model.metadata.input_names, primary_shape, inputs);
-        Some(peaks.request_row(&size, self.device_id as usize, model.bytes))
+        Some(peaks.request_row(&size, self.device_id as usize, model.bytes.stored()))
     }
 
     pub(crate) fn load(&self, model_path: &Path) -> FfiResult<()> {
@@ -589,7 +590,7 @@ impl OrtBackend {
                 model_path.display()
             ))
         })?;
-        let bytes = file_bytes(&canonical)?;
+        let bytes = model_bytes(&canonical)?;
         let session = self.create_session(&canonical, &[])?;
         let metadata = metadata(&session)?;
         let primary_pool = Arc::new(SessionPool::new(session, self.session_pool_size()));
@@ -779,8 +780,7 @@ impl OrtBackend {
 
     pub(crate) fn loaded_bytes(&self) -> usize {
         self.loaded_model().map_or(0, |loaded| {
-            loaded
-                .bytes
+            session_host_bytes(loaded.bytes)
                 .saturating_mul(collect_pool_stats(&loaded).total_sessions)
         })
     }
@@ -841,8 +841,7 @@ impl OrtBackend {
                     allocation_id,
                     MemoryDomain::Host,
                     MemoryAllocationClass::ModelSession,
-                    loaded
-                        .bytes
+                    session_host_bytes(loaded.bytes)
                         .saturating_mul(collect_pool_stats(&loaded).total_sessions),
                 )
             },
@@ -1306,7 +1305,9 @@ fn touch_bucket_lru(state: &mut BucketSessionState, bucket_key: &str) {
     state.lru.push_back(bucket_key.to_string());
 }
 
-fn file_bytes(path: &Path) -> FfiResult<usize> {
+/// The bytes of the model's graph and of its tensors, also of those that are in
+/// files beside the graph.
+fn model_bytes(path: &Path) -> FfiResult<OnnxModelBytes> {
     let metadata = std::fs::metadata(path)
         .map_err(|error| backend_error(format!("stat ONNX model {}: {error}", path.display())))?;
     if !metadata.is_file() {
@@ -1315,8 +1316,17 @@ fn file_bytes(path: &Path) -> FfiResult<usize> {
             path.display()
         )));
     }
-    usize::try_from(metadata.len())
-        .map_err(|_| backend_error("ONNX model size exceeds this platform"))
+    OnnxModelBytes::read(path).map_err(|error| backend_error(error.to_string()))
+}
+
+/// What one session of `model` holds in the host.
+fn session_host_bytes(model: OnnxModelBytes) -> usize {
+    match COMPILED_PROFILE {
+        ProviderProfile::Cpu => model.on_cpu(),
+        // ONNX Runtime maps the files beside the graph and copies their tensors
+        // to the device.
+        ProviderProfile::Cuda12 | ProviderProfile::TensorRt10 => model.graph,
+    }
 }
 
 fn metadata(session: &Session) -> FfiResult<ModelMetadata> {
@@ -1585,5 +1595,7 @@ mod cancellation_tests {
     }
 }
 
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod session_policy_tests;

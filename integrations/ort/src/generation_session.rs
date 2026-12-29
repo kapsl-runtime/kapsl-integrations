@@ -130,7 +130,7 @@ mod tests {
     use serde_json::json;
 
     fn configuration(root: &Path, max: u32) -> GenerationSessionConfigurator {
-        let metadata = serde_yaml::to_value(json!({"ort": {"tensorrt": {
+        let metadata = yaml_serde::to_value(json!({"ort": {"tensorrt": {
             "version": 1, "models": {
                 "model.onnx": [{"min": {"tokens": [1,1]}, "opt": {"tokens": [1,1]}, "max": {"tokens": [1,max]}}],
                 "decode/model.onnx": [{"min": {"tokens": [1,1]}, "opt": {"tokens": [1,1]}, "max": {"tokens": [1,1]}}]

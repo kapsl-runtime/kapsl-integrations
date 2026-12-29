@@ -38,7 +38,7 @@ Only published crates from crates.io are used:
 - `kapsl-backend-abi = "=0.2.1"`: the C ABI shared with the engine host;
 - `kapsl-kv-abi = "=0.6.4"` for the optional shared pool;
 - `kapsl-engine-api = "=0.3.3"`;
-- `kapsl-llm = "=0.6.1"` with `gguf`, which provides the GGUF backends for
+- `kapsl-llm = "=0.7.1"` with `gguf`, which provides the GGUF backends for
   generation and for the pooled tasks. Default features stay off: they include
   `gguf-metal`, and the macOS pack is CPU-only;
 - `kapsl-llama-cpp-sys-2 = "=0.1.146-kapsl.3"`, Kapsl's llama.cpp fork

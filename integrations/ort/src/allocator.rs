@@ -885,7 +885,7 @@ fn unregister_client(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kapsl_backend_abi::{
         KAPSL_ALLOCATION_CLASS_WEIGHTS, KAPSL_ALLOCATION_CLASS_WORKSPACE,
@@ -913,7 +913,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    pub(super) struct HostProbe {
+    pub(crate) struct HostProbe {
         next_id: AtomicU64,
         pub(super) requests: Mutex<Vec<ObservedRequest>>,
         live: Mutex<HashMap<u64, HostAllocation>>,
@@ -1079,7 +1079,7 @@ mod tests {
             .push(message);
     }
 
-    pub(super) fn callbacks(probe: &HostProbe) -> HostDeviceCallbacks {
+    pub(crate) fn callbacks(probe: &HostProbe) -> HostDeviceCallbacks {
         HostDeviceCallbacks::new(
             (probe as *const HostProbe).cast_mut().cast(),
             Some(test_log),

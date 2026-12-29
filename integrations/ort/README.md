@@ -40,7 +40,7 @@ generation across the CPU, CUDA 12, and TensorRT 10 profiles:
   filters, log compression, feature normalization, layouts, and optional
   derived frame-count inputs, or into the waveform itself;
 - autoregressive generation through the exact published
-  `kapsl-llm = "=0.6.1"` crate, without a path patch or sibling checkout;
+  `kapsl-llm = "=0.7.1"` crate, without a path patch or sibling checkout;
 - bounded request-metadata decoding, UTF-8 prompt validation, request-scoped
   cancellation, continuous-batching policy, one-shot compatibility output, and
   repeated borrowed UTF-8 callbacks from the generation decode stream;
@@ -127,11 +127,23 @@ count applies to each session, not to the model as a whole. Without it each
 session keeps ONNX Runtime's default of one thread per physical core. CUDA and
 TensorRT sessions keep their one thread.
 
+### Host memory in the reports
+
+A graph can keep its tensors in files beside the `.onnx` file (external data).
+`planned_memory` and `actual_memory` read the size of every tensor from the
+graph and count these too, for each session of a stateless model:
+
+| Profile | Host memory of a session |
+|---|---|
+| `cpu` | the `.onnx` file and the tensors beside it, with every fp16 tensor at twice its size: ONNX Runtime converts most of them to fp32 on the first run and keeps the result |
+| `cuda12`, `tensorrt10` | the `.onnx` file: ONNX Runtime maps the files beside it and copies their tensors to the device |
+
 ### Device memory in the reports
 
 `planned_memory` has a row for the working memory of runs: a quarter of the
-model file, at least 256 MiB. The engine plans the same bytes for a pack that
-reports none, so the row changes no load.
+model, tensors beside the graph included, and at least 256 MiB. For a
+single-file model the engine plans the same bytes for a pack that reports none,
+so there the row changes no load.
 
 `planned_request_memory` has a device row only for a stateless model on the
 `cuda12` profile whose package sets `metadata.serving.kv.live_resize`. An
@@ -146,7 +158,7 @@ each input size. Every row has an eighth on top:
 | One session ran it twice | the highest peak | `request:device-workspace:measured` |
 | Ran, but not twice on one session | twice the peak | `request:device-workspace:estimated` |
 | New, a size of the same inputs is known | the smallest estimate from a known size: in proportion to the batch, squared for every other dimension that is larger | `request:device-workspace:estimated` |
-| Nothing comparable ran | a quarter of the model file, at least 256 MiB | `request:device-workspace:estimated` |
+| Nothing comparable ran | a quarter of the model, at least 256 MiB | `request:device-workspace:estimated` |
 
 An estimate may be far too high. It is meant to make room, and only a measured
 row should refuse a request. The pack remembers 256 sizes and forgets them all
@@ -255,7 +267,7 @@ path's ownership model.
 ## Manifest task contract
 
 The adapter resolves `format`, `model_type`, and `task` through the published
-`kapsl-core = "=0.4.0"` contract. Every profile accepts `forward`, `embed`,
+`kapsl-core = "=0.5.2"` contract. Every profile accepts `forward`, `embed`,
 `classify`, `detect`, `transcribe`, and `generate` for `model_type: causal-lm`.
 Task-specific knobs remain in `metadata.embed`, `metadata.classify`,
 `metadata.detect`, and `metadata.transcribe`, matching the embedded
@@ -376,9 +388,10 @@ artifact lock explicitly records the exact build and packaging Cargo manifest
 hashes as compatible. Every other native recipe hash, the runtime namespace,
 the original provenance hash and every library hash still must match. The
 `kapsl-llm` updates from `0.3.6` to `0.3.7`, to `0.3.11`, to `0.4.0` (together
-with `kapsl-core` `0.4.0`), to `0.4.1` and to `0.6.1`, and the change that made
-the runtime opt-in, each have such a record; they leave the adapter version and
-all C++ build inputs unchanged.
+with `kapsl-core` `0.4.0`), to `0.4.1`, to `0.6.1` and to `0.7.1` (together
+with `kapsl-core` `0.5.2`), and the change that made the runtime opt-in, each
+have such a record; they leave the adapter version and all C++ build inputs
+unchanged.
 
 ## Remaining migration gates
 
