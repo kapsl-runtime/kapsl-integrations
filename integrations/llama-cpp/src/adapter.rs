@@ -646,6 +646,8 @@ unsafe extern "C" fn planned_memory(
         with_ffi_error(error_out, || {
             let pack = pack_state(handle)?;
             let path = path_from_slice(model_path)?;
+            #[cfg(feature = "device-identity")]
+            crate::devices::identify();
             let report = pack
                 .backend
                 .read()
@@ -666,6 +668,8 @@ unsafe extern "C" fn load_model(
         with_ffi_error(error_out, || {
             let pack = pack_state(handle)?;
             let path = path_from_slice(model_path)?;
+            #[cfg(feature = "device-identity")]
+            crate::devices::identify();
             pack.logger.emit(
                 KAPSL_LOG_INFO,
                 &format!("loading GGUF model {}", path.display()),

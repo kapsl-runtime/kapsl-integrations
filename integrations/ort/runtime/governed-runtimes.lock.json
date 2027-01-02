@@ -49,6 +49,11 @@
       "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
       "packaging_sha256": "097d75bec7b432f69b312911098e8a9391421bc492fa26c48d63a7c0b27830c5",
       "reason": "The adapter version changes from 0.2.3 to 0.2.4; nothing else in the manifest changes. This entry records the review, it does not make the locked runtime usable: the runtime's library names contain the adapter version, and the libraries in this lock are those of 0.2.3, so the packager refuses a 0.2.4 pack with them until the runtime is built for 0.2.4. No published pack uses this runtime."
+    },
+    {
+      "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
+      "packaging_sha256": "5b71c10d3e476bc1623c0231ea33bc186eb1b00a4e276e4610aac065c10aa0b9",
+      "reason": "The accelerator profiles gain a direct dependency on kapsl-hal at 0.4.0, the version kapsl-llm already brings, with its nvml feature, and turn on libloading at its existing pin, so that the adapter can find the CUDA number of the GPU the engine names. Both are Rust crates outside the native runtime, and they open NVML and the CUDA driver at run time. All other dependencies and pins are unchanged from the previous entry. As there, this records the review and does not make the locked runtime usable: its libraries are those of adapter 0.2.3."
     }
   ],
   "profiles": {

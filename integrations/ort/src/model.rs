@@ -3,6 +3,8 @@ use crate::allocator::{
     AllocationScope, AllocationScopeBridge, AllocatorLease, ClientKey, HostDeviceCallbacks,
 };
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+use crate::device::Device;
+#[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 use crate::peaks::{workspace_estimate, workspace_row, InputSize, WorkspacePeaks};
 use crate::profile::{ProviderProfile, COMPILED_PROFILE};
 use crate::request_profile::{RequestProfile, RequestTiming};
@@ -262,7 +264,7 @@ pub(crate) struct OrtBackend {
     loaded: RwLock<Option<Arc<LoadedModel>>>,
     active_requests: Requests,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-    device_id: i32,
+    device: Device,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     allocation_scopes: AllocationScopeBridge,
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
@@ -500,25 +502,23 @@ impl OrtBackend {
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     pub(crate) fn new_accelerator(
         tuning: OrtTuning,
-        device_id: u32,
+        device: Device,
         model_id: u32,
         replica_id: u32,
         callbacks: HostDeviceCallbacks,
     ) -> FfiResult<Self> {
         retain_ort_environment()?;
-        let device_id = i32::try_from(device_id)
-            .map_err(|_| invalid_argument("ORT CUDA device ID exceeds i32"))?;
         let allocation_client = ClientKey::new(model_id, replica_id);
         let allocator_lease =
-            crate::allocator::register_client(device_id, allocation_client, callbacks)
+            crate::allocator::register_client(device, allocation_client, callbacks)
                 .map_err(backend_error)?;
         Ok(Self {
             tuning,
             request_profile: RequestProfile::new("ort", model_id, replica_id),
             loaded: RwLock::new(None),
             active_requests: Requests::default(),
-            device_id,
-            allocation_scopes: AllocationScopeBridge::new(device_id, allocation_client),
+            device,
+            allocation_scopes: AllocationScopeBridge::new(device, allocation_client),
             allocator_lease,
             peaks: None,
         })
@@ -553,7 +553,7 @@ impl OrtBackend {
             let mut report = report;
             report.push(workspace_row(
                 format!("{allocation_id}:device-workspace"),
-                self.device_id as usize,
+                self.device.engine as usize,
                 workspace_estimate(model.stored()),
             ));
             report
@@ -573,7 +573,7 @@ impl OrtBackend {
         let peaks = self.peaks.as_ref()?;
         let model = self.loaded_model().ok()?;
         let size = InputSize::of(&model.metadata.input_names, primary_shape, inputs);
-        Some(peaks.request_row(&size, self.device_id as usize, model.bytes.stored()))
+        Some(peaks.request_row(&size, self.device.engine as usize, model.bytes.stored()))
     }
 
     pub(crate) fn load(&self, model_path: &Path) -> FfiResult<()> {
@@ -966,7 +966,7 @@ impl OrtBackend {
         let _ = request_ids;
         let builder = session_builder(&self.tuning)?;
         #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
-        let builder = configure_accelerator_provider(builder, self.device_id)?;
+        let builder = configure_accelerator_provider(builder, self.device.cuda)?;
         #[cfg(feature = "scoped-provider-runtime")]
         let builder = builder
             .with_config_entry(
@@ -1068,11 +1068,11 @@ fn session_builder(tuning: &OrtTuning) -> FfiResult<ort::session::builder::Sessi
 #[cfg(feature = "profile-cuda12")]
 fn configure_accelerator_provider(
     builder: ort::session::builder::SessionBuilder,
-    device_id: i32,
+    cuda_device: i32,
 ) -> FfiResult<ort::session::builder::SessionBuilder> {
     builder
         .with_execution_providers([ort::ep::CUDA::default()
-            .with_device_id(device_id)
+            .with_device_id(cuda_device)
             .build()
             .error_on_failure()])
         .map_err(|error| {
@@ -1086,16 +1086,16 @@ fn configure_accelerator_provider(
 #[cfg(feature = "profile-tensorrt10")]
 fn configure_accelerator_provider(
     builder: ort::session::builder::SessionBuilder,
-    device_id: i32,
+    cuda_device: i32,
 ) -> FfiResult<ort::session::builder::SessionBuilder> {
     builder
         .with_execution_providers([
             ort::ep::TensorRT::default()
-                .with_device_id(device_id)
+                .with_device_id(cuda_device)
                 .build()
                 .error_on_failure(),
             ort::ep::CUDA::default()
-                .with_device_id(device_id)
+                .with_device_id(cuda_device)
                 .build()
                 .error_on_failure(),
         ])

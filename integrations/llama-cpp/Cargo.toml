@@ -15,10 +15,11 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["cpu"]
 cpu = []
-cuda12 = ["kapsl-llm/gguf-cuda"]
+cuda12 = ["device-identity", "kapsl-llm/gguf-cuda"]
 # Release/certification builds enable this against the locked, published SDK
 # crates. Keeping it distinct preserves the published native-KV rollback pack.
 external-pool-contract = [
+    "device-identity",
     "dep:llama-cpp-sys-2",
     "dep:kapsl-kv-abi",
     "kapsl-llm/gguf-external-kv",
@@ -28,12 +29,17 @@ cuda12-shared-pool = [
     "external-pool-contract",
 ]
 
+# What src/devices.rs needs to tell several GPUs apart.
+device-identity = ["dep:kapsl-hal", "dep:llama-cpp-2"]
+
 [dependencies]
 futures = "0.3"
 kapsl-backend-abi = "=0.2.1"
 kapsl-kv-abi = { version = "=0.6.4", optional = true }
 kapsl-engine-api = "=0.3.3"
+kapsl-hal = { version = "=0.4.0", features = ["nvml"], optional = true }
 kapsl-llm = { version = "=0.7.2", default-features = false, features = ["gguf"] }
+llama-cpp-2 = { package = "kapsl-llama-cpp-2", version = "=0.1.146-kapsl.5", default-features = false, optional = true }
 llama-cpp-sys-2 = { package = "kapsl-llama-cpp-sys-2", version = "=0.1.146-kapsl.3", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
