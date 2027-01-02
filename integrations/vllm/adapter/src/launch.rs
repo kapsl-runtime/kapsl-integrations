@@ -22,6 +22,12 @@ pub const EXACT_MODE_GPU_MEMORY_UTILIZATION_SENTINEL: &str = "0.000000001";
 /// `1` asks the connector of an elastic launch to run its CUDA VMM
 /// conformance checks. A test hook, read from the adapter's environment.
 pub const VMM_CONFORMANCE_ENV: &str = "KAPSL_VLLM_VMM_CONFORMANCE";
+/// vLLM's own switch for FlashInfer's top-k/top-p sampler. FlashInfer
+/// compiles that sampler on first use, during vLLM's warm-up, and needs an
+/// `nvcc` that fits the CUDA headers. A host with only the NVIDIA driver and
+/// the pack's container image have none, and the model would not start.
+/// PyTorch's sampler draws from the same distribution without a compiler.
+pub const FLASHINFER_SAMPLER_ENV: &str = "VLLM_USE_FLASHINFER_SAMPLER";
 
 /// How vLLM is told its KV cache size.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +74,10 @@ impl Launch<'_> {
             .args(["--kv-transfer-config", self.kv_transfer_config])
             .env("CUDA_VISIBLE_DEVICES", self.cuda_visible_devices)
             .env("VLLM_WORKER_MULTIPROC_METHOD", "spawn");
+        // Set in the engine's environment, it is the operator's choice.
+        if std::env::var_os(FLASHINFER_SAMPLER_ENV).is_none() {
+            command.env(FLASHINFER_SAMPLER_ENV, "0");
+        }
         match self.memory {
             MemoryArgument::LegacyFraction(utilization) => {
                 command.args(["--gpu-memory-utilization", &utilization.to_string()]);
@@ -113,7 +123,8 @@ impl Launch<'_> {
 }
 
 /// The `--kv-transfer-config` document: Kapsl's connector, with the KV ABI
-/// participant configuration as its extra config.
+/// participant configuration as its extra config. `device_ids` are the ids
+/// the KV control plane knows the devices by.
 pub fn kv_transfer_config(
     connection: &KvConnection,
     model_fingerprint: &str,

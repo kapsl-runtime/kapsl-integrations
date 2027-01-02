@@ -32,9 +32,8 @@ const MIN_WORKSPACE_BYTES: usize = 256 << 20;
 const MAX_INPUT_SIZES: usize = 256;
 
 /// The working memory of a model that has not run yet, from the bytes of its
-/// file. The engine plans the same bytes for a pack that reports none
-/// (`estimated_model_memory` in kapsl-engine-core), so a load that reports
-/// this row is admitted exactly as one that does not.
+/// graph and of the tensors beside it. The engine plans the same share for a
+/// pack that reports none (`estimated_model_memory` in kapsl-engine-core).
 pub(crate) fn workspace_estimate(model_bytes: usize) -> usize {
     (model_bytes / 4).max(MIN_WORKSPACE_BYTES)
 }
@@ -189,7 +188,7 @@ impl WorkspacePeaks {
         }
     }
 
-    /// The row of a request of `size`, for a model whose file has
+    /// The row of a request of `size`, for a model whose files have
     /// `model_bytes`: what its run is expected to hold, and an eighth more for
     /// the gaps between allocations.
     pub(crate) fn request_row(
@@ -244,10 +243,10 @@ fn turns_elastic_memory_on(manifest: &Manifest) -> bool {
         .and_then(|serving| serving.get("kv"))
         .and_then(|kv| kv.get("live_resize"));
     match live_resize {
-        Some(serde_yaml::Value::Bool(on)) => *on,
-        Some(settings @ serde_yaml::Value::Mapping(_)) => settings
+        Some(yaml_serde::Value::Bool(on)) => *on,
+        Some(settings @ yaml_serde::Value::Mapping(_)) => settings
             .get("enabled")
-            .and_then(serde_yaml::Value::as_bool)
+            .and_then(yaml_serde::Value::as_bool)
             .unwrap_or(true),
         _ => false,
     }

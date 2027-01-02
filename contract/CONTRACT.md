@@ -100,8 +100,12 @@ engines refuse a manifest with `container`.
   adapter's shutdown rules do not change.
 - `container.shm_bytes` sizes the container's `/dev/shm` for a backend that
   shares memory between its own processes.
-- In this version a container pack *must not* take part in the engine's KV
-  memory (`kv_participation`, `kv_mode: shared_pool`).
+- A container pack may take part in the engine's KV memory
+  (`kv_participation`, `kv_mode: shared_pool`). The engine mounts its KV
+  control socket into the container, read-only, at the path `kv_connection`
+  names, and the memory arrives over it as it does in a process. The
+  participant *must* name its memory by the engine's device ids, which are
+  not the numbers the container has for its GPUs (section 7).
 - Containers are supported on Linux only, with Docker.
 
 ## 2. The methods
@@ -345,6 +349,14 @@ implements the KV reports.
 - Out of process, the backend registers as a KV participant over the
   connection the engine passes at initialize (`kv_connection`), and follows the
   registration, lease, resize and detach rules of `kapsl-kv-abi`.
+- The KV control plane names memory by the engine's device ids. From Kapsl
+  0.3.4, `kv_connection.kapsl_memory_domains` lists the memory of the
+  replica's devices under those ids, in the order of `devices` in initialize.
+  A participant *must* name its memory by them in everything it sends the
+  control plane: its registration, a request for a grant, a question about
+  alignment. In a container they are not the numbers the adapter has for its
+  devices. A backend that is given no such list uses the `device_id`s of
+  initialize.
 - Elastic KV is a pool the engine grows and shrinks while the model serves.
   `kv_connection.live_resize` carries what the model package says about it
   (`metadata.serving.kv.live_resize`):

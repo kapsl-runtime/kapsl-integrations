@@ -247,9 +247,9 @@ class ContainerPack(unittest.TestCase):
             pack["files"]["bin/bootstrap.sh"] = "2" * 64
         self.assert_rejected(change, "no bootstrap installer")
 
-    def test_no_kv_participation_yet(self):
-        self.assert_rejected(lambda p: p["capabilities"].update(kv_participation=True), "KV memory")
-        self.assert_rejected(lambda p: p.update(kv_mode="shared_pool"), "KV memory")
+    def test_a_container_pack_can_take_part_in_kv_memory(self):
+        self.assertEqual(self.check(lambda p: p["capabilities"].update(kv_participation=True)), [])
+        self.assertEqual(self.check(lambda p: p.update(kv_mode="shared_pool")), [])
         self.assertEqual(self.check(lambda p: p.update(kv_mode="native")), [])
 
     def test_container_fields(self):

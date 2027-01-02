@@ -1079,7 +1079,7 @@ fn generation_load_and_reload_reject_missing_model_profiles_before_provider_exec
     let _environment = OrtBackend::new_cpu(OrtTuning::default()).unwrap();
     let root = tempfile::tempdir().unwrap();
     let model = write_generation_fixture(root.path(), b"not an ONNX graph");
-    let metadata = serde_yaml::from_str(
+    let metadata = yaml_serde::from_str(
         r#"
 ort:
   tensorrt:

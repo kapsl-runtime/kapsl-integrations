@@ -69,5 +69,7 @@ python contract/fakes/package_fakes.py --target-dir target/debug --out <dir> \
     --signing-key key.pem --public-key <raw public key, base64>
 ```
 
-Signing needs OpenSSL 3. [`case.json`](case.json) is the conformance case for
+`--container-image <repository@sha256:digest>` makes the managed fake a container
+pack that runs in that image. The fake needs only a C library as new as the
+machine's that built it. Signing needs OpenSSL 3. [`case.json`](case.json) is the conformance case for
 both fakes.

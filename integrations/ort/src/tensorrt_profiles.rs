@@ -37,7 +37,7 @@ pub(crate) struct ProviderProfileStrings {
 }
 
 impl GenerationProfiles {
-    pub(crate) fn from_metadata(metadata: Option<&serde_yaml::Value>) -> Result<Self, String> {
+    pub(crate) fn from_metadata(metadata: Option<&yaml_serde::Value>) -> Result<Self, String> {
         let value = metadata
             .and_then(|value| value.get("ort"))
             .and_then(|value| value.get("tensorrt"))
@@ -45,7 +45,7 @@ impl GenerationProfiles {
                 "TensorRT generation requires explicit per-model shape profiles in metadata.ort.tensorrt"
                     .to_string()
             })?;
-        let profiles: Self = serde_yaml::from_value(value.clone())
+        let profiles: Self = yaml_serde::from_value(value.clone())
             .map_err(|error| format!("invalid metadata.ort.tensorrt: {error}"))?;
         profiles.validate()?;
         Ok(profiles)
@@ -240,8 +240,8 @@ mod tests {
         })
     }
 
-    fn metadata(profile: Value) -> serde_yaml::Value {
-        serde_yaml::to_value(json!({"ort": {"tensorrt": {"version": 1, "models": {
+    fn metadata(profile: Value) -> yaml_serde::Value {
+        yaml_serde::to_value(json!({"ort": {"tensorrt": {"version": 1, "models": {
             "onnx/model.onnx": [profile]
         }}}}))
         .unwrap()
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn documented_tiny_gpt2_profiles_cover_both_cache_layers() {
         let metadata =
-            serde_yaml::from_str(include_str!("../examples/tiny-gpt2-tensorrt-metadata.json"))
+            yaml_serde::from_str(include_str!("../examples/tiny-gpt2-tensorrt-metadata.json"))
                 .unwrap();
         let profiles = GenerationProfiles::from_metadata(Some(&metadata)).unwrap();
         let encoded = profiles.for_model("model.onnx").unwrap();
@@ -324,7 +324,7 @@ mod tests {
     fn rejects_missing_versioned_configuration_and_unsafe_model_keys() {
         assert!(GenerationProfiles::from_metadata(None).is_err());
         let mut value = metadata(valid_profile());
-        value["ort"]["tensorrt"]["version"] = serde_yaml::to_value(2).unwrap();
+        value["ort"]["tensorrt"]["version"] = yaml_serde::to_value(2).unwrap();
         assert!(GenerationProfiles::from_metadata(Some(&value)).is_err());
         for key in [
             "",

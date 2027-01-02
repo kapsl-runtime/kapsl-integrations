@@ -169,6 +169,35 @@ fn the_descriptor_is_a_valid_managed_descriptor() {
     assert!(descriptor.capabilities.openai_wire);
 }
 
+/// The pack that runs this one in its container image starts this adapter,
+/// and the engine knows the adapter by that pack's profile.
+#[tokio::test]
+async fn another_pack_may_start_the_adapter() {
+    let runtime = tempfile::tempdir().unwrap();
+    let backend = new_backend(PathBuf::from("python"), runtime.path())
+        .started_by("cu130-container".to_string());
+    let descriptor = backend.descriptor();
+    descriptor.validate().unwrap();
+    assert_eq!(descriptor.profile, "cu130-container");
+
+    // It is no longer the pack it was built for.
+    let failure = backend
+        .initialize(owner(), initialize(serde_json::json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::InvalidArgument, "{failure:?}");
+    assert!(
+        failure
+            .message
+            .contains("this adapter is sglang/cu130-container, not sglang/cu130"),
+        "{failure:?}"
+    );
+
+    let mut named = initialize(serde_json::json!({}));
+    named.profile = "cu130-container".to_string();
+    backend.initialize(owner(), named).await.unwrap();
+}
+
 #[tokio::test]
 async fn initialize_refuses_what_sglang_cannot_serve() {
     let runtime = tempfile::tempdir().unwrap();
@@ -380,6 +409,45 @@ async fn a_load_starts_the_launcher_with_the_pool_and_an_opaque_participant() {
         backend.actual_memory().await.unwrap(),
         MemoryReport::default()
     );
+}
+
+/// In a container the adapter's device 0 is another one of the engine's.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_participant_names_its_device_by_the_engines_id() {
+    let runtime = tempfile::tempdir().unwrap();
+    let model = model_dir();
+    let backend = new_backend(stub_python(runtime.path()), runtime.path());
+    let mut config =
+        initialize(serde_json::json!({"max_total_tokens": 6000, "context_length": 2048}));
+    config.kv_connection.as_mut().unwrap()["kapsl_memory_domains"] =
+        serde_json::json!([{ "kind": "cuda", "device_id": 3 }]);
+    backend.initialize(owner(), config).await.unwrap();
+
+    // What the adapter reports to the engine stays in its own numbers.
+    let planned = backend
+        .planned_memory(model.path().display().to_string())
+        .await
+        .unwrap();
+    assert!(planned
+        .allocations
+        .iter()
+        .all(|allocation| allocation.domain == MemoryDomain::Cuda { device_id: 0 }));
+
+    // The stub SGLang stops, and has kept what it was started with.
+    backend
+        .load(model.path().display().to_string(), admission(64 * GIB))
+        .await
+        .unwrap_err();
+    let participant: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(runtime.path().join("participant.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        participant["kapsl_memory_domains"],
+        serde_json::json!([{ "kind": "cuda", "device_id": 3 }])
+    );
+    assert_eq!(participant["kapsl_rank_device_map"]["0"], 3);
 }
 
 #[tokio::test]

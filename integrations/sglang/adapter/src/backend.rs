@@ -54,6 +54,10 @@ pub struct SglangBackend<G> {
     grants: Arc<G>,
     find_python: Arc<FindPython>,
     runtime_dir: PathBuf,
+    /// The profile of the pack that started the adapter: [`PACK_PROFILE`],
+    /// unless another pack runs this one, as the pack that runs it in its
+    /// container image does.
+    profile: String,
     configured: Mutex<Option<Arc<Configured>>>,
     loaded: Mutex<Option<Arc<Loaded>>>,
 }
@@ -81,6 +85,9 @@ struct Configured {
     owner: InstanceIdentity,
     settings: SglangSettings,
     device_id: usize,
+    /// The id the KV control plane knows the device by. In a container it
+    /// is not the adapter's own number.
+    kv_device_id: usize,
     manifest: serde_json::Value,
     served_model_name: String,
     kv: KvConnection,
@@ -114,7 +121,8 @@ impl SglangBackend<EngineKvGrants> {
             Arc::new(EngineKvGrants),
             Arc::new(find_certified_python),
             runtime_dir,
-        ))
+        )
+        .started_by(kapsl_managed_adapter::pack_profile(PACK_PROFILE)))
     }
 }
 
@@ -124,9 +132,16 @@ impl<G: KvGrants> SglangBackend<G> {
             grants,
             find_python,
             runtime_dir,
+            profile: PACK_PROFILE.to_string(),
             configured: Mutex::new(None),
             loaded: Mutex::new(None),
         }
+    }
+
+    /// The same backend, started by the pack with this profile.
+    pub fn started_by(mut self, profile: String) -> Self {
+        self.profile = profile;
+        self
     }
 
     fn configured(&self) -> Result<Arc<Configured>, Failure> {
@@ -183,7 +198,7 @@ impl<G: KvGrants> SglangBackend<G> {
         {
             return false;
         }
-        let Ok(device_id) = u32::try_from(config.device_id) else {
+        let Ok(device_id) = u32::try_from(config.kv_device_id) else {
             return false;
         };
         // The device has to map memory in pieces, and its granularity can
@@ -272,10 +287,10 @@ impl<G: KvGrants> SglangBackend<G> {
         let plan = PoolPlan {
             connection: &config.kv,
             model_fingerprint: fingerprint,
-            device_id: u32::try_from(config.device_id).map_err(|_| {
+            device_id: u32::try_from(config.kv_device_id).map_err(|_| {
                 invalid(format!(
                     "CUDA device {} does not fit the KV contract",
-                    config.device_id
+                    config.kv_device_id
                 ))
             })?,
             geometry: &geometry,
@@ -385,7 +400,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
             protocol_version: MANAGED_BACKEND_PROTOCOL_VERSION,
             execution_mode: "managed".to_string(),
             backend: BACKEND.to_string(),
-            profile: PACK_PROFILE.to_string(),
+            profile: self.profile.clone(),
             pack_version: PACK_VERSION.to_string(),
             formats: vec!["safetensors".to_string()],
             model_types: Vec::new(),
@@ -425,10 +440,10 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
     }
 
     async fn initialize(&self, owner: InstanceIdentity, config: Initialize) -> Result<(), Failure> {
-        if config.backend != BACKEND || config.profile != PACK_PROFILE {
+        if config.backend != BACKEND || config.profile != self.profile {
             return Err(invalid(format!(
-                "this adapter is {BACKEND}/{PACK_PROFILE}, not {}/{}",
-                config.backend, config.profile
+                "this adapter is {BACKEND}/{}, not {}/{}",
+                self.profile, config.backend, config.profile
             )));
         }
         let device_ids = cuda_devices(&config, "SGLang")?;
@@ -441,6 +456,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
         let settings = SglangSettings::from_options(&config.options).map_err(invalid)?;
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "SGLang")
             .map_err(invalid)?;
+        let kv_device_id = kv.device_ids(&device_ids).map_err(invalid)?[0];
         let tier = match &kv.live_resize {
             LiveResize::On(_) => Tier::Elastic,
             LiveResize::Unset if settings.kv_pool_bytes.is_none() => Tier::ForTheModel,
@@ -473,6 +489,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
             owner,
             settings,
             device_id,
+            kv_device_id,
             manifest: config.manifest,
             served_model_name,
             kv,
@@ -528,7 +545,7 @@ impl<G: KvGrants> Backend for SglangBackend<G> {
                 participant_config: opaque_participant_config(
                     &config.kv,
                     &fingerprint,
-                    config.device_id,
+                    config.kv_device_id,
                 )
                 .map_err(backend_error)?,
                 max_total_tokens: config.pool_tokens,

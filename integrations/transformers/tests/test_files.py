@@ -139,8 +139,18 @@ class MemoryTest(Folder):
             weight_bytes(files, "float32")
 
     def test_the_workspace_has_a_margin_and_a_least_size(self):
-        self.assertEqual(Plan.of(None, 5, [(64, 1000 * MIB)]), Plan(None, 5, (Step(64, 1300 * MIB),)))
-        self.assertEqual(Plan.of(None, 5, [(64, 10)]).steps, (Step(64, WORKSPACE_MIN_BYTES),))
+        margin = WORKSPACE_MIN_BYTES + 500 * MIB
+        self.assertEqual(Plan.of(None, 5, [(64, 1000 * MIB)]), Plan(None, 5, (Step(64, 1000 * MIB + margin),)))
+        self.assertEqual(Plan.of(None, 5, [(64, 0)]).steps, (Step(64, WORKSPACE_MIN_BYTES),))
+
+    def test_the_plan_has_room_for_what_pytorch_took_on_a_gpu(self):
+        # Weights, tensors of the largest batch, and what the allocator took
+        # in all, in MiB: MiniLM-L6 as `embed`, an MS MARCO MiniLM-L6 as
+        # `rerank` and a DistilBERT as `classify`, on an RTX 3090.
+        for weights, tensors, taken in ((87, 272, 538), (87, 272, 474), (255, 536, 998)):
+            with self.subTest(taken=taken):
+                plan = Plan.of(0, weights * MIB, [(16384, tensors * MIB)])
+                self.assertGreaterEqual(plan.weights + plan.steps[-1].workspace, taken * MIB)
 
     def test_the_steps_of_elastic_memory(self):
         for tokens, elastic, steps in (
@@ -152,11 +162,11 @@ class MemoryTest(Folder):
         ):
             with self.subTest(tokens=tokens, elastic=elastic):
                 self.assertEqual(step_tokens(tokens, elastic), steps)
-        # Two that need no more than the least size are one, and a step has
-        # room for the batches of those below it.
-        peaks = [(1, 10 * MIB), (2, 20 * MIB), (4, 100 * MIB), (8, 90 * MIB), (16, 200 * MIB)]
-        steps = (Step(2, WORKSPACE_MIN_BYTES), Step(8, 130 * MIB), Step(16, 260 * MIB))
-        self.assertEqual(Plan.of(None, 5, peaks).steps, steps)
+        # Two that need the same are one, and a step has room for the
+        # batches of those below it.
+        peaks = [(1, 20 * MIB), (2, 20 * MIB), (4, 100 * MIB), (8, 90 * MIB), (16, 200 * MIB)]
+        steps = [Step(tokens, WORKSPACE_MIN_BYTES + size * MIB) for tokens, size in ((2, 30), (8, 150), (16, 300))]
+        self.assertEqual(Plan.of(None, 5, peaks).steps, tuple(steps))
 
     def test_the_demand(self):
         steps = (Step(2048, 100), Step(4096, 200), Step(8192, 400))

@@ -33,10 +33,15 @@ MIB = 1024 * 1024
 HOST_PROCESS_BYTES = {"cpu": 768 * MIB, "cuda": 1536 * MIB}
 # What the CUDA driver takes for a process, outside PyTorch's allocator.
 CUDA_CONTEXT_BYTES = 512 * MIB
-WORKSPACE_MIN_BYTES = 64 * MIB
-# `workspace` counts tensors. PyTorch's allocator rounds them up and leaves
-# gaps between them, for which this is added, in percent.
-WORKSPACE_MARGIN = 130
+# `workspace` counts tensors. PyTorch's allocator takes more from the GPU than
+# they need: it takes memory in pieces of 2 or 20 MiB and leaves gaps between
+# the tensors in them. The limit in `backend` counts those pieces, so the plan
+# does too: this much is added to every workspace, because small batches leave
+# the largest gaps for their size, and the tensors count with this percentage.
+# On an RTX 3090 three small models took 39 to 66 percent more than their
+# tensors with the default batch.
+WORKSPACE_MIN_BYTES = 96 * MIB
+WORKSPACE_MARGIN = 150
 # The batch sizes of elastic memory are this, its doubles, and the budget.
 SMALLEST_STEP_TOKENS = 2048
 
@@ -106,10 +111,10 @@ class Plan:
         """`batch_peaks` has the tokens of each step, ascending, and the most
         the tensors of one such batch take."""
         steps: List[Step] = []
-        workspace = WORKSPACE_MIN_BYTES
+        workspace = 0
         for tokens, peak in batch_peaks:
             # A step also serves the batches of the steps below it.
-            workspace = max(workspace, peak * WORKSPACE_MARGIN // 100)
+            workspace = max(workspace, _workspace(peak))
             if steps and steps[-1].workspace == workspace:
                 steps.pop()
             steps.append(Step(tokens, workspace))
@@ -158,6 +163,11 @@ class Plan:
             if shortfall is None:
                 return step
         raise Failure.resource_exhausted(str(shortfall))
+
+
+def _workspace(batch_peak: int) -> int:
+    """What PyTorch takes for a batch whose tensors take `batch_peak`."""
+    return WORKSPACE_MIN_BYTES + batch_peak * WORKSPACE_MARGIN // 100
 
 
 def _allocation_id(owner: InstanceIdentity, part: str) -> str:

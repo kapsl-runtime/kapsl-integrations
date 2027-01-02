@@ -164,7 +164,43 @@ fn the_descriptor_is_a_valid_managed_descriptor() {
     let descriptor = backend.descriptor();
     descriptor.validate().unwrap();
     assert_eq!(descriptor.backend, "vllm");
+    assert_eq!(descriptor.profile, "cu130-flash-attn");
     assert!(descriptor.capabilities.openai_wire);
+}
+
+/// The pack that runs this one in its container image starts this adapter,
+/// and the engine knows the adapter by that pack's profile.
+#[tokio::test]
+async fn another_pack_may_start_the_adapter() {
+    let runtime = tempfile::tempdir().unwrap();
+    let backend = new_backend(
+        Arc::new(EngineKvGrants),
+        PathBuf::from("python"),
+        runtime.path(),
+    )
+    .started_by("cu130-flash-attn-container".to_string());
+    let descriptor = backend.descriptor();
+    descriptor.validate().unwrap();
+    assert_eq!(descriptor.profile, "cu130-flash-attn-container");
+
+    let config = || {
+        let mut config = initialize(serde_json::json!({"kv_cache": {"mode": "auto"}}));
+        config.kv_connection.as_mut().unwrap()["target_concurrency"] = serde_json::json!(6);
+        config
+    };
+    // It is no longer the pack it was built for.
+    let failure = backend.initialize(owner(), config()).await.unwrap_err();
+    assert_eq!(failure.code, ErrorCode::InvalidArgument, "{failure:?}");
+    assert!(
+        failure
+            .message
+            .contains("this adapter is vllm/cu130-flash-attn-container, not vllm/cu130-flash-attn"),
+        "{failure:?}"
+    );
+
+    let mut named = config();
+    named.profile = "cu130-flash-attn-container".to_string();
+    backend.initialize(owner(), named).await.unwrap();
 }
 
 #[tokio::test]
