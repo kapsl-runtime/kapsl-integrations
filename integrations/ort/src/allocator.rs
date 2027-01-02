@@ -7,6 +7,7 @@
 //! made on an unscoped provider thread fail rather than being charged to an
 //! unrelated model.
 
+use crate::device::Device;
 use kapsl_backend_abi::{
     KapslDeviceAllocationScopeV1, KapslDeviceAllocationV1, KapslDeviceFreeFn,
     KapslDeviceSynchronizeFn, KapslLogFn, KapslScopedDeviceAllocateFn,
@@ -241,15 +242,15 @@ impl Drop for AllocationScope {
 
 #[derive(Clone)]
 pub(crate) struct AllocationScopeBridge {
-    device_id: i32,
+    device: Device,
     client: ClientKey,
     next_scope_id: Arc<AtomicU64>,
 }
 
 impl AllocationScopeBridge {
-    pub(crate) fn new(device_id: i32, client: ClientKey) -> Self {
+    pub(crate) fn new(device: Device, client: ClientKey) -> Self {
         Self {
-            device_id,
+            device,
             client,
             next_scope_id: Arc::new(AtomicU64::new(1)),
         }
@@ -275,7 +276,7 @@ impl AllocationScopeBridge {
             _ => KAPSL_ALLOCATION_SCOPE_REQUEST_BATCH,
         };
         AllocationScope::enter(
-            self.device_id,
+            self.device.engine,
             self.client,
             allocation_class,
             scope_kind,
@@ -290,8 +291,9 @@ impl DeviceAllocationScopeProvider for AllocationScopeBridge {
         &self,
         scope: &DeviceAllocationScope,
     ) -> Result<Box<dyn DeviceAllocationScopeGuard>, String> {
+        // `kapsl-llm` has CUDA's number for the device.
         if !scope.is_well_formed()
-            || i32::try_from(scope.device_id).ok() != Some(self.device_id)
+            || i32::try_from(scope.device_id).ok() != Some(self.device.cuda)
             || scope.model_id != self.client.model_id
             || scope.replica_id != self.client.replica_id
             || scope.request_ids.contains(&0)
@@ -320,7 +322,7 @@ impl DeviceAllocationScopeProvider for AllocationScopeBridge {
             DeviceAllocationClass::Other => kapsl_backend_abi::KAPSL_ALLOCATION_CLASS_OTHER,
         };
         AllocationScope::enter(
-            self.device_id,
+            self.device.engine,
             self.client,
             allocation_class,
             scope_kind,
@@ -353,7 +355,9 @@ struct AllocatorInner {
 }
 
 struct AllocatorState {
+    /// Names the device by CUDA's number, the one of ONNX Runtime's sessions.
     memory_info: MemoryInfo,
+    /// The engine's number, as in every `device_id` of this file.
     device_id: i32,
     inner: Arc<Mutex<AllocatorInner>>,
 }
@@ -668,12 +672,13 @@ impl Drop for AllocatorLease {
 }
 
 pub(crate) fn register_client(
-    device_id: i32,
+    device: Device,
     client: ClientKey,
     callbacks: HostDeviceCallbacks,
 ) -> Result<AllocatorLease, String> {
     #[cfg(feature = "scoped-provider-runtime")]
     crate::provider_runtime::initialize()?;
+    let device_id = device.engine;
     let mut registry = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -710,7 +715,7 @@ pub(crate) fn register_client(
         .map_err(|error| format!("obtain shared ORT environment: {error}"))?;
     let memory_info = MemoryInfo::new(
         AllocationDevice::CUDA,
-        device_id,
+        device.cuda,
         AllocatorType::Device,
         MemoryType::Default,
     )
@@ -887,12 +892,13 @@ fn unregister_client(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::device::FIRST;
     use kapsl_backend_abi::{
         KAPSL_ALLOCATION_CLASS_WEIGHTS, KAPSL_ALLOCATION_CLASS_WORKSPACE,
         KAPSL_STATUS_BACKEND_ERROR, KAPSL_STATUS_INVALID_ARGUMENT,
     };
     use std::alloc::{alloc, dealloc, Layout};
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     struct HostAllocation {
         pointer: usize,
@@ -919,6 +925,7 @@ pub(crate) mod tests {
         live: Mutex<HashMap<u64, HostAllocation>>,
         pub(super) logs: Mutex<Vec<String>>,
         pub(super) synchronizations: AtomicUsize,
+        synchronized_device: AtomicU32,
         pub(super) free_attempts: AtomicUsize,
         pub(super) fail_synchronize: AtomicBool,
         pub(super) fail_free: AtomicBool,
@@ -1048,13 +1055,16 @@ pub(crate) mod tests {
         KAPSL_STATUS_OK
     }
 
-    unsafe extern "C" fn test_synchronize(user_data: *mut c_void, _device_id: u32) -> i32 {
+    unsafe extern "C" fn test_synchronize(user_data: *mut c_void, device_id: u32) -> i32 {
         if user_data.is_null() {
             return KAPSL_STATUS_INVALID_ARGUMENT;
         }
         // SAFETY: the test retains its probe through this callback.
         let probe = unsafe { &*user_data.cast::<HostProbe>() };
         probe.synchronizations.fetch_add(1, Ordering::Relaxed);
+        probe
+            .synchronized_device
+            .store(device_id, Ordering::Relaxed);
         if probe.fail_synchronize.load(Ordering::Relaxed) {
             KAPSL_STATUS_BACKEND_ERROR
         } else {
@@ -1089,7 +1099,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn generation_manifest() -> kapsl_core::Manifest {
+    pub(crate) fn generation_manifest() -> kapsl_core::Manifest {
         let metadata: serde_json::Value =
             serde_json::from_str(include_str!("../examples/tiny-gpt2-tensorrt-metadata.json"))
                 .unwrap();
@@ -1122,7 +1132,7 @@ pub(crate) mod tests {
     fn generation_adapter_rejects_unconfigured_files_and_still_unloads_cleanly() {
         let probe = Box::new(HostProbe::default());
         let backend = crate::generation::GenerationBackend::new_accelerator(
-            0,
+            FIRST,
             205,
             0,
             callbacks(&probe),
@@ -1155,7 +1165,7 @@ pub(crate) mod tests {
         let first_key = ClientKey::new(201, 0);
         let second_key = ClientKey::new(201, 1);
         let generation = GenerationBackend::new_accelerator(
-            0,
+            FIRST,
             201,
             0,
             callbacks(&first),
@@ -1163,7 +1173,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         let stateless =
-            OrtBackend::new_accelerator(Default::default(), 0, 201, 1, callbacks(&second)).unwrap();
+            OrtBackend::new_accelerator(Default::default(), FIRST, 201, 1, callbacks(&second))
+                .unwrap();
         retain_test_allocation(first_key, 1);
         retain_test_allocation(second_key, 1);
 
@@ -1190,7 +1201,7 @@ pub(crate) mod tests {
     fn unload_retries_failed_synchronization_and_frees_without_losing_handles() {
         let probe = Box::new(HostProbe::default());
         let backend = crate::generation::GenerationBackend::new_accelerator(
-            0,
+            FIRST,
             202,
             0,
             callbacks(&probe),
@@ -1222,7 +1233,7 @@ pub(crate) mod tests {
         let first_key = ClientKey::new(203, 0);
         let second_key = ClientKey::new(204, 0);
         let first_backend = crate::generation::GenerationBackend::new_accelerator(
-            0,
+            FIRST,
             203,
             0,
             callbacks(&first),
@@ -1230,7 +1241,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let second_backend = crate::generation::GenerationBackend::new_accelerator(
-            0,
+            FIRST,
             204,
             0,
             callbacks(&second),
@@ -1389,7 +1400,7 @@ pub(crate) mod tests {
     fn a_measured_scope_reports_the_most_its_allocations_held_at_once() {
         let probe = Box::new(HostProbe::default());
         let client = ClientKey::new(31, 0);
-        let bridge = AllocationScopeBridge::new(0, client);
+        let bridge = AllocationScopeBridge::new(FIRST, client);
         let state = Mutex::new(AllocatorInner {
             clients: HashMap::from([(client, callbacks(&probe))]),
             live: HashMap::new(),
@@ -1436,7 +1447,7 @@ pub(crate) mod tests {
 
     #[test]
     fn generation_bridge_preserves_scope_identity_and_rejects_foreign_owners() {
-        let bridge = AllocationScopeBridge::new(0, ClientKey::new(11, 2));
+        let bridge = AllocationScopeBridge::new(FIRST, ClientKey::new(11, 2));
         let scope = DeviceAllocationScope {
             kind: DeviceAllocationScopeKind::Request,
             scope_id: 44,
@@ -1463,9 +1474,54 @@ pub(crate) mod tests {
         assert!(DeviceAllocationScopeProvider::enter(&bridge, &foreign).is_err());
     }
 
+    /// ONNX Runtime and `kapsl-llm` know the device by CUDA's number, and the
+    /// engine by its own.
+    #[test]
+    fn the_host_gets_the_engines_number_and_onnx_runtime_gets_cudas() {
+        let probe = Box::new(HostProbe::default());
+        let client = ClientKey::new(41, 0);
+        // Numbers no other test registers in the shared ORT environment.
+        let device = Device { engine: 7, cuda: 5 };
+        let lease = register_client(device, client, callbacks(&probe)).unwrap();
+        let bridge = AllocationScopeBridge::new(device, client);
+        let allocate = || {
+            let registry = registry().lock().unwrap();
+            let state = &registry.get(&7).unwrap().allocator.state;
+            assert_eq!(state.memory_info.device_id(), 5);
+            assert!(!allocate_scoped(state.device_id, &state.inner, 512).is_null());
+        };
+
+        let weights = bridge
+            .enter_adapter_scope(KAPSL_ALLOCATION_CLASS_WEIGHTS, &[])
+            .unwrap();
+        allocate();
+        drop(weights);
+
+        let mut generation = DeviceAllocationScope {
+            kind: DeviceAllocationScopeKind::Request,
+            scope_id: 1,
+            device_id: 5,
+            model_id: 41,
+            replica_id: 0,
+            allocation_class: DeviceAllocationClass::KvCache,
+            request_ids: vec![91],
+        };
+        let guard = DeviceAllocationScopeProvider::enter(&bridge, &generation).unwrap();
+        allocate();
+        drop(guard);
+        generation.device_id = 7;
+        assert!(DeviceAllocationScopeProvider::enter(&bridge, &generation).is_err());
+
+        lease.reclaim().unwrap();
+        assert_eq!(probe.synchronized_device.load(Ordering::Relaxed), 7);
+        let requests = probe.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.device_id == 7));
+    }
+
     #[test]
     fn adapter_scope_ids_remain_unique_across_sequential_loads() {
-        let bridge = AllocationScopeBridge::new(0, ClientKey::new(7, 1));
+        let bridge = AllocationScopeBridge::new(FIRST, ClientKey::new(7, 1));
         let first = bridge
             .enter_adapter_scope(KAPSL_ALLOCATION_CLASS_WEIGHTS, &[])
             .unwrap();
