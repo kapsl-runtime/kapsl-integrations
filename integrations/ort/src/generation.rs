@@ -11,6 +11,7 @@ use crate::tensor::{request_tensors, OwnedTensor};
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 use crate::{
     allocator::{AllocationScopeBridge, AllocatorLease, ClientKey, HostDeviceCallbacks},
+    device::Device,
     profile::COMPILED_PROFILE,
 };
 use crate::{
@@ -103,8 +104,8 @@ pub(crate) struct GenerationBackend {
     allocator_lease: AllocatorLease,
     #[cfg(feature = "profile-tensorrt10")]
     generation_profiles: Arc<crate::tensorrt_profiles::GenerationProfiles>,
-    #[cfg(feature = "profile-tensorrt10")]
-    device_id: i32,
+    #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+    device: Device,
 }
 
 impl GenerationBackend {
@@ -120,7 +121,7 @@ impl GenerationBackend {
 
     #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
     pub(crate) fn new_accelerator(
-        device_id: u32,
+        device: Device,
         model_id: u32,
         replica_id: u32,
         callbacks: HostDeviceCallbacks,
@@ -134,13 +135,11 @@ impl GenerationBackend {
             .map_err(invalid_argument)?,
         );
         generation_load_runtime()?;
-        let device_id = i32::try_from(device_id)
-            .map_err(|_| invalid_argument("ORT CUDA device ID exceeds i32"))?;
         let client = ClientKey::new(model_id, replica_id);
-        let allocator_lease = crate::allocator::register_client(device_id, client, callbacks)
-            .map_err(backend_error)?;
-        let scope_provider = Arc::new(AllocationScopeBridge::new(device_id, client));
-        let engine = LLMBackend::with_device(COMPILED_PROFILE.provider().to_string(), device_id)
+        let allocator_lease =
+            crate::allocator::register_client(device, client, callbacks).map_err(backend_error)?;
+        let scope_provider = Arc::new(AllocationScopeBridge::new(device, client));
+        let engine = LLMBackend::with_device(COMPILED_PROFILE.provider().to_string(), device.cuda)
             .with_device_allocation_scope_provider(model_id, replica_id, scope_provider);
         Ok(Self {
             engine: Mutex::new(Some(engine)),
@@ -149,13 +148,12 @@ impl GenerationBackend {
             allocator_lease,
             #[cfg(feature = "profile-tensorrt10")]
             generation_profiles,
-            #[cfg(feature = "profile-tensorrt10")]
-            device_id,
+            device,
         })
     }
 
     pub(crate) fn planned_memory(&self, model_path: &Path) -> FfiResult<MemoryReport> {
-        self.with_engine(|engine| engine.planned_memory(model_path))
+        self.memory_report(|engine| engine.planned_memory(model_path))
     }
 
     pub(crate) fn load(&self, model_path: &Path) -> FfiResult<()> {
@@ -182,7 +180,7 @@ impl GenerationBackend {
         let configurator = crate::generation_session::GenerationSessionConfigurator::new(
             Arc::clone(&self.generation_profiles),
             &kapsl_llm::model_paths::find_model_root(&canonical),
-            self.device_id,
+            self.device.cuda,
         )
         .map_err(backend_error)?;
         #[cfg(all(feature = "profile-tensorrt10", feature = "scoped-provider-runtime"))]
@@ -234,7 +232,7 @@ impl GenerationBackend {
         request: *const KapslInferenceRequestV1,
     ) -> FfiResult<MemoryReport> {
         let request = unsafe { decode_request(request, CancellationToken::new()) }?;
-        self.with_engine(|engine| Ok(engine.planned_request_memory(&request)))
+        self.memory_report(|engine| Ok(engine.planned_request_memory(&request)))
     }
 
     pub(crate) unsafe fn infer(
@@ -409,7 +407,7 @@ impl GenerationBackend {
     }
 
     pub(crate) fn actual_memory(&self) -> FfiResult<MemoryReport> {
-        self.with_engine(|engine| Ok(engine.actual_memory()))
+        self.memory_report(|engine| Ok(engine.actual_memory()))
     }
 
     pub(crate) fn metrics(&self) -> FfiResult<EngineMetrics> {
@@ -514,6 +512,17 @@ impl GenerationBackend {
             .as_ref()
             .ok_or_else(|| backend_error("ORT generation engine is busy"))?;
         Ok(engine.infer_stream_with_allocation_request_id(request, request_id))
+    }
+
+    /// What `kapsl-llm` reports, with the engine's number for the device.
+    fn memory_report(
+        &self,
+        read: impl FnOnce(&LLMBackend) -> Result<MemoryReport, EngineError>,
+    ) -> FfiResult<MemoryReport> {
+        let report = self.with_engine(read)?;
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        let report = self.device.report_to_engine(report);
+        Ok(report)
     }
 
     fn with_engine<T>(
@@ -724,6 +733,43 @@ fn engine_error(error: EngineError) -> crate::FfiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `kapsl-llm` opens its sessions on the device of its own reports.
+    #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+    #[test]
+    fn kapsl_llm_has_cudas_number_and_the_engine_reads_its_own() {
+        use crate::allocator::tests::{callbacks, generation_manifest, HostProbe};
+        use kapsl_engine_api::MemoryDomain;
+
+        let probe = Box::new(HostProbe::default());
+        // Numbers no other test registers in the shared ORT environment.
+        let device = Device { engine: 8, cuda: 6 };
+        let backend = GenerationBackend::new_accelerator(
+            device,
+            42,
+            0,
+            callbacks(&probe),
+            &generation_manifest(),
+        )
+        .unwrap();
+        let model =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generation/generation.onnx");
+        let devices = |report: MemoryReport| {
+            let mut devices = report
+                .allocations
+                .iter()
+                .filter_map(|row| match row.domain {
+                    MemoryDomain::Cuda { device_id } => Some(device_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            devices.dedup();
+            devices
+        };
+        let inside = backend.with_engine(|engine| engine.planned_memory(&model));
+        assert_eq!(devices(inside.unwrap()), [6]);
+        assert_eq!(devices(backend.planned_memory(&model).unwrap()), [8]);
+    }
 
     #[test]
     fn generation_metadata_validation_is_bounded() {

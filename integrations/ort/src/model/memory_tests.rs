@@ -25,11 +25,12 @@ fn with_backend(check: impl FnOnce(OrtBackend)) {
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 fn with_backend(check: impl FnOnce(OrtBackend)) {
     use crate::allocator::tests::{callbacks, HostProbe};
+    use crate::device::FIRST;
     static NEXT_MODEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7_100);
 
     let probe = HostProbe::default();
     let model_id = NEXT_MODEL.fetch_add(1, Ordering::Relaxed);
-    check(OrtBackend::new_accelerator(tuning(), 0, model_id, 0, callbacks(&probe)).unwrap());
+    check(OrtBackend::new_accelerator(tuning(), FIRST, model_id, 0, callbacks(&probe)).unwrap());
 }
 
 /// What `load` leaves in `backend`, with CPU sessions in every profile and
