@@ -16,8 +16,15 @@ use tokio::sync::{mpsc, watch, Notify};
 use crate::state::{IdWindow, Lifecycle, Requests, ID_WINDOW};
 use crate::{failure, Backend, Cancellation};
 
-/// The only argument the engine starts a managed adapter with.
+/// The argument the engine starts a managed adapter with.
 pub const PROTOCOL_ARGUMENT: &str = "--kapsl-managed-protocol=1";
+
+/// What a pack's launcher may put before it, followed by a profile: the
+/// profile of the pack that starts the adapter, when that is another pack
+/// than the one the adapter was built for. A pack that runs a pack in its
+/// container image starts that pack's adapter, and the engine knows the
+/// adapter by the profile of the pack it started.
+pub const PACK_PROFILE_ARGUMENT: &str = "--kapsl-pack-profile=";
 
 /// How long shutdown waits for cancelled requests to send their terminal
 /// responses after the backend shut down.
@@ -53,11 +60,48 @@ impl ServeEnd {
     }
 }
 
+/// The profile a launcher named on a command line that starts the protocol,
+/// if it named one. `Err` for a command line that does not start it.
+fn named_profile(arguments: &[String]) -> Result<Option<&str>, ()> {
+    match arguments {
+        [protocol] if protocol == PROTOCOL_ARGUMENT => Ok(None),
+        [profile, protocol] if protocol == PROTOCOL_ARGUMENT => profile
+            .strip_prefix(PACK_PROFILE_ARGUMENT)
+            .filter(|profile| is_profile(profile))
+            .map(Some)
+            .ok_or(()),
+        _ => Err(()),
+    }
+}
+
+/// What the pack manifest's schema takes as a profile: 1 to 128 letters,
+/// digits and `.`, `_`, `/`, `+`, `-`, starting with a letter or digit.
+fn is_profile(profile: &str) -> bool {
+    (1..=128).contains(&profile.len())
+        && profile.as_bytes()[0].is_ascii_alphanumeric()
+        && profile
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/+-".contains(&byte))
+}
+
+/// The profile of the pack that started this process: the one its launcher
+/// named with [`PACK_PROFILE_ARGUMENT`], and `own`, the profile the adapter
+/// was built for, when it named none. The adapter describes itself with it
+/// and expects it at initialize.
+pub fn pack_profile(own: &str) -> String {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match named_profile(&arguments) {
+        Ok(Some(profile)) => profile.to_string(),
+        // [`run`] refuses a command line that does not start the protocol.
+        Ok(None) | Err(()) => own.to_string(),
+    }
+}
+
 /// Checks the command line, then serves the protocol on stdin and stdout.
 /// Logs belong on stderr.
 pub fn run<B: Backend>(backend: B) -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments != [PROTOCOL_ARGUMENT] {
+    if named_profile(&arguments).is_err() {
         let program = std::env::args().next().unwrap_or_else(|| "adapter".into());
         eprintln!("usage: {program} {PROTOCOL_ARGUMENT}");
         return ExitCode::from(2);
@@ -683,6 +727,52 @@ impl StreamSink {
     /// How many chunks were sent.
     pub fn sent(&self) -> u64 {
         lock(&self.state).next
+    }
+}
+
+#[cfg(test)]
+mod command_line {
+    use super::*;
+
+    fn arguments(list: &[&str]) -> Vec<String> {
+        list.iter().map(|argument| argument.to_string()).collect()
+    }
+
+    #[test]
+    fn the_engine_starts_the_protocol_with_one_argument() {
+        assert_eq!(named_profile(&arguments(&[PROTOCOL_ARGUMENT])), Ok(None));
+    }
+
+    #[test]
+    fn a_launcher_may_name_the_pack_that_starts_the_adapter() {
+        assert_eq!(
+            named_profile(&arguments(&[
+                "--kapsl-pack-profile=cu130-flash-attn-container",
+                PROTOCOL_ARGUMENT
+            ])),
+            Ok(Some("cu130-flash-attn-container"))
+        );
+    }
+
+    #[test]
+    fn any_other_command_line_does_not_start_the_protocol() {
+        let long = format!("--kapsl-pack-profile={}", "a".repeat(129));
+        let refused: [&[&str]; 10] = [
+            &[],
+            &["--kapsl-managed-protocol=2"],
+            &[PROTOCOL_ARGUMENT, "extra"],
+            // The profile comes first, as a launcher puts it there.
+            &[PROTOCOL_ARGUMENT, "--kapsl-pack-profile=cpu-container"],
+            &["--kapsl-pack-profile=cpu-container"],
+            &["--kapsl-pack-profile=", PROTOCOL_ARGUMENT],
+            &["--kapsl-pack-profile=-container", PROTOCOL_ARGUMENT],
+            &["--kapsl-pack-profile=cpu container", PROTOCOL_ARGUMENT],
+            &["--profile=cpu-container", PROTOCOL_ARGUMENT],
+            &[long.as_str(), PROTOCOL_ARGUMENT],
+        ];
+        for refused in refused {
+            assert_eq!(named_profile(&arguments(refused)), Err(()), "{refused:?}");
+        }
     }
 }
 

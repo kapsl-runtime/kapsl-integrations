@@ -279,23 +279,22 @@ impl Adapter {
             .unwrap_or_else(|(status, message)| panic!("initialize failed ({status}): {message}"));
         let model_path = adapter.fixture.root.path().join("model.onnx");
         std::fs::write(&model_path, model).unwrap();
+        adapter.load(&model_path);
+        adapter
+    }
+
+    fn load(&self, model_path: &std::path::Path) {
         let model_text = model_path.to_str().unwrap().as_bytes();
         let mut error = KapslOwnedBuffer::empty();
         // SAFETY: the handle and model path storage remain live for this call.
         let status = unsafe {
-            adapter.api.load_model.expect("load")(
-                adapter.handle,
+            self.api.load_model.expect("load")(
+                self.handle,
                 KapslSlice::from_bytes(model_text),
                 &mut error,
             )
         };
-        assert_eq!(
-            status,
-            KAPSL_STATUS_OK,
-            "{}",
-            take_error(adapter.api, error)
-        );
-        adapter
+        assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(self.api, error));
     }
 
     fn request(&self, inputs: &[KapslNamedTensorViewV1]) -> KapslInferenceRequestV1 {
@@ -393,6 +392,33 @@ impl Adapter {
         report.allocations[0].bytes
     }
 
+    /// Bytes of the single host allocation planned for the model at `model_path`.
+    fn planned_model_bytes(&self, model_path: &std::path::Path) -> usize {
+        let model_text = model_path.to_str().unwrap().as_bytes();
+        let mut memory = KapslOwnedBuffer::empty();
+        let mut error = KapslOwnedBuffer::empty();
+        // SAFETY: model path and output storage outlive this synchronous report.
+        let status = unsafe {
+            self.api.planned_memory.expect("planned memory")(
+                self.handle,
+                KapslSlice::from_bytes(model_text),
+                &mut memory,
+                &mut error,
+            )
+        };
+        assert_eq!(status, KAPSL_STATUS_OK, "{}", take_error(self.api, error));
+        single_host_bytes(serde_json::from_slice(&take_buffer(self.api, memory)).unwrap())
+    }
+
+    /// Bytes of the single host allocation the loaded model reports.
+    fn loaded_model_bytes(&self) -> usize {
+        single_host_bytes(json_report(
+            self.api,
+            self.api.actual_memory.expect("memory"),
+            self.handle,
+        ))
+    }
+
     fn model_info(&self) -> kapsl_engine_api::EngineModelInfo {
         json_report(
             self.api,
@@ -408,6 +434,12 @@ impl Drop for Adapter {
         // consumes it; the fixture it borrows is dropped afterwards.
         unsafe { self.api.shutdown.expect("shutdown")(self.handle) };
     }
+}
+
+fn single_host_bytes(report: MemoryReport) -> usize {
+    assert_eq!(report.allocations.len(), 1);
+    assert_eq!(report.allocations[0].domain, MemoryDomain::Host);
+    report.allocations[0].bytes
 }
 
 fn letterbox_100() -> serde_json::Value {
@@ -693,4 +725,43 @@ fn inputs_the_adapter_cannot_synthesize_remain_invalid_requests() {
         adapter.infer(&[tokens, types]).unwrap().f32(),
         [11.0, 22.0, 33.0]
     );
+}
+
+#[test]
+fn a_model_with_tensors_beside_its_graph_counts_them_and_runs() {
+    // Embedded `weights_beside_the_graph_count_on_the_cpu`: `y = x`, through a
+    // 16 x 16 matrix in fp32 and one in fp16, both in `matmul.onnx_data`.
+    const GRAPH: &[u8] = include_bytes!("../../tests/fixtures/external-data/matmul.onnx");
+    const TENSORS: &[u8] = include_bytes!("../../tests/fixtures/external-data/matmul.onnx_data");
+    assert_eq!(TENSORS.len(), 1024 + 512);
+
+    let adapter = Adapter::initialize("forward", "opaque", None).unwrap();
+    let root = adapter.fixture.root.path();
+    let model_path = root.join("model.onnx");
+    std::fs::write(&model_path, GRAPH).unwrap();
+    std::fs::write(root.join("matmul.onnx_data"), TENSORS).unwrap();
+
+    // ONNX Runtime converts the fp16 matrix to fp32 on the CPU.
+    let expected = GRAPH.len() + 1024 + 2 * 512;
+    assert_eq!(adapter.planned_model_bytes(&model_path), expected);
+    adapter.load(&model_path);
+    assert_eq!(adapter.loaded_model_bytes(), expected);
+
+    let shape = [1_i64, 16];
+    let values = (0..16).map(|value| value as f32).collect::<Vec<_>>();
+    let data = values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect::<Vec<_>>();
+    let output = adapter
+        .infer(&[tensor_view("x", KAPSL_DTYPE_F32, &shape, &data)])
+        .unwrap();
+    assert_eq!(output.shape, shape);
+    assert_eq!(output.f32(), values);
+    let metrics: EngineMetrics = json_report(
+        adapter.api,
+        adapter.api.metrics.expect("metrics"),
+        adapter.handle,
+    );
+    assert_eq!(metrics.memory_usage, expected);
 }

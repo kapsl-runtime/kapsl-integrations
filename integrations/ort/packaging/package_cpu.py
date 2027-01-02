@@ -50,7 +50,7 @@ from native_binary import (
 SCHEMA_VERSION = 1
 RUNTIME_ABI = 1
 ADAPTER_ABI = "kapsl-backend-v1"
-ADAPTER_VERSION = "0.2.3"
+ADAPTER_VERSION = "0.2.4"
 ORT_BINDING_VERSION = "2.0.0-rc.11"
 RUST_TOOLCHAIN = "1.92.0"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -866,9 +866,9 @@ def validate_source_contract(
         f'version = "{ADAPTER_VERSION}"',
         f'ort = {{ version = "={ORT_BINDING_VERSION}"',
         'kapsl-backend-abi = "=0.2.1"',
-        'kapsl-core = "=0.4.0"',
+        'kapsl-core = "=0.5.2"',
         'kapsl-engine-api = "=0.3.3"',
-        'kapsl-llm = { version = "=0.6.1"',
+        'kapsl-llm = { version = "=0.7.2"',
     )
     missing = [literal for literal in required_literals if literal not in manifest]
     if missing:

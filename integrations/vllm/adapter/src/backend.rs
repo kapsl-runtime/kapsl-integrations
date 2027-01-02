@@ -54,6 +54,10 @@ pub struct VllmBackend<G> {
     grants: Arc<G>,
     find_python: Arc<FindPython>,
     runtime_dir: PathBuf,
+    /// The profile of the pack that started the adapter: [`PACK_PROFILE`],
+    /// unless another pack runs this one, as the pack that runs it in its
+    /// container image does.
+    profile: String,
     configured: Mutex<Option<Arc<Configured>>>,
     loaded: Mutex<Option<Arc<Loaded>>>,
 }
@@ -66,6 +70,9 @@ struct Configured {
     /// package asks for it. A model that cannot have one gets a fixed pool.
     elastic_by_default: bool,
     device_ids: Vec<usize>,
+    /// The ids the KV control plane knows `device_ids` by, in the same
+    /// order. In a container they are not the adapter's own numbers.
+    kv_device_ids: Vec<usize>,
     manifest: serde_json::Value,
     served_model_name: String,
     kv: KvConnection,
@@ -127,7 +134,8 @@ impl VllmBackend<EngineKvGrants> {
             Arc::new(EngineKvGrants),
             Arc::new(find_certified_python),
             runtime_dir,
-        ))
+        )
+        .started_by(kapsl_managed_adapter::pack_profile(PACK_PROFILE)))
     }
 }
 
@@ -137,9 +145,16 @@ impl<G: KvGrants> VllmBackend<G> {
             grants,
             find_python,
             runtime_dir,
+            profile: PACK_PROFILE.to_string(),
             configured: Mutex::new(None),
             loaded: Mutex::new(None),
         }
+    }
+
+    /// The same backend, started by the pack with this profile.
+    pub fn started_by(mut self, profile: String) -> Self {
+        self.profile = profile;
+        self
     }
 
     fn configured(&self) -> Result<Arc<Configured>, Failure> {
@@ -181,7 +196,7 @@ impl<G: KvGrants> VllmBackend<G> {
             let transfer = kv_transfer_config(
                 &config.kv,
                 fingerprint,
-                &config.device_ids,
+                &config.kv_device_ids,
                 None,
                 false,
                 false,
@@ -196,7 +211,9 @@ impl<G: KvGrants> VllmBackend<G> {
             model_root: model_root.to_path_buf(),
             model_fingerprint: fingerprint.to_string(),
             participant_base: config.kv.participant_base.clone(),
-            device_ids: config.device_ids.clone(),
+            // The planner labels each rank with its device, and the grant
+            // request names the memory by those labels.
+            device_ids: config.kv_device_ids.clone(),
             tensor_parallel_size: config.device_ids.len(),
             max_model_len: settings.max_model_len,
             resolved_target_concurrency: config.kv.target_concurrency.unwrap_or(1),
@@ -290,7 +307,7 @@ impl<G: KvGrants> VllmBackend<G> {
         let transfer = kv_transfer_config(
             &config.kv,
             fingerprint,
-            &config.device_ids,
+            &config.kv_device_ids,
             Some(&grant.proof),
             template.live_resize,
             vmm_conformance,
@@ -352,7 +369,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
             protocol_version: MANAGED_BACKEND_PROTOCOL_VERSION,
             execution_mode: "managed".to_string(),
             backend: BACKEND.to_string(),
-            profile: PACK_PROFILE.to_string(),
+            profile: self.profile.clone(),
             pack_version: PACK_VERSION.to_string(),
             formats: vec!["safetensors".to_string()],
             model_types: Vec::new(),
@@ -393,10 +410,10 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
 
     async fn initialize(&self, owner: InstanceIdentity, config: Initialize) -> Result<(), Failure> {
         let invalid = |message: String| failure(ErrorCode::InvalidArgument, message);
-        if config.backend != BACKEND || config.profile != PACK_PROFILE {
+        if config.backend != BACKEND || config.profile != self.profile {
             return Err(invalid(format!(
-                "this adapter is {BACKEND}/{PACK_PROFILE}, not {}/{}",
-                config.backend, config.profile
+                "this adapter is {BACKEND}/{}, not {}/{}",
+                self.profile, config.backend, config.profile
             )));
         }
         let device_ids = cuda_devices(&config, "vLLM")?;
@@ -408,6 +425,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
         let mut settings = parsed.settings;
         let kv = KvConnection::from_initialize(config.kv_connection.as_ref(), "vLLM")
             .map_err(invalid)?;
+        let kv_device_ids = kv.device_ids(&device_ids).map_err(invalid)?;
         if matches!(
             settings.kv_cache_policy,
             KvCachePolicy::Auto {
@@ -453,6 +471,7 @@ impl<G: KvGrants> Backend for VllmBackend<G> {
             settings,
             elastic_by_default,
             device_ids,
+            kv_device_ids,
             manifest: config.manifest,
             served_model_name,
             kv,

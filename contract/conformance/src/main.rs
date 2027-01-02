@@ -10,6 +10,7 @@
 //! arguments, 3 when a pack call hung.
 
 mod case;
+mod container;
 mod elastic;
 mod managed;
 mod manifest;
@@ -88,6 +89,9 @@ fn run(arguments: &Arguments, report: &mut Report) -> Result<(), String> {
             suite::run(&pack, &manifest, &case, report);
             if manifest.capabilities.elastic_memory {
                 elastic::run(&pack, &manifest, &case, report);
+            }
+            if manifest.container.is_some() {
+                managed::stop_during_request(&pack, &case, report);
             }
         }
     } else {

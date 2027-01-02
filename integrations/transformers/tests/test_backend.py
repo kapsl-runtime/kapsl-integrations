@@ -76,16 +76,28 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
         return self.root / f"model-{next(self.numbers)}"
 
     async def initialized(
-        self, task, settings=None, metadata=None, profile="cpu", devices=None, kv_connection=None, elastic=False
+        self,
+        task,
+        settings=None,
+        metadata=None,
+        profile="cpu",
+        devices=None,
+        kv_connection=None,
+        elastic=False,
+        started_by=None,
+        named=None,
     ):
-        backend = TransformersBackend(profile)
+        """An initialized backend of the build `profile`. `started_by` is the
+        profile of another pack that starts it, and `named` the profile the
+        engine names at initialize when that is not the one it should."""
+        backend = TransformersBackend(profile, started_by=started_by)
         self.addAsyncCleanup(backend.shutdown)
         manifest = {"task": task}
         if metadata is not None:
             manifest["metadata"] = {task: metadata}
         config = Initialize(
             backend=BACKEND,
-            profile=profile,
+            profile=named or started_by or profile,
             pack_version=PACK_VERSION,
             devices=tuple(devices or [DeviceAssignment("cpu", 0)]),
             manifest=manifest,
@@ -375,6 +387,22 @@ class LifeCycleTest(BackendTest):
             self.initialized("embed", kv_connection={"live_resize": {"enabled": True}}),
             "has no KV cache to resize",
             ErrorCode.UNSUPPORTED,
+        )
+
+    async def test_another_pack_may_start_the_adapter(self):
+        # The pack that runs the cpu build in its container image starts this
+        # adapter, and the engine knows the adapter by that pack's profile.
+        backend = await self.initialized("embed", started_by="cpu-container")
+        self.assertEqual(backend.descriptor().profile, "cpu-container")
+        # It is still the cpu build.
+        await self.refused(
+            self.initialized("embed", started_by="cpu-container", devices=[DeviceAssignment("cuda", 0)]),
+            "runs on one cpu device",
+        )
+        # And no longer the pack it was installed from.
+        await self.refused(
+            self.initialized("embed", started_by="cpu-container", named="cpu"),
+            f"this adapter is {BACKEND}/cpu-container",
         )
 
     async def test_code_in_the_model_folder_is_never_run(self):

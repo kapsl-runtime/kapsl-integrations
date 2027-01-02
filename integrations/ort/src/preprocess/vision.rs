@@ -526,7 +526,7 @@ mod tests {
 
     /// A vision block parsed exactly as `metadata.preprocess` is.
     fn parsed(yaml: &str) -> VisionConfig {
-        serde_yaml::from_str(yaml).unwrap()
+        yaml_serde::from_str(yaml).unwrap()
     }
 
     /// Encode a solid-color `width x height` image to PNG bytes.
@@ -684,7 +684,7 @@ mod tests {
             ChannelOrder::Bgr
         );
         assert_eq!(parsed("width: 8").channel_order, ChannelOrder::Rgb);
-        assert!(serde_yaml::from_str::<VisionConfig>("channel_order: gbr").is_err());
+        assert!(yaml_serde::from_str::<VisionConfig>("channel_order: gbr").is_err());
     }
 
     #[test]

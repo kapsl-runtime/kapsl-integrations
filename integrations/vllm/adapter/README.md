@@ -20,6 +20,18 @@ cache, asks the engine for that memory over the KV control socket (KV ABI 1.7,
 what it was granted. A load the engine has no memory for fails with
 `resource_exhausted`. `legacy_fraction` asks for no grant.
 
+## Compilers
+
+The adapter starts vLLM with `VLLM_USE_FLASHINFER_SAMPLER=0`. FlashInfer's
+top-k/top-p sampler compiles GPU code on first use and needs an `nvcc` that
+fits the pack's CUDA 13.0 headers; PyTorch's sampler needs none. On a host that
+has such an `nvcc`, `VLLM_USE_FLASHINFER_SAMPLER=1` in the engine's environment
+turns FlashInfer's sampler on.
+
+vLLM compiles the model with `torch.compile`, which needs a C compiler (`gcc`)
+on the host. The pack's container image has one. `enforce_eager: true` turns
+the compilation off.
+
 ## Elastic KV
 
 On one GPU with `kv_cache.mode: auto` the pool is elastic: the engine grows and

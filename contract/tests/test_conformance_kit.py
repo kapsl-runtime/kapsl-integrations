@@ -5,7 +5,9 @@ Needs the kit and both fakes built:
     cargo build -p kapsl-backend-conformance -p kapsl-fake-native-pack -p kapsl-fake-managed-pack
     KAPSL_CONFORMANCE_TARGET_DIR=target/debug python -m unittest discover -s contract/tests
 
-Without KAPSL_CONFORMANCE_TARGET_DIR these tests are skipped.
+Without KAPSL_CONFORMANCE_TARGET_DIR these tests are skipped. The container tests
+also need Linux, Docker, and KAPSL_CONFORMANCE_CONTAINER_IMAGE: an image Docker
+already has, pinned by digest, with a C library as new as this machine's.
 """
 import base64
 import json
@@ -25,6 +27,7 @@ import check_pack_manifest as checker  # noqa: E402
 import package_fakes  # noqa: E402
 
 TARGET = os.environ.get("KAPSL_CONFORMANCE_TARGET_DIR")
+IMAGE = os.environ.get("KAPSL_CONFORMANCE_CONTAINER_IMAGE")
 CASE = CONTRACT / "fakes" / "case.json"
 PACKS = ("fake-native", "fake-managed")
 
@@ -125,6 +128,48 @@ class ConformanceKit(unittest.TestCase):
             with self.subTest(pack=pack):
                 manifest = json.loads((self.work / "packs" / pack / "manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(checker.check_pack(manifest), [])
+
+
+@unittest.skipUnless(TARGET and IMAGE, "set KAPSL_CONFORMANCE_TARGET_DIR and KAPSL_CONFORMANCE_CONTAINER_IMAGE")
+class ContainerPack(unittest.TestCase):
+    def run_kit(self, image):
+        """Run the kit on the managed fake in `image`; as `ConformanceKit.run_kit`."""
+        with tempfile.TemporaryDirectory(prefix="kapsl-container-pack-") as temporary:
+            work = pathlib.Path(temporary)
+            subprocess.run(
+                [sys.executable, str(CONTRACT / "fakes" / "package_fakes.py"), "--target-dir", TARGET,
+                 "--out", str(work), "--kapsl-version", "0.3.4", "--container-image", image],
+                check=True, capture_output=True,
+            )
+            pack = work / "fake-managed"
+            manifest = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(checker.check_pack(manifest), [])
+            completed = subprocess.run(
+                [str(kit()), "--manifest", str(pack / "manifest.json"), "--root", str(pack / "root"),
+                 "--case", str(CASE), "--json", str(work / "report.json")],
+                capture_output=True, text=True, timeout=600,
+            )
+            output = completed.stdout + completed.stderr
+            self.assertTrue((work / "report.json").exists(), output)
+            checks = json.loads((work / "report.json").read_text(encoding="utf-8"))["checks"]
+        return completed.returncode, {check["id"]: check["passed"] for check in checks}, output
+
+    def test_the_fake_passes_in_a_container_and_leaves_none_behind(self):
+        status, checks, output = self.run_kit(IMAGE)
+        self.assertEqual(status, 0, output)
+        for check in ("container.image", "infer-stream", "elastic.shutdown", "shutdown", "container.stop-during-request"):
+            self.assertTrue(checks.get(check), f"{check}\n{output}")
+        left = subprocess.run(
+            ["docker", "ps", "--all", "--quiet", "--filter", "label=ai.kapsl.conformance"],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertEqual(left, "", output)
+
+    def test_an_image_docker_does_not_have_is_not_pulled(self):
+        status, checks, output = self.run_kit(IMAGE.split("@")[0] + "@sha256:" + "0" * 64)
+        self.assertEqual(status, 1, output)
+        self.assertFalse(checks["container.image"], output)
+        self.assertNotIn("describe", checks, output)
 
 
 def openssl_signs_ed25519() -> bool:

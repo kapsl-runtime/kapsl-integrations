@@ -11,7 +11,7 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
-from kapsl_managed_adapter import run  # noqa: E402
+from kapsl_managed_adapter import pack_profile, run  # noqa: E402
 
 from .backend import TransformersBackend  # noqa: E402
 
@@ -23,4 +23,5 @@ def installed_profile() -> str:
 
 
 if __name__ == "__main__":
-    run(TransformersBackend(installed_profile()))
+    installed = installed_profile()
+    run(TransformersBackend(installed, started_by=pack_profile(installed)))
