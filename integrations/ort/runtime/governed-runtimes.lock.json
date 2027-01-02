@@ -42,8 +42,8 @@
     },
     {
       "build_sha256": "7113020cefb9e6d4b42ce0b00aced2b3d6d6b20ad175f2424cb5a71d5624c48b",
-      "packaging_sha256": "2c2a9cb9ad6a53343f92d9ce50b412ba2e4472770d2b3fb9608df1bfc0275556",
-      "reason": "The kapsl-core pin changes from 0.4.0 to 0.5.2 and the kapsl-llm pin from 0.6.1 to 0.7.1, so that a plan counts the tensors a graph keeps in other files, and yaml_serde 0.10 replaces serde_yaml 0.9, as in kapsl-core since 0.5.0. In the ONNX engine of kapsl-llm only the memory plan and report change. All are Rust crates outside the native runtime. All other dependencies and pins are unchanged from the previous entry. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
+      "packaging_sha256": "a4cc139f1383cf3373ded87657722a2e1cce4706007472d51d08d0b9cec9824b",
+      "reason": "The kapsl-core pin changes from 0.4.0 to 0.5.2 and the kapsl-llm pin from 0.6.1 to 0.7.2, so that a plan counts the tensors a graph keeps in other files, and yaml_serde 0.10 replaces serde_yaml 0.9, as in kapsl-core since 0.5.0. In the ONNX engine of kapsl-llm only the memory plan and report change. All are Rust crates outside the native runtime. All other dependencies and pins are unchanged from the previous entry. Native ORT source preparation reads the unchanged adapter version 0.2.3; all native recipe inputs and runtime file hashes remain identical."
     }
   ],
   "profiles": {

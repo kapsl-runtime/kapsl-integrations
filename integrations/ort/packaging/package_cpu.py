@@ -868,7 +868,7 @@ def validate_source_contract(
         'kapsl-backend-abi = "=0.2.1"',
         'kapsl-core = "=0.5.2"',
         'kapsl-engine-api = "=0.3.3"',
-        'kapsl-llm = { version = "=0.7.1"',
+        'kapsl-llm = { version = "=0.7.2"',
     )
     missing = [literal for literal in required_literals if literal not in manifest]
     if missing:
