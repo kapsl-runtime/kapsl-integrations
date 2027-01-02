@@ -7,7 +7,7 @@ SDK checkout, a Cargo path patch, or the legacy `kapsl-backends` ORT module.
 
 ## Implemented phase
 
-The current `0.2.3` adapter implements the stateless task pipeline and ONNX
+The current `0.2.4` adapter implements the stateless task pipeline and ONNX
 generation across the CPU, CUDA 12, and TensorRT 10 profiles:
 
 - strict ABI/config/host-table and signed-pack-root validation;
@@ -22,8 +22,8 @@ generation across the CPU, CUDA 12, and TensorRT 10 profiles:
 - named multi-input models and one primary raw ONNX output; as on the embedded
   path, request tensors a model does not declare are not sent to ORT, and a
   declared but missing `attention_mask` or `position_ids` input is synthesized;
-- strict parsing and `EngineKind` validation of the published Kapsl manifest
-  contract before an ORT session is created;
+- strict parsing of the published Kapsl manifest and a check of its model
+  contract (format, model type and task) before an ORT session is created;
 - raw forward, masked-mean/L2 embedding, classifier softmax, YOLO decode/NMS,
   and greedy CTC transcription output profiles, the last returning text when
   the package provides a vocabulary;
@@ -391,7 +391,10 @@ the original provenance hash and every library hash still must match. The
 with `kapsl-core` `0.4.0`), to `0.4.1`, to `0.6.1` and to `0.7.2` (together
 with `kapsl-core` `0.5.2`), and the change that made the runtime opt-in, each
 have such a record; they leave the adapter version and all C++ build inputs
-unchanged.
+unchanged. Adapter `0.2.4` has a record too, but not a runtime: the library names
+contain the adapter version, and the locked libraries are those of `0.2.3`. A
+pack with the source-built runtime is refused until the runtime is built for
+`0.2.4`. Published packs do not use it.
 
 ## Remaining migration gates
 
