@@ -112,11 +112,9 @@ fn geometry() -> GgufExternalKvPoolGeometry {
     }
 }
 
-#[test]
-fn discovers_the_exact_owner_and_destroys_the_created_pool() {
-    let mut state = TestHost::default();
-    let mut table = table(&mut state);
-    let extension = KapslBackendHostExtensionsV1::new(
+/// The host a pack is given, which answers the query for the KV `table`.
+fn extension(table: &mut KapslNativeKvHostV1) -> KapslBackendHostExtensionsV1 {
+    KapslBackendHostExtensionsV1::new(
         KapslBackendHostScopedAllocatorV1 {
             base: KapslBackendHostV1 {
                 struct_size: std::mem::size_of::<KapslBackendHostV1>() as u32,
@@ -131,10 +129,12 @@ fn discovers_the_exact_owner_and_destroys_the_created_pool() {
             reserved: 0,
             allocate_device_scoped: None,
         },
-        std::ptr::from_mut(&mut table).cast(),
+        std::ptr::from_mut(table).cast(),
         query,
-    );
-    let mut cfg = KapslBackendConfigV1 {
+    )
+}
+fn config(host: &KapslBackendHostExtensionsV1) -> KapslBackendConfigV1 {
+    KapslBackendConfigV1 {
         struct_size: std::mem::size_of::<KapslBackendConfigV1>() as u32,
         device_id: 0,
         model_id: 5,
@@ -144,8 +144,16 @@ fn discovers_the_exact_owner_and_destroys_the_created_pool() {
         profile: KapslSlice::from_bytes(b"cuda12"),
         manifest_json: KapslSlice::empty(),
         options_json: KapslSlice::empty(),
-        host: &extension.base.base,
-    };
+        host: &host.base.base,
+    }
+}
+
+#[test]
+fn discovers_the_exact_owner_and_destroys_the_created_pool() {
+    let mut state = TestHost::default();
+    let mut table = table(&mut state);
+    let extension = extension(&mut table);
+    let mut cfg = config(&extension);
     let host = unsafe { SharedPoolHost::query(&cfg) }.unwrap();
     cfg.replica_id += 1;
     assert!(unsafe { SharedPoolHost::query(&cfg) }.is_err());
@@ -159,6 +167,31 @@ fn discovers_the_exact_owner_and_destroys_the_created_pool() {
     invalid.key_head_dim += 1;
     assert!(host.create(invalid).is_err());
     assert_eq!(state.destroys.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn planning_a_model_tells_kapsl_llm_which_gpus_there_are() {
+    let mut state = TestHost::default();
+    let mut table = table(&mut state);
+    let extension = extension(&mut table);
+    let mut cfg = config(&extension);
+    cfg.manifest_json = KapslSlice::from_bytes(br#"{"task":"generate"}"#);
+    let api = unsafe { &*crate::kapsl_backend_v1() };
+    let mut handle = std::ptr::null_mut();
+    let mut error = KapslOwnedBuffer::empty();
+    assert_eq!(
+        unsafe { api.initialize.unwrap()(&cfg, &mut handle, &mut error) },
+        KAPSL_STATUS_OK
+    );
+
+    let mut report = KapslOwnedBuffer::empty();
+    let path = KapslSlice::from_bytes(b"no-such-model.gguf");
+    let status = unsafe { api.planned_memory.unwrap()(handle, path, &mut report, &mut error) };
+    assert_ne!(status, KAPSL_STATUS_OK, "there is no such model");
+    unsafe { api.free_buffer.unwrap()(error) };
+    unsafe { api.shutdown.unwrap()(handle) };
+
+    assert!(crate::devices::identified());
 }
 
 fn bridge(state: &mut TestHost, slots: u32) -> Bridge {

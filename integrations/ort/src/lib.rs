@@ -47,6 +47,8 @@ mod generation_session;
 
 #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
 mod allocator;
+#[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+mod device;
 #[cfg(feature = "scoped-provider-runtime")]
 mod provider_runtime;
 
@@ -431,6 +433,15 @@ unsafe extern "C" fn initialize(
                 preprocessor.label(),
             ),
         );
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        let device = device::Device::find(config.device_id)?;
+        #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
+        if device.engine != device.cuda {
+            logger.emit(
+                KAPSL_LOG_INFO,
+                &format!("GPU {} is CUDA device {}", device.engine, device.cuda),
+            );
+        }
         let backend = if task.is_generation() {
             #[cfg(feature = "profile-cpu")]
             {
@@ -439,7 +450,7 @@ unsafe extern "C" fn initialize(
             #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
             {
                 PackBackend::Generation(Box::new(GenerationBackend::new_accelerator(
-                    config.device_id,
+                    device,
                     config.model_id,
                     config.replica_id,
                     host.governed_device_callbacks()?,
@@ -452,7 +463,7 @@ unsafe extern "C" fn initialize(
             #[cfg(any(feature = "profile-cuda12", feature = "profile-tensorrt10"))]
             let mut backend = OrtBackend::new_accelerator(
                 settings.onnx_tuning.unwrap_or_default(),
-                config.device_id,
+                device,
                 config.model_id,
                 config.replica_id,
                 host.governed_device_callbacks()?,

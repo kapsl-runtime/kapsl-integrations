@@ -31,6 +31,16 @@ The pinned runtime exposes external KV storage, while its CUDA weights and
 workspace use the llama.cpp allocator. Release certification requires governed
 allocation for those buffers as well.
 
+## Several GPUs
+
+The engine names a GPU by its number in the NVIDIA driver (NVML). CUDA, and
+with it llama.cpp, numbers only the GPUs of this process, in an order that
+`CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER` change. Before a CUDA profile
+plans or loads its first model, `src/devices.rs` lists the GPUs with
+`kapsl-hal`, as the engine does, and matches them to llama.cpp's devices by PCI
+bus id. A GPU that the process cannot see is refused; the model never goes to
+another one.
+
 ## Dependencies
 
 Only published crates from crates.io are used:
@@ -38,6 +48,8 @@ Only published crates from crates.io are used:
 - `kapsl-backend-abi = "=0.2.1"`: the C ABI shared with the engine host;
 - `kapsl-kv-abi = "=0.6.4"` for the optional shared pool;
 - `kapsl-engine-api = "=0.3.3"`;
+- `kapsl-hal = "=0.4.0"` with `nvml` and `kapsl-llama-cpp-2 =
+  "=0.1.146-kapsl.5"`, in the CUDA profiles only, to tell several GPUs apart;
 - `kapsl-llm = "=0.7.2"` with `gguf`, which provides the GGUF backends for
   generation and for the pooled tasks. Default features stay off: they include
   `gguf-metal`, and the macOS pack is CPU-only;

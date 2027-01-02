@@ -2,6 +2,8 @@
 
 mod adapter;
 mod cancellation;
+#[cfg(feature = "device-identity")]
+mod devices;
 mod ffi;
 mod logger;
 #[cfg(kapsl_llama_external_pool_sdk)]
