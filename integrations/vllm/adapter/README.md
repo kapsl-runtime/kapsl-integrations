@@ -28,9 +28,11 @@ fits the pack's CUDA 13.0 headers; PyTorch's sampler needs none. On a host that
 has such an `nvcc`, `VLLM_USE_FLASHINFER_SAMPLER=1` in the engine's environment
 turns FlashInfer's sampler on.
 
-vLLM compiles the model with `torch.compile`, which needs a C compiler (`gcc`)
-on the host. The pack's container image has one. `enforce_eager: true` turns
-the compilation off.
+vLLM compiles the model with `torch.compile`, which runs Triton kernels. Triton
+compiles one C file, its launcher, on first use. The pack brings that file
+compiled (`add-triton-launcher.py` in the engine repository), so the host needs
+no C compiler. An environment set with `KAPSL_VLLM_PYTHON` does not, and needs
+`gcc` on the host.
 
 ## Elastic KV
 
