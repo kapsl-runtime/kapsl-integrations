@@ -864,6 +864,7 @@ dependencies = [
  "kapsl-backend-abi",
  "kapsl-core",
  "kapsl-engine-api",
+ "kapsl-hal",
  "kapsl-llm",
  "libc",
  "libloading",

@@ -109,6 +109,13 @@ instead of being attributed to another model. Host-only tests exercise this
 routing with aligned host-memory probes; they do not load a CUDA driver or
 claim GPU certification.
 
+The engine names a GPU by its number in the NVIDIA driver (NVML). CUDA numbers
+only the GPUs of this process, in an order that `CUDA_VISIBLE_DEVICES` and
+`CUDA_DEVICE_ORDER` change. `src/device.rs` matches the two by PCI bus id when a
+model's adapter is initialized. ONNX Runtime and `kapsl-llm` get CUDA's number;
+memory requests and memory reports keep the engine's. A GPU that the process
+cannot see is refused; the model never goes to another one.
+
 Generation uses the published `kapsl-llm` device-allocation scope provider.
 Model load, replica workspaces, individual requests, and request batches carry
 explicit ABI scope IDs plus model/replica/request ownership into the same
@@ -389,9 +396,9 @@ hashes as compatible. Every other native recipe hash, the runtime namespace,
 the original provenance hash and every library hash still must match. The
 `kapsl-llm` updates from `0.3.6` to `0.3.7`, to `0.3.11`, to `0.4.0` (together
 with `kapsl-core` `0.4.0`), to `0.4.1`, to `0.6.1` and to `0.7.2` (together
-with `kapsl-core` `0.5.2`), and the change that made the runtime opt-in, each
-have such a record; they leave the adapter version and all C++ build inputs
-unchanged. Adapter `0.2.4` has a record too, but not a runtime: the library names
+with `kapsl-core` `0.5.2`), the change that made the runtime opt-in and the one
+that added `kapsl-hal` `0.4.0` each have such a record; they leave the adapter
+version and all C++ build inputs unchanged. Adapter `0.2.4` has a record too, but not a runtime: the library names
 contain the adapter version, and the locked libraries are those of `0.2.3`. A
 pack with the source-built runtime is refused until the runtime is built for
 `0.2.4`. Published packs do not use it.
