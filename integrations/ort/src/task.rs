@@ -10,7 +10,7 @@ use crate::tensor::{BorrowedTensor, OwnedTensor};
 use crate::{backend_error, invalid_argument, FfiResult};
 use kapsl_backend_abi::{KAPSL_DTYPE_F32, KAPSL_DTYPE_I32, KAPSL_DTYPE_I64, KAPSL_DTYPE_UTF8};
 use kapsl_core::loader::Manifest;
-use kapsl_core::EngineKind;
+use kapsl_core::ModelContract;
 use kapsl_engine_api::EngineModelInfo;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -31,32 +31,33 @@ pub(crate) enum TaskProcessor {
 
 impl TaskProcessor {
     pub(crate) fn from_manifest(manifest: &Manifest) -> FfiResult<Self> {
-        EngineKind::validate(manifest)
+        let contract = ModelContract::from_manifest(manifest);
+        check_contract(&contract, &manifest.model_file)
             .map_err(|error| invalid_argument(format!("invalid model contract: {error}")))?;
-        match EngineKind::resolve(manifest) {
-            EngineKind::OnnxForward => Ok(Self::Forward),
-            EngineKind::OnnxEmbed => Ok(Self::Embed {
+        match contract.task.as_str() {
+            "forward" => Ok(Self::Forward),
+            "embed" => Ok(Self::Embed {
                 normalize: metadata_bool(manifest, "embed", "normalize", true),
             }),
-            EngineKind::OnnxClassify => Ok(Self::Classify {
+            "classify" => Ok(Self::Classify {
                 apply_softmax: metadata_bool(manifest, "classify", "apply_softmax", true),
             }),
-            EngineKind::OnnxDetect => {
+            "detect" => {
                 let value = metadata_section(manifest, "detect").ok_or_else(|| {
                     invalid_argument(
                         "ONNX detect task requires a metadata.detect configuration block",
                     )
                 })?;
                 let config: DetectConfig =
-                    serde_yaml::from_value(value.clone()).map_err(|error| {
+                    yaml_serde::from_value(value.clone()).map_err(|error| {
                         invalid_argument(format!("decode metadata.detect configuration: {error}"))
                     })?;
                 config.validate()?;
                 Ok(Self::Detect(config))
             }
-            EngineKind::OnnxTranscribe => {
+            "transcribe" => {
                 let config = metadata_section(manifest, "transcribe")
-                    .map(|value| serde_yaml::from_value(value.clone()))
+                    .map(|value| yaml_serde::from_value(value.clone()))
                     .transpose()
                     .map_err(|error| {
                         invalid_argument(format!(
@@ -69,10 +70,9 @@ impl TaskProcessor {
                     &manifest.model_file,
                 )?))
             }
-            EngineKind::OnnxGenerate => Ok(Self::Generate),
+            "generate" => Ok(Self::Generate),
             other => Err(invalid_argument(format!(
-                "ORT adapter cannot execute model kind `{}`",
-                other.label()
+                "ORT adapter cannot execute task `{other}`"
             ))),
         }
     }
@@ -204,14 +204,50 @@ impl TaskProcessor {
     }
 }
 
-fn metadata_section<'a>(manifest: &'a Manifest, section: &str) -> Option<&'a serde_yaml::Value> {
+/// Check that the package holds an ONNX graph and that its task is one this
+/// adapter runs for its model type.
+fn check_contract(contract: &ModelContract, model_file: &str) -> Result<(), String> {
+    let is_onnx = |name: &str| name.eq_ignore_ascii_case("onnx");
+    if !is_onnx(&contract.format) {
+        return Err(format!(
+            "format `{}` is not ONNX, the one format of this pack",
+            contract.format
+        ));
+    }
+    let extension = Path::new(model_file).extension();
+    if !extension
+        .and_then(|name| name.to_str())
+        .is_some_and(is_onnx)
+    {
+        return Err(format!("model_file `{model_file}` is not an `.onnx` file"));
+    }
+    let tasks: &[&str] = match contract.model_type.as_str() {
+        "causal-lm" => &["generate", "embed", "forward"],
+        "embedding" => &["embed"],
+        "seq-classifier" => &["classify"],
+        "detector" => &["detect"],
+        "asr" => &["transcribe"],
+        "seq2seq" => &["generate", "forward"],
+        "opaque" => &["forward"],
+        other => return Err(format!("unknown model_type `{other}`")),
+    };
+    if !tasks.contains(&contract.task.as_str()) {
+        return Err(format!(
+            "task `{}` is not valid for model_type `{}`; expected one of {tasks:?}",
+            contract.task, contract.model_type
+        ));
+    }
+    Ok(())
+}
+
+fn metadata_section<'a>(manifest: &'a Manifest, section: &str) -> Option<&'a yaml_serde::Value> {
     manifest.metadata.as_ref()?.get(section)
 }
 
 fn metadata_bool(manifest: &Manifest, section: &str, key: &str, default: bool) -> bool {
     metadata_section(manifest, section)
         .and_then(|value| value.get(key))
-        .and_then(serde_yaml::Value::as_bool)
+        .and_then(yaml_serde::Value::as_bool)
         .unwrap_or(default)
 }
 
@@ -1105,6 +1141,71 @@ mod tests {
         parse_f32(&output.data)
     }
 
+    /// The error of a package with these axes, or the label of its task.
+    fn contract(
+        framework: &str,
+        axes: [Option<&str>; 3],
+        model_file: &str,
+    ) -> Result<&'static str, String> {
+        let [format, model_type, task] = axes;
+        let manifest = serde_json::from_value(serde_json::json!({
+            "project_name": "contract", "framework": framework, "version": "1",
+            "created_at": "2026-12-29", "model_file": model_file,
+            "format": format, "model_type": model_type, "task": task
+        }))
+        .unwrap();
+        TaskProcessor::from_manifest(&manifest)
+            .map(|task| task.label())
+            .map_err(|error| error.1)
+    }
+
+    #[test]
+    fn a_package_selects_its_task_by_contract_or_by_legacy_framework() {
+        let onnx = |model_type, task| {
+            contract("onnx", [Some("onnx"), model_type, task], "model.onnx").unwrap()
+        };
+        assert_eq!(onnx(None, None), "forward");
+        assert_eq!(onnx(Some("embedding"), None), "embed");
+        assert_eq!(onnx(Some("causal-lm"), Some("embed")), "embed");
+        assert_eq!(onnx(Some("seq-classifier"), None), "classify");
+        assert_eq!(onnx(Some(" ASR "), Some("Transcribe")), "transcribe");
+        assert_eq!(onnx(Some("seq2seq"), None), "generate");
+        assert_eq!(
+            contract("onnx", [None; 3], "model.ONNX").unwrap(),
+            "forward"
+        );
+        assert_eq!(
+            contract("llm", [None; 3], "model.onnx").unwrap(),
+            "generate"
+        );
+    }
+
+    #[test]
+    fn a_package_this_adapter_cannot_run_is_refused() {
+        for (framework, axes, model_file, reason) in [
+            ("gguf", [None; 3], "model.gguf", "format `gguf`"),
+            ("pytorch", [None; 3], "model.pt", "format `pytorch`"),
+            ("onnx", [None; 3], "model.gguf", "model_file `model.gguf`"),
+            ("onnx", [None; 3], "model", "model_file `model`"),
+            (
+                "onnx",
+                [None, Some("diffusion"), None],
+                "model.onnx",
+                "unknown model_type `diffusion`",
+            ),
+            (
+                "onnx",
+                [None, Some("seq-classifier"), Some("rerank")],
+                "model.onnx",
+                "task `rerank` is not valid for model_type `seq-classifier`",
+            ),
+        ] {
+            let error = contract(framework, axes, model_file).unwrap_err();
+            assert!(error.starts_with("invalid model contract: "), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
     #[test]
     fn classification_softmax_is_stable() {
         let output = classify(f32_output(vec![1, 3], &[1000.0, 1001.0, 999.0]), true).unwrap();
@@ -1259,7 +1360,7 @@ mod tests {
     }
 
     fn transcriber(yaml: &str) -> FfiResult<Transcriber> {
-        let config: TranscribeConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: TranscribeConfig = yaml_serde::from_str(yaml).unwrap();
         Transcriber::new(config, "graphs/model.onnx")
     }
 

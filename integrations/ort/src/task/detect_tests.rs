@@ -230,21 +230,21 @@ fn labels_length_must_match_num_classes() {
 #[test]
 fn unknown_detect_keys_are_rejected() {
     // A typo must fail loudly instead of being ignored.
-    let error = serde_yaml::from_str::<DetectConfig>("num_classes: 2\nlables: [a, b]").unwrap_err();
+    let error = yaml_serde::from_str::<DetectConfig>("num_classes: 2\nlables: [a, b]").unwrap_err();
     assert!(
         error.to_string().contains("unknown field `lables`"),
         "{error}"
     );
-    assert!(serde_yaml::from_str::<DetectConfig>("num_classes: 2\nclass_agnostic: true").is_ok());
+    assert!(yaml_serde::from_str::<DetectConfig>("num_classes: 2\nclass_agnostic: true").is_ok());
 }
 
 #[test]
 fn coordinates_parse_and_default_to_original() {
-    let config: DetectConfig = serde_yaml::from_str("num_classes: 1").unwrap();
+    let config: DetectConfig = yaml_serde::from_str("num_classes: 1").unwrap();
     assert_eq!(config.coordinates, Coordinates::Original);
-    let config: DetectConfig = serde_yaml::from_str("num_classes: 1\ncoordinates: model").unwrap();
+    let config: DetectConfig = yaml_serde::from_str("num_classes: 1\ncoordinates: model").unwrap();
     assert_eq!(config.coordinates, Coordinates::Model);
-    assert!(serde_yaml::from_str::<DetectConfig>("num_classes: 1\ncoordinates: bogus").is_err());
+    assert!(yaml_serde::from_str::<DetectConfig>("num_classes: 1\ncoordinates: bogus").is_err());
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn empty_detections_in_json_format_encode_as_empty_json_array() {
 
 #[test]
 fn tensor_output_format_is_default_and_ignores_labels() {
-    let config: DetectConfig = serde_yaml::from_str("num_classes: 2").unwrap();
+    let config: DetectConfig = yaml_serde::from_str("num_classes: 2").unwrap();
     assert_eq!(config.output_format, OutputFormat::Tensor);
 
     // Labels are validated but must not change the tensor output.
@@ -312,13 +312,13 @@ fn tensor_output_format_is_default_and_ignores_labels() {
 #[test]
 fn output_format_parses_and_unknown_value_is_rejected() {
     let config: DetectConfig =
-        serde_yaml::from_str("num_classes: 1\nlabels: [a]\noutput_format: json").unwrap();
+        yaml_serde::from_str("num_classes: 1\nlabels: [a]\noutput_format: json").unwrap();
     assert_eq!(config.output_format, OutputFormat::Json);
     let config: DetectConfig =
-        serde_yaml::from_str("num_classes: 1\noutput_format: tensor").unwrap();
+        yaml_serde::from_str("num_classes: 1\noutput_format: tensor").unwrap();
     assert_eq!(config.output_format, OutputFormat::Tensor);
     for bad in ["xml", "JSON", "labeled", "\"\""] {
-        let error = serde_yaml::from_str::<DetectConfig>(&format!(
+        let error = yaml_serde::from_str::<DetectConfig>(&format!(
             "num_classes: 1\nlabels: [a]\noutput_format: {bad}"
         ))
         .unwrap_err();

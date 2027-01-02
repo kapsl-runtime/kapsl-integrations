@@ -33,13 +33,13 @@ impl InputPreprocessor {
         };
         let kind = specification
             .get("kind")
-            .and_then(serde_yaml::Value::as_str)
+            .and_then(yaml_serde::Value::as_str)
             .ok_or_else(|| {
                 invalid_argument("metadata.preprocess is set but missing a string `kind`")
             })?;
         match kind {
             "vision" => {
-                let config = serde_yaml::from_value(specification.clone()).map_err(|error| {
+                let config = yaml_serde::from_value(specification.clone()).map_err(|error| {
                     invalid_argument(format!(
                         "decode metadata.preprocess vision configuration: {error}"
                     ))
@@ -47,7 +47,7 @@ impl InputPreprocessor {
                 Ok(Self::Vision(VisionPreprocessor::new(config)?))
             }
             "audio" => {
-                let config = serde_yaml::from_value(specification.clone()).map_err(|error| {
+                let config = yaml_serde::from_value(specification.clone()).map_err(|error| {
                     invalid_argument(format!(
                         "decode metadata.preprocess audio configuration: {error}"
                     ))
